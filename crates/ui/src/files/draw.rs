@@ -22,6 +22,21 @@ pub(super) struct SidebarCache {
     path: String,
     sections: Vec<Section>,
     hit: Hit,
+    lens_y: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SkinKey {
+    w: u32,
+    h: u32,
+    scale: u32,
+    dark: bool,
+}
+
+pub(super) struct GlassSkin {
+    key: SkinKey,
+    pm: Pixmap,
+    pad: i32,
 }
 
 struct Pal {
@@ -108,6 +123,11 @@ fn rounded_stroke(pm: &mut Pixmap, r: Rect, radius: f32, c: Color, w: f32) {
     if let Some(p) = gfx::surface(r.x + w / 2.0, r.y + w / 2.0, r.w - w, r.h - w, radius) {
         gfx::stroke(pm, &p, c, w);
     }
+}
+
+fn selection_pill(sb: Rect, y: f32, s: f32) -> Rect {
+    Rect::new(sb.x + layout::SB_SEL_L * s, y - layout::SB_SEL_H * s * 0.5,
+        sb.w - (layout::SB_SEL_L + layout::SB_SEL_R) * s, layout::SB_SEL_H * s)
 }
 
 fn snap(r: Rect) -> Rect {
@@ -199,6 +219,12 @@ impl Browser {
         // covers the rest, so there is no second window-sized compositing pass.
         pm.fill(p.content);
         self.draw_content(pm, ctx, &f, &p);
+        if !self.editing() && self.motion.contents.value < 1.0 {
+            // Keep the new content at its true click coordinates. A short
+            // dissolve, rather than moving a stale clickable screenshot.
+            let c = f.content;
+            gfx::fill_rect(pm, c.x, c.y, c.w, c.h, fade(p.content, 0.21 * (1.0 - self.motion.contents.value)));
+        }
         self.draw_toolbar(pm, ctx, &f, &p);
         if self.view == View::List {
             self.draw_header(pm, ctx, &f, &p);
@@ -207,7 +233,7 @@ impl Browser {
             gfx::fill_rect(pm, f.content.x, f.toolbar.bottom(), f.content.w, f.s.max(1.0).round(), p.separator);
         }
         if f.preview.w > 0.0 {
-            self.draw_preview(pm, ctx, &f, &p);
+            self.draw_inspector(pm, ctx, &f, &p);
         }
         self.draw_bottom(pm, ctx, &f, &p);
         self.draw_sidebar(pm, ctx, &f, &p);
@@ -266,7 +292,13 @@ impl Browser {
         let radius = 19.0 * s;
         gfx::fill_rect(pm, 0.0, 0.0, f.w, f.h, rgba(0, 0, 0, phase * 0.24));
         ctx.shadow(radius, 15.0 * s).draw(pm, sheet.x, sheet.y + 7.0 * s, sheet.w, sheet.h, rgba(0, 0, 0, 0.39 * phase));
-        rounded(pm, sheet, radius, fade(p.panel, phase));
+        glass_fill(
+            pm, sheet, radius, fade(p.panel, phase),
+            fade(if p.dark { rgba(38, 40, 48, 1.0) } else { rgba(239, 245, 253, 1.0) }, phase),
+        );
+        if let Some(rim) = gfx::surface(sheet.x + s, sheet.y + s, sheet.w - 2.0 * s, sheet.h - 2.0 * s, radius - s) {
+            gfx::glass_edge(pm, &rim, s.max(1.0), p.dark, phase * 0.85);
+        }
         rounded_stroke(pm, sheet, radius, fade(p.panel_edge, phase), s);
         let close = super::view::sheet_close(sheet, s);
         let cy = close.y + close.h / 2.0;
@@ -291,6 +323,28 @@ impl Browser {
         let tw = ctx.text.measure(&info, fs, Weight::Regular);
         let base = baseline(&ctx.text, sheet.bottom() - 20.0 * s, fs);
         ctx.text.draw(pm, &info, (cx - tw / 2.0).round(), base, fs, Weight::Regular, fade(p.secondary, phase), None);
+    }
+
+    fn draw_inspector(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let r = snap(f.preview);
+        let t = self.motion.inspector.value;
+        if t >= 1.0 {
+            self.draw_preview(pm, ctx, f, p);
+            return;
+        }
+        let (w, h) = (r.w as u32, r.h as u32);
+        let mut slot = self.preview_layer.borrow_mut();
+        if slot.as_ref().is_none_or(|pix| pix.width() != w || pix.height() != h) {
+            *slot = Pixmap::new(w, h);
+        }
+        if let Some(layer) = slot.as_mut() {
+            let mut local = *f;
+            local.preview = Rect::new(0.0, 0.0, r.w, r.h);
+            self.draw_preview(layer, ctx, &local, p);
+            let paint = tiny_skia::PixmapPaint { opacity: 0.30 + 0.70 * t, ..Default::default() };
+            let dx = (8.0 * f.s * (1.0 - t)).round() as i32;
+            pm.draw_pixmap(r.x as i32 + dx, r.y as i32, layer.as_ref(), &paint, Transform::identity(), None);
+        }
     }
 
     /// The inspector never opens a file or launches its default app. It
@@ -325,7 +379,7 @@ impl Browser {
                 let (dw, dh) = ((iw * scale).round(), (ih * scale).round());
                 let (x, top) = ((cx - dw / 2.0).round(), (y + (side - dh) * 0.35).round());
                 ctx.shadow(2.0 * s, 4.0 * s).draw(pm, x, top + 2.0 * s, dw, dh, rgba(0, 0, 0, 0.18));
-                img.draw(pm, x, top, side, 1.0, false);
+                img.draw(pm, x, top, side, 0.60 + 0.40 * self.motion.media.value, false);
                 y = top + dh;
             } else {
                 let size = side.min(122.0 * s);
@@ -594,6 +648,37 @@ impl Browser {
 
     fn control(&self, pm: &mut Pixmap, ctx: &Ctx, r: Rect, p: &Pal) {
         let r = snap(r);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let key = SkinKey { w: r.w as u32, h: r.h as u32, scale: self.scale.to_bits(), dark: p.dark };
+        let mut cache = self.control_skin.borrow_mut();
+        let k = if let Some(k) = cache.iter().position(|e| e.key == key) {
+            k
+        } else {
+            let pad = (11.0 * self.scale).ceil() as i32;
+            let Some(mut skin) = Pixmap::new(key.w + 2 * pad as u32, key.h + 2 * pad as u32) else {
+                self.paint_control(pm, ctx, r, p);
+                return;
+            };
+            self.paint_control(&mut skin, ctx, Rect::new(pad as f32, pad as f32, r.w, r.h), p);
+            // Window resizing can produce many intermediate search widths.
+            // Keep enough for both themes and current controls, not a bitmap
+            // for every width the user dragged through.
+            if cache.len() >= 14 {
+                cache.remove(0);
+            }
+            cache.push(GlassSkin { key, pm: skin, pad });
+            cache.len() - 1
+        };
+        let skin = &cache[k];
+        pm.draw_pixmap(
+            r.x as i32 - skin.pad, r.y as i32 - skin.pad, skin.pm.as_ref(),
+            &tiny_skia::PixmapPaint::default(), Transform::identity(), None,
+        );
+    }
+
+    fn paint_control(&self, pm: &mut Pixmap, ctx: &Ctx, r: Rect, p: &Pal) {
         let s = self.scale;
         if !p.dark {
             let sh = ctx.shadow(r.h / 2.0, 3.0 * s);
@@ -602,6 +687,9 @@ impl Browser {
         let top = if p.dark { rgba(255, 255, 255, 0.20) } else { p.control };
         let bottom = if p.dark { rgba(255, 255, 255, 0.115) } else { rgba(250, 251, 253, 1.0) };
         glass_fill(pm, r, r.h / 2.0, top, bottom);
+        if let Some(rim) = gfx::surface(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, r.h / 2.0 - s) {
+            gfx::glass_edge(pm, &rim, s.max(1.0), p.dark, 0.66);
+        }
         rounded_stroke(pm, r, r.h / 2.0, p.control_edge, s.max(1.0).round() * 0.75);
     }
 
@@ -628,13 +716,16 @@ impl Browser {
         // View switch.
         self.control(pm, ctx, f.view_seg, p);
         let seg = f.view_seg.w / 2.0;
+        let inset = 3.0 * s;
+        let moving_x = f.view_seg.x + inset + seg * self.motion.segment(self.view);
+        let lens = Rect::new(moving_x, f.view_seg.y + inset, seg - 2.0 * inset, f.view_seg.h - 2.0 * inset);
+        glass_fill(pm, lens, lens.h * 0.5, p.control_on, fade(p.control_on, 0.71));
+        rounded_stroke(pm, lens, lens.h * 0.5, p.control_edge, s.max(1.0) * 0.6);
         for (i, (hit, v)) in [(Hit::ViewIcons, View::Icons), (Hit::ViewList, View::List)].into_iter().enumerate() {
             let r = Rect::new(f.view_seg.x + i as f32 * seg, f.view_seg.y, seg, f.view_seg.h);
             let inset = 3.0 * s;
             let inner = snap(Rect::new(r.x + inset, r.y + inset, r.w - 2.0 * inset, r.h - 2.0 * inset));
-            if self.view == v {
-                rounded(pm, inner, inner.h / 2.0, p.control_on);
-            } else if pressed(hit) {
+            if self.view != v && pressed(hit) {
                 rounded(pm, inner, inner.h / 2.0, p.hover);
             }
             let (cx, cy) = ((r.x + r.w / 2.0).round(), (r.y + r.h / 2.0).round());
@@ -796,17 +887,23 @@ impl Browser {
             Hit::Place(..) | Hit::Eject(..) => self.hover,
             _ => Hit::None,
         };
+        let lens_y = if self.motion.placement && !self.motion.sidebar.settled() {
+            Some((self.motion.sidebar.value * f.s * 2.0).round() * 0.5)
+        } else {
+            None
+        };
         let mut cache = self.sidebar_cache.borrow_mut();
         let valid = cache.as_ref().is_some_and(|c| {
             c.layer.width() == w && c.layer.height() == h && c.scale == f.s && c.dark == p.dark
-                && c.active == self.active && c.hit == hit && c.path == self.path && c.sections == self.sections
+                && c.active == self.active && c.hit == hit && c.path == self.path && c.sections == self.sections && c.lens_y == lens_y
         });
         if !valid {
-            let Some(mut layer) = Pixmap::new(w, h) else { return };
+            let recycled = cache.take().map(|c| c.layer).filter(|p| p.width() == w && p.height() == h);
+            let Some(mut layer) = recycled.or_else(|| Pixmap::new(w, h)) else { return };
             layer.fill(p.base);
-            self.paint_sidebar(&mut layer, ctx, f, p);
+            self.paint_sidebar(&mut layer, ctx, f, p, lens_y);
             *cache = Some(SidebarCache {
-                layer, scale: f.s, dark: p.dark, active: self.active, path: self.path.clone(), sections: self.sections.clone(), hit,
+                layer, scale: f.s, dark: p.dark, active: self.active, path: self.path.clone(), sections: self.sections.clone(), hit, lens_y,
             });
         }
         if let Some(layer) = cache.as_ref() {
@@ -819,7 +916,7 @@ impl Browser {
         gfx::fill_rect(pm, w as f32, f.sidebar.y + 12.0 * f.s, 1.0, f.sidebar.h - 24.0 * f.s, p.panel_edge);
     }
 
-    fn paint_sidebar(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+    fn paint_sidebar(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal, lens_y: Option<f32>) {
         let s = f.s;
         let sb = snap(f.sidebar);
         let r = layout::SIDEBAR_R * s;
@@ -828,6 +925,17 @@ impl Browser {
         let bottom = if p.dark { rgba(39, 40, 46, 1.0) } else { rgba(235, 239, 246, 1.0) };
         glass_fill(pm, sb, r, p.panel, bottom);
         rounded_stroke(pm, sb, r, p.panel_edge, s.max(1.0).round() * 0.75);
+        if let Some(rim) = gfx::surface(sb.x + s, sb.y + s, sb.w - 2.0 * s, sb.h - 2.0 * s, r - s) {
+            gfx::glass_edge(pm, &rim, s.max(1.0), p.dark, 0.80);
+        }
+        if let Some(y) = lens_y.or_else(|| self.active_place_y(&self.path))
+            && y >= sb.y + 20.0 * s && y < sb.bottom() - 15.0 * s
+        {
+            let row = selection_pill(sb, y, s);
+            let color = if self.active { gfx::mix(p.control_on, fade(p.accent, 0.22), 0.34) } else { p.control_on };
+            glass_fill(pm, row, layout::SB_SEL_RADIUS * s, color, fade(color, 0.75));
+            rounded_stroke(pm, row, layout::SB_SEL_RADIUS * s, p.control_edge, s * 0.7);
+        }
 
         let clip = Some((sb.x as i32, sb.y as i32, sb.right() as i32, sb.bottom() as i32));
         let hf = layout::SB_HEADER_FONT * s;
@@ -847,15 +955,8 @@ impl Browser {
             let place = &self.sections[si].places[pi];
             let current = !self.path.is_empty() && model::same_path(&place.path, &self.path);
             let hovered = self.hover == Hit::Place(si, pi) || self.hover == Hit::Eject(si, pi);
-            if current || hovered {
-                let row = snap(Rect::new(
-                    sb.x + layout::SB_SEL_L * s,
-                    cy - layout::SB_SEL_H * s / 2.0,
-                    sb.w - (layout::SB_SEL_L + layout::SB_SEL_R) * s,
-                    layout::SB_SEL_H * s,
-                ));
-                let color = if current { p.control_on } else { p.hover };
-                rounded(pm, row, layout::SB_SEL_RADIUS * s, color);
+            if hovered && !current {
+                rounded(pm, selection_pill(sb, cy, s), layout::SB_SEL_RADIUS * s, p.hover);
             }
             let col = if current && self.active { p.accent } else { p.label };
             let icol = if current && self.active { p.accent } else { fade(p.label, 0.8) };

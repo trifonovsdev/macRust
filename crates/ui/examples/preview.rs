@@ -937,7 +937,7 @@ fn main() {
     settle_dock(&mut dock);
     dock.bounce("mail");
     for f in 0..4 {
-        for _ in 0..(0.155 * 120.0) as usize {
+        for _ in 0..6 {
             dock.update(1.0 / 120.0);
         }
         crop_dock(sc, &out, &format!("dock-bounce-{f}"), &dock);

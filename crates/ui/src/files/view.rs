@@ -175,6 +175,9 @@ pub struct Browser {
     pub show_preview: bool,
     pub(super) quick_look: bool,
     pub(super) look_phase: f32,
+    pub(super) motion: super::motion::Motion,
+    pub(super) control_skin: std::cell::RefCell<Vec<super::draw::GlassSkin>>,
+    pub(super) preview_layer: std::cell::RefCell<Option<tiny_skia::Pixmap>>,
     reduce_motion: bool,
     preview_key: Option<String>,
     preview_pending: bool,
@@ -229,6 +232,9 @@ impl Browser {
             show_preview: false,
             quick_look: false,
             look_phase: 0.0,
+            motion: super::motion::Motion::default(),
+            control_skin: std::cell::RefCell::default(),
+            preview_layer: std::cell::RefCell::default(),
             reduce_motion: false,
             preview_key: None,
             preview_pending: false,
@@ -267,6 +273,7 @@ impl Browser {
         self.reduce_motion = reduce;
         if reduce {
             self.scroll = self.target;
+            self.motion.finish();
             self.look_phase = if self.quick_look { 1.0 } else { 0.0 };
             self.dirty = true;
         }
@@ -404,7 +411,19 @@ impl Browser {
         self.enter(path, None)
     }
 
+    pub(super) fn active_place_y(&self, path: &str) -> Option<f32> {
+        if path.is_empty() {
+            return None;
+        }
+        self.sidebar_rows().into_iter().find_map(|(si, pi, y)| {
+            model::same_path(&self.sections[si].places[pi].path, path).then_some(y)
+        })
+    }
+
     fn enter(&mut self, path: &str, restore: Option<Visit>) -> Vec<Action> {
+        let from = self.active_place_y(&self.path).map(|y| y / self.scale);
+        let to = self.active_place_y(path).map(|y| y / self.scale);
+        self.motion.navigate(from, to, !self.reduce_motion && !self.path.is_empty());
         // Coming up out of a folder selects it, as Finder does.
         let from_child = model::parent(&self.path).is_some_and(|p| model::same_path(&p, path));
         let child_name = from_child.then(|| model::leaf(&self.path).to_string());
@@ -461,12 +480,16 @@ impl Browser {
         self.list.kinds.map.extend(kinds);
         if !entries.is_empty() {
             self.list.extend(entries);
+            if std::mem::take(&mut self.motion.reveal_next_listing) {
+                self.motion.show_contents(!self.reduce_motion);
+            }
         }
         if free.is_some() {
             self.free = free;
         }
         if done {
             self.load = Load::Done;
+            self.motion.reveal_next_listing = false;
             if let Some(v) = self.restore.take() {
                 self.target = v.scroll;
                 self.scroll = v.scroll;
@@ -519,6 +542,7 @@ impl Browser {
         if self.view == v {
             return Vec::new();
         }
+        self.motion.layout(self.view, v, !self.reduce_motion && !self.list.is_empty());
         self.view = v;
         self.rename = None;
         self.scroll = 0.0;
@@ -541,6 +565,7 @@ impl Browser {
 
     pub fn toggle_preview(&mut self) -> Vec<Action> {
         self.show_preview = !self.show_preview;
+        self.motion.show_preview(!self.reduce_motion && self.show_preview && self.frame().preview.w > 0.0);
         self.slow_rename = None;
         self.clamp_scroll();
         if let Some(pos) = self.list.cursor.filter(|&c| self.list.is_selected(c)) {
@@ -726,7 +751,7 @@ impl Browser {
     // -- time -------------------------------------------------------------
 
     pub fn animating(&self) -> bool {
-        self.look_moving() || self.scroll != self.target
+        self.motion.animating() || self.look_moving() || self.scroll != self.target
             || self.scrollbar_t > 0.0
             || self.search_focus
             || self.rename.is_some()
@@ -759,6 +784,10 @@ impl Browser {
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
         self.time += dt;
+        if self.motion.animating() {
+            self.motion.step(dt);
+            self.dirty = true;
+        }
         if self.look_moving() {
             let duration = if self.quick_look { 0.16 } else { -0.12 };
             self.look_phase = (self.look_phase + dt / duration).clamp(0.0, 1.0);
@@ -1782,6 +1811,9 @@ impl Browser {
                 self.dirty = true;
                 return;
             }
+            if img.is_some() && !self.quick_look && self.frame().preview.w > 0.0 {
+                self.motion.thumbnail_arrived(!self.reduce_motion);
+            }
         }
         self.icons.insert(key, img.map(IconSlot::Ready).unwrap_or(IconSlot::Missing));
         self.dirty = true;
@@ -2027,6 +2059,35 @@ mod tests {
         b.key(vk::SPACE, m);
         b.char(' ');
         assert!(!b.show_preview && b.renaming().unwrap().1.text().contains(' '));
+    }
+
+    #[test]
+    fn chrome_motion_never_defers_the_new_layout_or_keeps_a_timer_when_done() {
+        let mut b = browser();
+        b.sections = vec![Section { title: "Places", places: vec![
+            Place { name: "A".into(), path: "C:\\Users\\me".into(), icon: PlaceIcon::Home, eject: false },
+            Place { name: "B".into(), path: "C:\\other".into(), icon: PlaceIcon::Home, eject: false },
+        ] }];
+        let old_y = b.active_place_y(&b.path).unwrap();
+        b.navigate("C:\\other");
+        assert_eq!(b.motion.sidebar.value, old_y);
+        let new_y = b.active_place_y(&b.path).unwrap();
+        assert_eq!(b.motion.sidebar.target, new_y);
+        b.loaded(vec![Entry::new("item.txt", false, 16, 1, 0)],vec![],true,None);
+        b.set_view(View::List);
+        b.list.select_only(0);
+        b.toggle_preview();
+        assert!(b.frame().preview.w > 0.0 && b.frame().header.h > 0.0 && b.list.is_selected(0));
+        assert!(b.animating());
+        b.tick(0.05);
+        assert!(b.motion.sidebar.value > old_y && b.motion.sidebar.value < new_y);
+        assert!(b.motion.segment.value > 0.0 && b.motion.segment.value < 1.0);
+        assert!(b.motion.inspector.value > 0.0 && b.motion.inspector.value < 1.0);
+        b.set_reduce_motion(true);
+        assert!(!b.animating() && b.timer_ms() == 0);
+        assert_eq!(b.motion.sidebar.value, new_y);
+        assert_eq!(b.motion.inspector.value, 1.0);
+        assert_eq!(b.motion.segment.value, 1.0);
     }
 
     #[test]

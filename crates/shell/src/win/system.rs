@@ -276,6 +276,20 @@ pub fn open(target: &str) {
 }
 
 pub fn open_with(target: &str, args: &str) {
+    open_from(target, args, None);
+}
+
+pub fn animation_effects_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION;
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+            Some((&mut enabled as *mut i32).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok()
+            && enabled != 0
+    }
+}
+
+pub fn open_from(target: &str, args: &str, origin: Option<macrust_ui::launch::Point>) {
     let (target, args) = (target.to_string(), args.to_string());
     std::thread::spawn(move || {
         // Folders (and Explorer itself) open in our file manager unless the
@@ -283,7 +297,7 @@ pub fn open_with(target: &str, args: &str) {
         // checking a network path can take seconds.
         if super::files::enabled()
             && let Some((folder, select)) = super::files::route(&target, &args)
-            && super::files::open_window(folder.as_deref(), select.as_deref())
+            && super::files::open_window(folder.as_deref(), select.as_deref(), origin)
         {
             return;
         }

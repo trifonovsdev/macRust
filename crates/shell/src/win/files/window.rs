@@ -21,7 +21,7 @@ use macrust_ui::gfx::Image;
 use macrust_ui::tiny_skia::Pixmap;
 use macrust_ui::Mods;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, DIB_RGB_COLORS, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
     SetDIBitsToDevice,
@@ -45,7 +45,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Profile, SHStrDupW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -55,6 +55,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use macrust_ui::launch::{Frame as EntryFrame, Path as EntryPath, Point as DockOrigin};
+use windows::Win32::Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, UpdateWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    WM_ENTERSIZEMOVE, WS_EX_LAYERED,
+};
+use super::super::system;
 use super::super::util::{hwnd_from_isize, hwnd_to_isize, known_folder};
 use super::dragdrop::DropTarget;
 use super::fsenum::{self, Batch, Watcher};
@@ -69,6 +76,7 @@ const WM_APP_OPDONE: u32 = WM_APP + 12;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
 const T_REFRESH: usize = 2;
+const T_ENTRANCE: usize = 3;
 /// A folder that keeps changing (a download in progress) is re-listed at
 /// most this often.
 const REFRESH_MIN_MS: u128 = 1000;
@@ -76,6 +84,7 @@ const REFRESH_MIN_MS: u128 = 1000;
 struct Win {
     hwnd: HWND,
     b: Browser,
+    entrance: Option<Entrance>,
     pm: Pixmap,
     bgra: Vec<u32>,
     generation: u64,
@@ -197,13 +206,91 @@ fn set_dark(hwnd: HWND, dark: bool) {
     }
 }
 
-fn reduce_motion() -> bool {
-    let mut enabled = 1i32;
+/// Transient alpha redirection on this process's actual Finder window.
+struct Entrance {
+    ex_style: isize,
+    path: EntryPath,
+    first_paint: Option<Instant>,
+    last: EntryFrame,
+}
+
+fn transitions(hwnd: HWND, disabled: bool) {
+    let v = i32::from(disabled);
     unsafe {
-        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
-            Some(&mut enabled as *mut i32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&v as *const i32).cast(), size_of::<i32>() as u32);
     }
-    enabled == 0
+}
+
+fn opacity(hwnd: HWND, alpha: u8) -> bool {
+    unsafe { SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), alpha, LWA_ALPHA).is_ok() }
+}
+
+fn move_entrance(hwnd: HWND, at: DockOrigin) -> bool {
+    unsafe {
+        SetWindowPos(hwnd, None, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
+    }
+}
+
+impl Entrance {
+    fn prepare(hwnd: HWND, scale: f32, origin: Option<DockOrigin>) -> Option<Self> {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+        let rect = macrust_ui::WinRect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top };
+        let path = EntryPath::new(rect, origin, scale);
+        let last = path.frame(None, false);
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let layered = WS_EX_LAYERED.0 as isize;
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | layered) };
+        if !opacity(hwnd, 0) || !move_entrance(hwnd, last.origin) {
+            let _ = opacity(hwnd, 255);
+            unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style) };
+            let _ = move_entrance(hwnd, path.frame(None, true).origin);
+            return None;
+        }
+        // Suppress a second system show transition on this HWND only.
+        transitions(hwnd, true);
+        Some(Self { ex_style, path, first_paint: None, last })
+    }
+
+    fn teardown(self, hwnd: HWND, reset_pos: bool) {
+        if reset_pos {
+            let _ = move_entrance(hwnd, self.path.frame(None, true).origin);
+        }
+        let _ = opacity(hwnd, 255);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, self.ex_style);
+            // Return to normal DWM borders and Snap Layouts. Paint while
+            // changing the layering style, not on a later posted WM_PAINT.
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+        }
+        transitions(hwnd, false);
+    }
+}
+
+fn stop_entrance(hwnd: HWND, reset_pos: bool) {
+    if let Some(Some(e)) = with_win(hwnd, |w, _| w.entrance.take()) {
+        unsafe { let _ = KillTimer(Some(hwnd), T_ENTRANCE); }
+        e.teardown(hwnd, reset_pos);
+    }
+}
+
+fn advance_entrance(hwnd: HWND) {
+    let Some(Some((prev, next))) = with_win(hwnd, |w, _| {
+        let e = w.entrance.as_mut()?;
+        let next = e.path.frame(Some(e.first_paint?.elapsed().as_secs_f32()), false);
+        Some((std::mem::replace(&mut e.last, next), next))
+    }) else {
+        stop_entrance(hwnd, true);
+        return;
+    };
+    if next.done
+        || (prev.origin != next.origin && !move_entrance(hwnd, next.origin))
+        || (prev.alpha != next.alpha && !opacity(hwnd, next.alpha))
+    {
+        stop_entrance(hwnd, true);
+    }
 }
 
 pub fn register_class() {
@@ -224,6 +311,10 @@ pub fn register_class() {
 
 /// Opens a window on `path` (the home folder when None), selecting `select`.
 pub fn open(path: Option<String>, select: Option<String>) {
+    open_at(path, select, None);
+}
+
+pub fn open_at(path: Option<String>, select: Option<String>, origin: Option<DockOrigin>) {
     let path = path.or_else(|| known_folder(&FOLDERID_Profile).map(|p| p.display().to_string())).unwrap_or_else(|| "C:\\".into());
     let Some((opts, strings, art, sections, roots, kinds, dark)) =
         with_shared(|s| (s.opts, s.strings, s.art.clone(), s.sections.clone(), s.roots.clone(), s.kinds.clone(), s.ctx.theme.dark))
@@ -260,7 +351,8 @@ pub fn open(path: Option<String>, select: Option<String>) {
     b.list.show_hidden = opts.hidden;
     b.show_pathbar = opts.pathbar;
     b.show_preview = opts.preview;
-    b.set_reduce_motion(reduce_motion());
+    let animations = system::animation_effects_enabled();
+    b.set_reduce_motion(!animations);
     b.sections = sections;
     b.root_names = roots;
     b.list.kinds.map = kinds;
@@ -268,6 +360,7 @@ pub fn open(path: Option<String>, select: Option<String>) {
     let win = Win {
         hwnd,
         b,
+        entrance: None,
         pm: Pixmap::new(1, 1).expect("1x1"),
         bgra: Vec::new(),
         generation: 0,
@@ -313,10 +406,6 @@ pub fn open(path: Option<String>, select: Option<String>) {
         }
         Err(e) => trace(format!("window: drop target failed 0x{:08x}", e.code().0)),
     }
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
-    }
     let actions = with_win(hwnd, |w, _| {
         let a = w.b.navigate(&path);
         if let Some(s) = &select {
@@ -325,6 +414,29 @@ pub fn open(path: Option<String>, select: Option<String>) {
         a
     })
     .unwrap_or_default();
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+        with_win(hwnd, |w, _| w.resize(client.right - client.left, client.bottom - client.top, scale));
+    }
+    // The initial contents are ready to paint before we show even an opaque
+    // window. The folder worker need not finish for the entrance to run.
+    if animations && super::config::load_settings().window_opening
+        && let Some(e) = Entrance::prepare(hwnd, scale, origin)
+    {
+        with_win(hwnd, |w, _| w.entrance = Some(e));
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+        let ready = with_win(hwnd, |w, _| w.entrance.as_ref().is_some_and(|e| e.first_paint.is_some())).unwrap_or(false);
+        if !ready || unsafe { SetTimer(Some(hwnd), T_ENTRANCE, 10, None) } == 0 {
+            stop_entrance(hwnd, true);
+        }
+    } else {
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
+    }
+    unsafe { let _ = SetForegroundWindow(hwnd); }
     perform(hwnd, actions);
     trace(format!("window: opened, {} open", WINDOWS.with(|m| m.borrow().len())));
 }
@@ -379,8 +491,12 @@ impl Win {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(self.hwnd, &mut ps);
-            SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, self.bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
+            let painted = SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32,
+                self.bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
             let _ = EndPaint(self.hwnd, &ps);
+            if painted != 0 && let Some(e) = self.entrance.as_mut() {
+                e.first_paint.get_or_insert_with(Instant::now);
+            }
         }
     }
 
@@ -841,7 +957,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             mmi.ptMinTrackSize.y = (360.0 * s) as i32;
             Some(LRESULT(0))
         }
+        WM_ENTERSIZEMOVE => {
+            stop_entrance(hwnd, false);
+            None
+        }
         WM_DPICHANGED => {
+            stop_entrance(hwnd, false);
             let r = unsafe { &*(lp.0 as *const RECT) };
             unsafe {
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -849,6 +970,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_SIZE => {
+            if wp.0 != 0 {
+                stop_entrance(hwnd, false);
+            }
             let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
             let s = scale_of(hwnd);
             let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
@@ -882,6 +1006,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER => {
             match wp.0 {
+                T_ENTRANCE => advance_entrance(hwnd),
                 T_ANIM => {
                     with_win(hwnd, |w, _| {
                         let dt = w.last_tick.elapsed().as_secs_f32();
@@ -1059,7 +1184,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_SETTINGCHANGE => {
-            let reduce = reduce_motion();
+            let reduce = !system::animation_effects_enabled();
+            if reduce {
+                stop_entrance(hwnd, true);
+            }
             with_win(hwnd, |w, _| w.b.set_reduce_motion(reduce));
             finish(hwnd);
             let what = if lp.0 != 0 { unsafe { PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
@@ -1105,6 +1233,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_CLOSE => {
+            // DestroyWindow removes all timers as well as the alpha surface.
+            with_win(hwnd, |w, _| w.entrance = None);
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

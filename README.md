@@ -109,6 +109,18 @@ Previews use the Windows thumbnail provider without opening the default
 application. Unsupported types display an icon and metadata. Video playback
 and multipage document browsing are not provided.
 
+## Launch motion
+
+Finder lifts and fades after its first paint (185 ms; also available in the
+standalone file manager). The Dock can give a single optional 210 ms launch
+hop. Third-party apps are opened normally through Windows, without effects
+applied to their windows. The existing DWM Scale/Genie effects are for
+restoring or minimizing, not for starting those apps.
+
+In the settings, window_opening = false disables the Finder entrance;
+animate_opening = true enables the short Dock hop. Finder, Spotlight and
+Control Center also respect the Windows Animation effects switch.
+
 ## Settings
 
 The settings live in `%APPDATA%\macRust`. Restart macRust after editing them.

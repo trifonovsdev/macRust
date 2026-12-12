@@ -108,6 +108,13 @@ impl Extras {
             || self.wifi.as_ref().is_some_and(|w| !w.closing())
     }
 
+    pub(super) fn set_reduce_motion(&mut self, reduce: bool) {
+        if let Some(cc) = &mut self.cc {
+            cc.set_reduce_motion(reduce);
+            self.cc_s.dirty = true;
+        }
+    }
+
     pub(super) fn animating(&self) -> bool {
         self.cc.as_ref().is_some_and(|c| c.animating())
             || self.nc.as_ref().is_some_and(|n| n.animating())
@@ -564,6 +571,7 @@ impl App {
         self.x.media.send(Command::Refresh);
         let st = self.control_state();
         let mut cc = ControlCenter::new(st, self.screen.scale);
+        cc.set_reduce_motion(!system::animation_effects_enabled());
         let r = cc.window_rect(self.screen.w, self.bar.height_px());
         let body = cc.body_rect(r);
         // The glass blurs what is under the panel; taken once, before it shows.

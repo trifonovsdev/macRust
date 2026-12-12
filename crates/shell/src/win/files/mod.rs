@@ -24,6 +24,7 @@ use macrust_ui::strings::Strings;
 use macrust_ui::text::Text;
 use macrust_ui::theme::Theme;
 use macrust_ui::Ctx;
+use macrust_ui::launch::Point;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -303,7 +304,9 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_COPYDATA => {
             let cds = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
-            if cds.dwData != OPEN_TAG || cds.lpData.is_null() {
+            if cds.dwData != OPEN_TAG || cds.lpData.is_null()
+                || cds.cbData == 0 || cds.cbData > (160 << 10) || cds.cbData % 2 != 0
+            {
                 return LRESULT(0);
             }
             let units = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2) };
@@ -311,10 +314,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut parts = text.split('\0');
             let path = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
             let select = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
+            let origin = parts.next().and_then(Point::parse);
             trace("open request from another process");
             // Opening may show a window (and so send messages back to us):
             // do it after this SendMessage has returned.
-            PENDING.with(|p| p.borrow_mut().push((path, select)));
+            PENDING.with(|p| p.borrow_mut().push(OpenRequest { path, select, origin }));
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_APP + 3, WPARAM(0), LPARAM(0));
             }
@@ -322,8 +326,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         m if m == WM_APP + 3 => {
             let pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-            for (path, select) in pending {
-                window::open(path, select);
+            for OpenRequest { path, select, origin } in pending {
+                window::open_at(path, select, origin);
             }
             LRESULT(0)
         }
@@ -354,8 +358,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+#[derive(Default)]
+struct OpenRequest {
+    path: Option<String>,
+    select: Option<String>,
+    origin: Option<Point>,
+}
+
 thread_local! {
-    static PENDING: RefCell<Vec<(Option<String>, Option<String>)>> = const { RefCell::new(Vec::new()) };
+    static PENDING: RefCell<Vec<OpenRequest>> = const { RefCell::new(Vec::new()) };
 }
 
 fn find_host() -> Option<HWND> {
@@ -363,9 +374,10 @@ fn find_host() -> Option<HWND> {
 }
 
 /// Asks the running file manager to open a window. False when none runs.
-fn forward(path: Option<&str>, select: Option<&str>) -> bool {
+fn forward(path: Option<&str>, select: Option<&str>, origin: Option<Point>) -> bool {
     let Some(host) = find_host() else { return false };
-    let payload: Vec<u16> = format!("{}\0{}", path.unwrap_or(""), select.unwrap_or("")).encode_utf16().collect();
+    let origin = origin.map(Point::arg).unwrap_or_default();
+    let payload: Vec<u16> = format!("{}\0{}\0{origin}", path.unwrap_or(""), select.unwrap_or("")).encode_utf16().collect();
     let cds = COPYDATASTRUCT { dwData: OPEN_TAG, cbData: (payload.len() * 2) as u32, lpData: payload.as_ptr() as *mut _ };
     unsafe {
         let mut pid = 0u32;
@@ -381,22 +393,25 @@ fn forward(path: Option<&str>, select: Option<&str>) -> bool {
 // ---------------------------------------------------------------------------
 // Entry points
 
-fn parse_args(args: &[String]) -> (Option<String>, Option<String>) {
-    let mut path = None;
-    let mut select = None;
+fn parse_args(args: &[String]) -> OpenRequest {
+    let mut r = OpenRequest::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--select" => {
-                select = args.get(i + 1).cloned();
+                r.select = args.get(i + 1).cloned();
                 i += 1;
             }
-            a if !a.starts_with("--") && path.is_none() => path = Some(a.trim_matches('"').to_string()),
+            "--from-dock" => {
+                r.origin = args.get(i + 1).and_then(|a| Point::parse(a));
+                i += 1;
+            }
+            a if !a.starts_with("--") && r.path.is_none() => r.path = Some(a.trim_matches('"').to_string()),
             _ => {}
         }
         i += 1;
     }
-    (path, select)
+    r
 }
 
 /// Runs the file manager process; `args` follow `--files`.
@@ -416,7 +431,7 @@ pub fn run(args: &[String]) {
             }
         }
     }));
-    let (path, select) = parse_args(args);
+    let OpenRequest { path, select, origin } = parse_args(args);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex = CreateMutexW(None, false, w!("Local\\macRust.files"));
@@ -426,7 +441,7 @@ pub fn run(args: &[String]) {
             }
             // The running one may still be starting: give its host window time to appear.
             for _ in 0..25 {
-                if forward(path.as_deref(), select.as_deref()) {
+                if forward(path.as_deref(), select.as_deref(), origin) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(80));
@@ -485,7 +500,7 @@ pub fn run(args: &[String]) {
     SHARED.with(|s| *s.borrow_mut() = Some(shared));
     window::register_class();
     trace(format!("started in {} ms", t0.elapsed().as_millis()));
-    window::open(path, select);
+    window::open_at(path, select, origin);
 
     let mut msg = MSG::default();
     loop {
@@ -514,8 +529,8 @@ pub fn enabled() -> bool {
 
 /// Opens a file manager window: in the running process, else a new one.
 /// False when neither worked, so the caller can fall back to Explorer.
-pub fn open_window(path: Option<&str>, select: Option<&str>) -> bool {
-    if forward(path, select) {
+pub fn open_window(path: Option<&str>, select: Option<&str>, origin: Option<Point>) -> bool {
+    if forward(path, select, origin) {
         return true;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -526,6 +541,9 @@ pub fn open_window(path: Option<&str>, select: Option<&str>) -> bool {
     }
     if let Some(s) = select {
         cmd.arg("--select").arg(s);
+    }
+    if let Some(p) = origin {
+        cmd.arg("--from-dock").arg(p.arg());
     }
     unsafe {
         let _ = AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);

@@ -159,6 +159,15 @@ cargo build --release -p macrust --target x86_64-pc-windows-gnu
 
 ## Настройки
 
+Новое окно Finder выплывает за 185 мс после первого нарисованного кадра.
+В Dock можно включить короткий импульс 210 мс вместо повторяющихся прыжков.
+Сторонние приложения открывает Windows; macRust не меняет их окна.
+Scale/Genie относятся к сворачиванию и восстановлению окон, не к запуску.
+
+Параметр window_opening = false отключает появление окна Finder;
+animate_opening = true включает короткий импульс Dock. Finder, Spotlight
+и Пункт управления учитывают системный переключатель эффектов анимации.
+
 Файлы в `%APPDATA%\macRust` (после правки перезапустите macRust):
 
 - `settings.txt`: `icon_size`, `magnified_size`, `magnification`, `hide_taskbar`,
