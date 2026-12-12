@@ -65,8 +65,6 @@ struct Slot {
     appear: Tween,
     removing: bool,
     bounce: Option<f32>,
-    /// Keep bouncing until the app shows a window.
-    bounce_hold: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -101,7 +99,7 @@ const SEP_H: f32 = 1.22;
 /// The bar floats this many points above the bottom of the screen.
 const GAP_BOTTOM: f32 = 5.5;
 /// Launch hop height and the running dot's centre below the tile.
-const HOP: f32 = 0.355;
+const HOP: f32 = 0.195;
 /// Corner radius / bar height: 20 pt on a 72.5 pt bar.
 const RADIUS: f32 = 0.276;
 const DOT_BELOW: f32 = 0.2;
@@ -217,9 +215,6 @@ impl Dock {
         for e in entries {
             let found = pool.iter().position(|s| s.as_ref().is_some_and(|s| s.e.key == e.key));
             if let Some(mut s) = found.and_then(|i| pool[i].take()) {
-                if e.running {
-                    s.bounce_hold = false;
-                }
                 s.e = e;
                 if s.removing {
                     s.removing = false;
@@ -234,7 +229,7 @@ impl Dock {
                 } else {
                     appear.snap(1.0);
                 }
-                next.push(Slot { e, appear, removing: false, bounce: None, bounce_hold: false });
+                next.push(Slot { e, appear, removing: false, bounce: None });
             }
         }
         // Items that went away shrink out roughly where they were.
@@ -267,13 +262,10 @@ impl Dock {
         self.hover = None;
     }
 
-    /// Starts the launch bounce of `key`; it keeps hopping until the app runs.
+    /// One low hop; not tied to how long the launched process takes.
     pub fn bounce(&mut self, key: &str) {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.e.key == key) {
-            if s.bounce.is_none() {
-                s.bounce = Some(0.0);
-            }
-            s.bounce_hold = !s.e.running;
+        if let Some(s) = self.slots.iter_mut().find(|s| s.e.key == key) && s.bounce.is_none() {
+            s.bounce = Some(0.0);
         }
     }
 
@@ -339,10 +331,8 @@ impl Dock {
         for s in &mut self.slots {
             s.appear.step(dt);
             if let Some(t) = s.bounce {
-                let before = (t / BOUNCE_PERIOD).floor();
-                let t2 = t + dt;
-                let after = (t2 / BOUNCE_PERIOD).floor();
-                s.bounce = if after > before && (!s.bounce_hold || after >= 8.0) { None } else { Some(t2) };
+                let t2 = t + dt.max(0.0);
+                s.bounce = (t2 < BOUNCE_PERIOD).then_some(t2);
             }
         }
         if self.slots.iter().any(|s| s.removing && s.appear.settled()) {
@@ -686,24 +676,23 @@ mod tests {
     }
 
     #[test]
-    fn launch_bounce_lifts_then_lands_once_running() {
+    fn one_fast_hop_without_restarting_or_waiting_for_a_window() {
         let mut d = Dock::new(DockConfig::default());
         d.set_entries(vec![entry("a"), entry("b")]);
         let rest = icon_y(&d, "b");
         d.bounce("b");
-        for _ in 0..37 {
+        for _ in 0..10 {
             d.update(1.0 / 120.0);
         }
-        let peak = DockConfig::default().icon * ART * HOP;
-        assert!(icon_y(&d, "b") < rest - peak * 0.95, "icon should be at the top of the hop");
-        let mut e = entry("b");
-        e.running = true;
-        d.set_entries(vec![entry("a"), e]);
-        for _ in 0..120 {
+        assert!(icon_y(&d, "b") < rest - 6.0);
+        let age = d.slots[1].bounce;
+        d.bounce("b");
+        assert_eq!(d.slots[1].bounce, age);
+        for _ in 0..16 {
             d.update(1.0 / 120.0);
         }
         assert_eq!(icon_y(&d, "b"), rest);
-        assert!(!d.animating());
+        assert!(d.slots[1].bounce.is_none() && !d.animating());
     }
 
     #[test]

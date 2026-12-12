@@ -217,6 +217,10 @@ fn shot(out: &str, name: &str, dark: bool, scale: f32, view: View, ru: bool, set
     let _ = b.set_view(view);
     setup(&mut b, &ctx);
     fill_icons(&mut b, &ctx.text);
+    for _ in 0..45 {
+        if !b.animating() { break; }
+        b.tick(1.0 / 120.0);
+    }
     let mut pm = Pixmap::new(b.w as u32, b.h as u32).unwrap();
     b.draw(&mut pm, &ctx);
     pm.save_png(format!("{out}/{name}.png")).unwrap();
@@ -303,6 +307,12 @@ fn main() {
         b.loaded(entries, kinds(true), true, None);
         let load = t0.elapsed();
         let _ = b.set_view(view);
+        // Measure steady scrolling, not the transient view change. In the
+        // Windows host each input event and paint is separated by the clock.
+        for _ in 0..45 {
+            if !b.animating() { break; }
+            b.tick(1.0 / 120.0);
+        }
         fill_icons(&mut b, &ctx.text);
         let mut pm = Pixmap::new(1440, 900).unwrap();
         let mut worst = 0.0f64;

@@ -192,7 +192,7 @@ struct DockTarget {
     pinned: bool,
     /// Key of the running app, when it has windows.
     app: Option<String>,
-    /// The process runs without windows (closed to the tray): reopen without a bounce.
+    /// The process runs without windows (closed to the tray); diagnostic only.
     alive: bool,
     special: Special,
     name: String,
@@ -207,6 +207,7 @@ pub struct App {
     bar_s: Surface,
     dock: Dock,
     dock_s: Surface,
+    launch_batch: macrust_ui::launch::LaunchBatch,
     spot: Spotlight,
     spot_s: Surface,
     spot_clock: Instant,
@@ -528,6 +529,7 @@ impl App {
             bar_s,
             dock: Dock::new(cfg),
             dock_s,
+            launch_batch: macrust_ui::launch::LaunchBatch::default(),
             spot: Spotlight::new(),
             spot_s,
             spot_clock: Instant::now(),
@@ -809,8 +811,8 @@ impl App {
                 DockTarget {
                     source: Some(pin.source.clone()),
                     pinned: true,
-                    alive: idx.is_none() && (ling.is_some() || in_tray),
                     app: idx.map(|i| self.running[i].key.clone()),
+                    alive: idx.is_none() && (ling.is_some() || in_tray),
                     special: Special::None,
                     name: pin.name.clone(),
                 },
@@ -839,8 +841,8 @@ impl App {
                 a.key.clone(),
                 DockTarget {
                     source: Some(source),
-                    pinned: false,
                     alive: !has_windows,
+                    pinned: false,
                     app: has_windows.then(|| a.key.clone()),
                     special: Special::None,
                     name: a.name,
@@ -864,8 +866,8 @@ impl App {
                 DockTarget {
                     source: None,
                     pinned: true,
-                    alive: false,
                     app: None,
+                    alive: false,
                     special: Special::Downloads(path),
                     name: String::new(),
                 },
@@ -881,7 +883,7 @@ impl App {
         });
         targets.insert(
             KEY_TRASH.into(),
-            DockTarget { source: None, pinned: true, alive: false, app: None, special: Special::Trash, name: String::new() },
+            DockTarget { source: None, pinned: true, app: None, alive: false, special: Special::Trash, name: String::new() },
         );
         self.targets = targets;
         self.dock.set_entries(entries);
@@ -940,13 +942,30 @@ impl App {
     }
 
     fn launch(&mut self, key: &str, src: &Source) {
-        system::open(&src.parse_name());
-        if self.settings.launch_bounce {
-            self.dock.bounce(key);
+        self.launch_target(key, &src.parse_name());
+    }
+
+    fn launch_target(&mut self, key: &str, target: &str) {
+        if !self.launch_batch.start(Instant::now(), key) {
+            return;
         }
+        let origin = self.dock.icon_rect(key).map(|(x, y, w, h)| macrust_ui::launch::Point {
+            x: (x + w * 0.5).round() as i32,
+            y: (y + h * 0.5).round() as i32,
+        });
+        if self.settings.launch_bounce && system::animation_effects_enabled() {
+            self.dock.bounce(key);
+            self.dock_s.dirty = true;
+        }
+        // The origin is passed only to our Finder. Other programs get their
+        // normal ShellExecute launch, no intervention in their HWNDs.
+        system::open_from(target, "", origin);
     }
 
     fn dock_click(&mut self, key: &str) {
+        if self.launch_batch.contains(Instant::now(), key) {
+            return;
+        }
         let n = self.targets.get(key).and_then(|t| t.app.as_deref()).and_then(|k| self.app_by_key(k)).map(|a| {
             let min = a.windows.iter().filter(|&&w| winops::is_minimized(w)).count();
             format!("{} windows, {min} minimized", a.windows.len())
@@ -954,8 +973,8 @@ impl App {
         trace(format!("dock click {}: {}", report::file_name(key), n.unwrap_or_else(|| "not running".into())));
         let Some(t) = self.targets.get(key).cloned() else { return };
         match t.special {
-            Special::Downloads(p) => system::open(&p),
-            Special::Trash => system::open("shell:RecycleBinFolder"),
+            Special::Downloads(p) => self.launch_target(key, &p),
+            Special::Trash => self.launch_target(key, "shell:RecycleBinFolder"),
             Special::None => {
                 let app = t.app.as_deref().and_then(|k| self.app_by_key(k)).cloned();
                 match (app, t.source) {
@@ -978,7 +997,6 @@ impl App {
                     }
                     // Running in the tray: a second launch makes single-instance
                     // apps show their window, which is what the Dock does.
-                    (None, Some(src)) if t.alive => system::open(&src.parse_name()),
                     (None, Some(src)) => self.launch(key, &src),
                     _ => {}
                 }
@@ -1670,6 +1688,7 @@ impl App {
 
     fn show_search(&mut self) {
         self.close_menu(false);
+        self.spot.set_reduce_motion(!system::animation_effects_enabled());
         self.spot.show();
         self.spot_clock = Instant::now();
         self.spot_s.dirty = true;
@@ -2367,6 +2386,10 @@ impl App {
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED if is_bar => self.configure(true),
             WM_SETTINGCHANGE if is_bar => {
+                let reduce = !system::animation_effects_enabled();
+                self.spot.set_reduce_motion(reduce);
+                self.spot_s.dirty = self.spot.shown();
+                self.x.set_reduce_motion(reduce);
                 const SPI_SETDESKWALLPAPER: usize = 0x14;
                 // lParam is a string only for the wParam == 0 broadcasts.
                 let topic = if wp.0 == 0 && lp.0 != 0 {

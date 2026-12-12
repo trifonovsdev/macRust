@@ -9,6 +9,7 @@ pub mod files;
 pub mod genie;
 pub mod gfx;
 pub mod glass;
+pub mod launch;
 pub mod glyphs;
 pub mod menu;
 pub mod menubar;

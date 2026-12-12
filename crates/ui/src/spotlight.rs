@@ -78,6 +78,7 @@ pub struct Spotlight {
     rows: Vec<Row>,
     sel: usize,
     visible: bool,
+    reduce_motion: bool,
     open: Tween,
     list: Spring,
     hl: Spring,
@@ -103,6 +104,7 @@ impl Spotlight {
             rows: Vec::new(),
             sel: 0,
             visible: false,
+            reduce_motion: false,
             open: Tween::new(0.0),
             list: Spring::new(0.0, 0.28, 0.9).epsilon(0.002),
             hl: Spring::new(0.0, 0.16, 1.0).epsilon(0.002),
@@ -142,12 +144,22 @@ impl Spotlight {
         self.visible || !self.open.settled() || self.open.value > 0.0
     }
 
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
+        if reduce {
+            self.open.finish();
+            self.list.snap(self.list.target);
+            self.hl.snap(self.hl.target);
+            self.scroll.snap(self.scroll.target);
+        }
+    }
+
     pub fn show(&mut self) {
         if self.visible {
             return;
         }
         self.visible = true;
-        self.open.to(1.0, OPEN_S, ease_out);
+        if self.reduce_motion { self.open.snap(1.0); } else { self.open.to(1.0, OPEN_S, ease_out); }
         self.all_selected = !self.query.is_empty();
         self.caret = self.query.len();
         self.blink = 0.0;
@@ -158,7 +170,7 @@ impl Spotlight {
             return;
         }
         self.visible = false;
-        self.open.to(0.0, CLOSE_S, smoothstep);
+        if self.reduce_motion { self.open.snap(0.0); } else { self.open.to(0.0, CLOSE_S, smoothstep); }
     }
 
     pub fn query(&self) -> String {
@@ -170,7 +182,8 @@ impl Spotlight {
         self.sel = 0;
         self.hl.snap(0.0);
         self.scroll.snap(0.0);
-        self.list.to(self.rows.len().min(MAX_ROWS) as f32);
+        let count = self.rows.len().min(MAX_ROWS) as f32;
+        if self.reduce_motion { self.list.snap(count); } else { self.list.to(count); }
     }
 
     /// Replaces the icon of a row once it is loaded.
@@ -212,6 +225,10 @@ impl Spotlight {
             self.scroll.to(self.sel as f32);
         } else if self.sel as f32 > top + max - 1.0 {
             self.scroll.to(self.sel as f32 - max + 1.0);
+        }
+        if self.reduce_motion {
+            self.hl.snap(self.hl.target);
+            self.scroll.snap(self.scroll.target);
         }
     }
 
@@ -435,7 +452,8 @@ impl Spotlight {
         let cx = bx + BODY_W * s / 2.0;
         let (lx, ly) = (bx - px, by - ptop);
         // Scale about the panel's top center.
-        let tr = Transform::from_row(k, 0.0, 0.0, k, cx + (lx - cx) * k, by + (ly - by) * k);
+        let dy = (1.0 - t) * 7.0 * s;
+        let tr = Transform::from_row(k, 0.0, 0.0, k, cx + (lx - cx) * k, by + (ly - by) * k + dy);
         let paint = Paint {
             shader: Pattern::new(l.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, t.clamp(0.0, 1.0), tr),
             ..Paint::default()
@@ -471,6 +489,7 @@ impl Spotlight {
                     if let Some(p) = gfx::surface(bx, by, bw, bh, r) {
                         gfx::fill(&mut c, &p, th.panel());
                         gfx::stroke(&mut c, &p, th.panel_border(), 1.0);
+                        gfx::glass_edge(&mut c, &p, s.max(1.0), th.dark, if th.dark { 0.65 } else { 0.80 });
                     }
                     if th.dark
                         && let Some(p) = gfx::surface(bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0, r - 1.0)
@@ -605,6 +624,23 @@ mod tests {
 
     /// The panel only grows while opening and only shrinks while closing,
     /// and each ends on an exact value, so the last frame is the crisp body.
+    #[test]
+    fn reduced_motion_finishes_reveals_and_small_selection_moves() {
+        let mut sp = Spotlight::new();
+        sp.show();
+        sp.update(0.016);
+        assert!(sp.animating());
+        sp.set_reduce_motion(true);
+        assert!(!sp.animating());
+        sp.set_rows((0..12).map(|_| Row { title: "Item".into(), subtitle: String::new(), icon: None, glyph: Glyph::App }).collect());
+        sp.select(9);
+        assert_eq!(sp.hl.value, 9.0);
+        assert_eq!(sp.scroll.value, 2.0);
+        assert!(!sp.animating());
+        sp.hide();
+        assert!(!sp.shown());
+    }
+
     #[test]
     fn open_and_close_are_monotonic_and_end_exactly() {
         let mut sp = Spotlight::new();

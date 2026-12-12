@@ -4,6 +4,7 @@
 
 pub mod art;
 mod draw;
+mod motion;
 pub mod field;
 pub mod format;
 pub mod layout;

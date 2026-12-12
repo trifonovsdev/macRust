@@ -137,6 +137,7 @@ pub struct ControlCenter {
     /// Seconds along the opening; closing runs it back to zero.
     phase: f32,
     closing: bool,
+    reduce_motion: bool,
     /// 0 = off, 1 = on: Wi-Fi disc, Bluetooth disc, Dark Mode circle.
     toggles: [Tween; 3],
     hover: Option<Hit>,
@@ -159,6 +160,7 @@ impl ControlCenter {
             pill_w: Cell::new(90.0 * scale),
             phase: 0.0,
             closing: false,
+            reduce_motion: false,
             toggles,
             hover: None,
             pressed: None,
@@ -189,7 +191,7 @@ impl ControlCenter {
 
     fn sync_toggles(&mut self) {
         for (t, on) in self.toggles.iter_mut().zip(toggle_targets(&self.state)) {
-            t.to(on, TOGGLE_SECS, ease_out_quad);
+            if self.reduce_motion { t.snap(on); } else { t.to(on, TOGGLE_SECS, ease_out_quad); }
         }
     }
 
@@ -226,8 +228,19 @@ impl ControlCenter {
         WinRect { x: win.x + ox as i32, y: win.y + oy as i32, w: (W * s).round() as i32, h: h.round() as i32 }
     }
 
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
+        if reduce {
+            self.phase = if self.closing { 0.0 } else { OPEN_CONTENT };
+            self.sync_toggles();
+        }
+    }
+
     pub fn close(&mut self) {
         self.closing = true;
+        if self.reduce_motion {
+            self.phase = 0.0;
+        }
     }
     pub fn closing(&self) -> bool {
         self.closing
@@ -506,7 +519,8 @@ impl ControlCenter {
                 layer.fill(Color::TRANSPARENT);
                 self.draw_content(layer, ctx);
                 let paint = tiny_skia::PixmapPaint { opacity: content_a, ..Default::default() };
-                pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+                let lift = (5.0 * self.scale * (1.0 - content_a)).round() as i32;
+                pm.draw_pixmap(0, lift, layer.as_ref(), &paint, Transform::identity(), None);
             }
         }
     }
@@ -577,6 +591,7 @@ impl ControlCenter {
             let (cx, cy) = (d.0 + d.2 / 2.0, d.1 + d.3 / 2.0);
             if let Some(p) = gfx::circle(cx, cy, d.2 / 2.0) {
                 gfx::fill(pm, &p, mix(off_disc, on_disc, on));
+                gfx::glass_edge(pm, &p, s.max(1.0) * 0.75, dark, (1.0 - 0.62 * on).clamp(0.0, 1.0));
                 if lit(disc) {
                     gfx::fill(pm, &p, rgba(0, 0, 0, 0.12));
                 }

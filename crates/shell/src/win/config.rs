@@ -50,8 +50,9 @@ pub struct Settings {
     pub banners: bool,
     /// Install a downloaded update at the next start of the shell.
     pub auto_update: bool,
-    /// Bounce a Dock icon while its app opens ("Animate opening applications").
+    /// Optional brief launch confirmation in the Dock.
     pub launch_bounce: bool,
+    pub window_opening: bool,
     /// "scale" or "genie" ("Minimise windows using").
     pub minimize_effect: String,
     /// Folders open in macRust's own file manager; false hands them to
@@ -73,6 +74,7 @@ impl Default for Settings {
             banners: true,
             auto_update: true,
             launch_bounce: false,
+            window_opening: true,
             minimize_effect: "scale".into(),
             file_manager: true,
         }
@@ -133,6 +135,7 @@ pub fn load_settings() -> Settings {
             "banners" => s.banners = b,
             "auto_update" => s.auto_update = b,
             "animate_opening" => s.launch_bounce = b,
+            "window_opening" => s.window_opening = b,
             "minimize_effect" if matches!(v, "scale" | "genie") => s.minimize_effect = v.to_string(),
             "file_manager" => s.file_manager = v != "explorer",
             _ => {}
@@ -167,11 +170,11 @@ pub fn save_settings(s: &Settings) {
         "# macRust settings. Restart macRust after editing.\nversion = {}\n\
          icon_size = {}\nmagnified_size = {}\nmagnification = {}\nhide_taskbar = {}\nreserve_dock_space = {}\n\
          # auto | light | dark\nappearance = {}\ntray_icons = {}\nbanners = {}\nauto_update = {}\n\
-         # bounce a Dock icon while its app opens\nanimate_opening = {}\n\
+         # one brief launch hop; animate new Finder windows\nanimate_opening = {}\nwindow_opening = {}\n\
          # minimize windows using: scale | genie\nminimize_effect = {}\n\
          # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n",
         SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
-        s.auto_update, s.launch_bounce, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" }
+        s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" }
     );
     let _ = std::fs::write(settings_path(), text);
 }

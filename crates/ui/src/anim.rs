@@ -98,16 +98,17 @@ impl Spring {
     }
 }
 
-/// One launch hop as measured on macOS 26 at 60 fps: half a sine, 0.70 s,
-/// no squash, no overshoot and no pause on the floor.
-pub const BOUNCE_PERIOD: f32 = 0.70;
+/// A short confirmation pulse, not a progress animation: never repeat it.
+pub const BOUNCE_PERIOD: f32 = 0.210;
+pub const BOUNCE_APEX: f32 = 0.082;
 
-/// Height (0..1 of the peak) of the dock launch bounce at `t` seconds; hops repeat.
+/// Continuous velocity at the start, the apex, and the landing.
 pub fn launch_bounce(t: f32) -> f32 {
-    if t < 0.0 {
+    if t <= 0.0 || t >= BOUNCE_PERIOD {
         return 0.0;
     }
-    (std::f32::consts::PI * (t % BOUNCE_PERIOD) / BOUNCE_PERIOD).sin().max(0.0)
+    let blend = if t < BOUNCE_APEX { t / BOUNCE_APEX } else { (BOUNCE_PERIOD - t) / (BOUNCE_PERIOD - BOUNCE_APEX) };
+    smoothstep(blend)
 }
 
 pub fn smoothstep(u: f32) -> f32 {
@@ -142,6 +143,10 @@ impl Tween {
             return;
         }
         *self = Self { value: self.value, from: self.value, target, t: 0.0, duration: duration.max(1e-3), ease };
+    }
+
+    pub fn finish(&mut self) {
+        self.snap(self.target);
     }
 
     pub fn snap(&mut self, v: f32) {
@@ -214,12 +219,12 @@ mod tests {
     }
 
     #[test]
-    fn bounce_is_half_a_sine_of_0_70_s() {
-        assert!(launch_bounce(0.0) < 1e-3);
-        assert!((launch_bounce(0.35) - 1.0).abs() < 1e-3);
-        assert!((launch_bounce(0.175) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
-        assert!(launch_bounce(BOUNCE_PERIOD * 0.999) < 0.01);
-        assert!((BOUNCE_PERIOD - 0.70).abs() < 1e-6);
+    fn launch_pulse_has_a_fast_apex_and_one_exact_landing() {
+        assert_eq!(launch_bounce(0.0), 0.0);
+        assert_eq!(launch_bounce(BOUNCE_APEX), 1.0);
+        assert_eq!(launch_bounce(BOUNCE_APEX * 0.5), 0.5);
+        assert_eq!(launch_bounce(BOUNCE_PERIOD), 0.0);
+        assert_eq!(launch_bounce(4.0), 0.0);
     }
 
     #[test]

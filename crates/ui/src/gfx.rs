@@ -4,8 +4,8 @@
 use std::cell::OnceCell;
 
 use tiny_skia::{
-    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Shader, Stroke,
-    Transform,
+    Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, Rect, Shader,
+    SpreadMode, Stroke, Transform,
 };
 
 pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
@@ -114,6 +114,24 @@ pub fn paint(color: Color) -> Paint<'static> {
     p.set_color(color);
     p.anti_alias = true;
     p
+}
+
+/// A glass rim follows the exact body path, including continuous corners.
+/// Directional highlight opposite a much fainter glint prevents a uniform
+/// white outline. This inexpensive material does not sample other windows.
+pub fn glass_edge(pm: &mut Pixmap, path: &Path, px: f32, dark: bool, strength: f32) {
+    let r = path.bounds();
+    let stops = if dark { [0.46, 0.15, 0.04, 0.19] } else { [0.92, 0.39, 0.12, 0.56] };
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(r.left(), r.top()),
+        Point::from_xy(r.left() + r.width() * 0.72, r.bottom()),
+        [0.0, 0.24, 0.68, 1.0].into_iter().zip(stops)
+            .map(|(at, a)| GradientStop::new(at, rgba(255, 255, 255, a * strength))).collect(),
+        SpreadMode::Pad, Transform::identity(),
+    ) else { return };
+    let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+    let stroke = Stroke { width: px, ..Stroke::default() };
+    pm.stroke_path(path, &paint, &stroke, Transform::identity(), None);
 }
 
 pub fn fill(pm: &mut Pixmap, path: &Path, color: Color) {
