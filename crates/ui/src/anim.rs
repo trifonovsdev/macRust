@@ -13,19 +13,24 @@ pub struct Spring {
     pub velocity: f32,
     pub target: f32,
     stiffness: f32,
-    friction: f32,
+    decay: f32,
+    frequency: f32,
+    regime: std::cmp::Ordering,
     epsilon: f32,
 }
 
 impl Spring {
     pub fn new(value: f32, response: f32, damping: f32) -> Self {
         let omega = TAU / response.max(0.01);
+        let damping = damping.max(0.0);
         Self {
             value,
             velocity: 0.0,
             target: value,
             stiffness: omega * omega,
-            friction: 2.0 * damping * omega,
+            decay: damping * omega,
+            frequency: omega * (1.0 - damping * damping).abs().sqrt(),
+            regime: damping.total_cmp(&1.0),
             epsilon: 0.0005,
         }
     }
@@ -52,14 +57,35 @@ impl Spring {
             return false;
         }
         // A stalled frame slows the animation down instead of teleporting it.
-        let mut left = dt.clamp(0.0, 0.064);
-        while left > 1e-6 {
-            let h = left.min(1.0 / 480.0);
-            let accel = -self.stiffness * (self.value - self.target) - self.friction * self.velocity;
-            self.velocity += accel * h;
-            self.value += self.velocity * h;
-            left -= h;
+        let t = dt.clamp(0.0, 0.064);
+        if t == 0.0 {
+            return true;
         }
+        // Closed-form response relative to the *current* target. There is no
+        // integration step to tune to the display refresh rate. For overdamping
+        // use two decaying exponentials rather than cosh, which can overflow.
+        let a = self.decay;
+        let w = self.frequency;
+        let (c, s) = match self.regime {
+            std::cmp::Ordering::Less => {
+                let (sin, cos) = (w * t).sin_cos();
+                let envelope = (-a * t).exp();
+                (envelope * cos, envelope * sin / w)
+            }
+            std::cmp::Ordering::Equal => {
+                let envelope = (-a * t).exp();
+                (envelope, envelope * t)
+            }
+            std::cmp::Ordering::Greater => {
+                let slow = (-self.stiffness / (a + w) * t).exp();
+                let fast = (-(a + w) * t).exp();
+                ((slow + fast) * 0.5, (slow - fast) * 0.5 / w)
+            }
+        };
+        let x = self.value - self.target;
+        let v = self.velocity;
+        self.value = self.target + x * c + (v + a * x) * s;
+        self.velocity = v * c - (a * v + self.stiffness * x) * s;
         if (self.value - self.target).abs() < self.epsilon && self.velocity.abs() < self.epsilon * 8.0 {
             self.snap(self.target);
             return false;
@@ -142,6 +168,27 @@ impl Tween {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_motion_matches_across_refresh_rates() {
+        for damping in [0.6, 1.0, 1.5] {
+            let at = |hz: usize| {
+                let mut s = Spring::new(0.0, 0.52, damping);
+                for goal in [1.0, -0.5] {
+                    s.to(goal);
+                    for _ in 0..hz / 6 {
+                        s.step(1.0 / hz as f32);
+                    }
+                }
+                (s.value, s.velocity)
+            };
+            let (x, v) = at(60);
+            for hz in [30, 90, 120, 144, 240] {
+                let (y, u) = at(hz);
+                assert!((x - y).abs() < 0.00001 && (v - u).abs() < 0.0001);
+            }
+        }
+    }
 
     #[test]
     fn spring_settles_on_target() {

@@ -84,6 +84,7 @@
 
 | Flag | What it does |
 |---|---|
+| `--files [path]` | open only the file browser; leave the taskbar alone |
 | `--install` | start at sign-in (HKCU Run key) and start now |
 | `--uninstall` | remove from sign-in and bring the taskbar back |
 | `--restore` | only bring the taskbar back |
@@ -94,6 +95,19 @@
 (`macrust.exe --watch <pid>`) restores it if the shell crashes or is ended from
 Task Manager, and the next start restores it first too. To restore it by hand,
 press Win+R and run `macrust.exe --restore`.
+
+## File browser
+
+Start `macrust.exe --files` to use the file browser without the desktop shell.
+Ctrl+1 and Ctrl+2 switch between icons and list. Alt+P or the toolbar button
+to the left of Search toggles the preview pane. This choice persists and the
+pane hides automatically below 760 points. With a single item selected, press
+Space for Quick Look. Navigate with the arrows and dismiss with Space, Escape
+or a click outside. Motion follows the Windows animation preference in Finder.
+
+Previews use the Windows thumbnail provider without opening the default
+application. Unsupported types display an icon and metadata. Video playback
+and multipage document browsing are not provided.
 
 ## Settings
 
@@ -121,6 +135,7 @@ You can look at the UI on any OS:
 
 ```sh
 cargo run --release -p macrust-ui --example preview -- out
+cargo run --release -p macrust-ui --example files -- out/files
 cargo test -p macrust-ui
 ```
 
@@ -132,8 +147,8 @@ crates/shell   Windows host: layered windows, input, window tracking, shell icon
 ```
 
 - **Windows:** each component is a layered window (`UpdateLayeredWindow`) with per-pixel alpha. Fully transparent pixels let clicks through, so the Dock's window can be wider than the Dock.
-- **Rendering:** `tiny-skia` draws on the CPU with SIMD. Text is Inter, rasterized with `ab_glyph`, with a glyph cache and quarter-pixel horizontal positioning. Corners are continuous-curvature squircles rather than circular arcs.
-- **Motion:** every animation is a spring, as in SwiftUI. An interrupted animation keeps its velocity instead of jumping.
+- **Rendering:** `tiny-skia` draws on the CPU with SIMD. Text is Inter, rasterized with `ab_glyph`, with a glyph cache and quarter-pixel horizontal positioning. Corners use continuous curvature; capsules have circular ends.
+- **Motion:** closed-form springs preserve velocity on retargeting. The Dock uses timed curves for zoom and launch bounce.
 - **Idle cost:** frames are drawn only while something moves, paced to the display with `DwmFlush`. At rest the process sleeps in `GetMessage`; the only timers are the clock and a one-second status tick.
 - **Glass:** the menu bar and the Dock reserve their strips of the work area, so the desktop is always behind them. The Dock refracts a lightly blurred copy of the wallpaper: a rounded-rectangle distance field gives the rim's bend and highlight, only the rim is computed per pixel, and the flat middle is copied from a cache.
 - **Tray:** a hidden window of the class `Shell_TrayWnd` sits above Explorer's, so `Shell_NotifyIcon` calls land in macRust first; each one is also forwarded to Explorer, which stays consistent if macRust exits.
@@ -152,7 +167,6 @@ Frame cost at 2x scale on a small cloud VM (a desktop CPU is faster):
 
 ## Roadmap
 
-- A Finder-style file browser
 - Dock auto-hide, dragging icons, minimized windows in the Dock (via DWM thumbnails)
 - Mission Control, Launchpad
 - App menus in the menu bar (Win32 apps expose them through `HMENU`)

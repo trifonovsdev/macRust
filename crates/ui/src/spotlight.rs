@@ -56,7 +56,7 @@ const FIELD_H: f32 = 54.0;
 const ROW_H: f32 = 44.0;
 const MAX_ROWS: usize = 8;
 const LIST_PAD: f32 = 6.0;
-const RADIUS: f32 = 16.0;
+const RADIUS: f32 = 20.0;
 const MARGIN_X: f32 = 44.0;
 const MARGIN_TOP: f32 = 30.0;
 const MARGIN_BOTTOM: f32 = 70.0;
@@ -421,9 +421,13 @@ impl Spotlight {
         let lw = (BODY_W * s + 2.0 * px).ceil() as u32;
         let lh = (self.body_height() + ptop + pbot).ceil() as u32;
         let mut layer = self.layer.borrow_mut();
-        if layer.as_ref().is_none_or(|l| l.width() != lw || l.height() < lh) {
+        // An empty search field only occupies a fraction of the window.
+        // Avoid copying eight invisible rows into every opening frame. Once
+        // results appear, grow once to the largest result list.
+        let empty = self.rows.is_empty() && self.list.settled();
+        if layer.as_ref().is_none_or(|l| l.width() != lw || l.height() < lh || (empty && l.height() != lh)) {
             let max_h = (FIELD_H + 1.0 + MAX_ROWS as f32 * ROW_H + 2.0 * LIST_PAD) * s + ptop + pbot;
-            *layer = Pixmap::new(lw, max_h.ceil() as u32);
+            *layer = Pixmap::new(lw, if empty { lh } else { max_h.ceil() as u32 });
         }
         let Some(l) = layer.as_mut() else { return };
         self.draw_body_at(l, ctx, px, ptop);
@@ -459,15 +463,17 @@ impl Spotlight {
             let mut chrome = self.chrome.borrow_mut();
             if chrome.as_ref().is_none_or(|(k, _)| *k != key) {
                 *chrome = Pixmap::new(pm.width(), pm.height()).map(|mut c| {
-                    let r = RADIUS * s;
+                    // A standalone search field is a capsule. The expanded
+                    // list uses a smaller, continuous panel corner.
+                    let r = if bh <= fh + 0.5 { bh * 0.5 } else { RADIUS * s };
                     ctx.shadow(r, 26.0 * s).draw(&mut c, bx, by + 16.0 * s, bw, bh, gfx::fade(th.shadow(), 1.1));
                     ctx.shadow(r, 1.5 * s).draw(&mut c, bx, by, bw, bh, rgba(0, 0, 0, 0.1));
-                    if let Some(p) = gfx::squircle(bx, by, bw, bh, r) {
+                    if let Some(p) = gfx::surface(bx, by, bw, bh, r) {
                         gfx::fill(&mut c, &p, th.panel());
                         gfx::stroke(&mut c, &p, th.panel_border(), 1.0);
                     }
                     if th.dark
-                        && let Some(p) = gfx::squircle(bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0, r - 1.0)
+                        && let Some(p) = gfx::surface(bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0, r - 1.0)
                     {
                         gfx::stroke(&mut c, &p, th.panel_rim(), 1.0);
                     }

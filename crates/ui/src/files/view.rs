@@ -21,6 +21,8 @@ pub mod vk {
     pub const TAB: u32 = 0x09;
     pub const RETURN: u32 = 0x0D;
     pub const ESCAPE: u32 = 0x1B;
+    pub const SPACE: u32 = 0x20;
+    pub const P: u32 = 0x50;
     pub const PRIOR: u32 = 0x21;
     pub const NEXT: u32 = 0x22;
     pub const END: u32 = 0x23;
@@ -45,7 +47,7 @@ pub mod vk {
     pub const OEM_PERIOD: u32 = 0xBE;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     pub name: String,
     pub path: String,
@@ -53,7 +55,7 @@ pub struct Place {
     pub eject: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Section {
     pub title: &'static str,
     pub places: Vec<Place>,
@@ -105,6 +107,7 @@ pub enum Hit {
     Forward,
     ViewIcons,
     ViewList,
+    Preview,
     NewFolder,
     Search,
     SearchClear,
@@ -169,6 +172,13 @@ pub struct Browser {
     pub list: Listing,
     pub view: View,
     pub show_pathbar: bool,
+    pub show_preview: bool,
+    pub(super) quick_look: bool,
+    pub(super) look_phase: f32,
+    reduce_motion: bool,
+    preview_key: Option<String>,
+    preview_pending: bool,
+    pub(super) sidebar_cache: std::cell::RefCell<Option<super::draw::SidebarCache>>,
     pub sections: Vec<Section>,
     /// Display names of roots ("C:\" -> "Локальный диск (C:)") for the path bar.
     pub root_names: Vec<(String, String)>,
@@ -216,6 +226,13 @@ impl Browser {
             list,
             view: View::Icons,
             show_pathbar: true,
+            show_preview: false,
+            quick_look: false,
+            look_phase: 0.0,
+            reduce_motion: false,
+            preview_key: None,
+            preview_pending: false,
+            sidebar_cache: std::cell::RefCell::default(),
             sections: Vec::new(),
             root_names: Vec::new(),
             history: History::default(),
@@ -246,8 +263,31 @@ impl Browser {
         }
     }
 
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
+        if reduce {
+            self.scroll = self.target;
+            self.look_phase = if self.quick_look { 1.0 } else { 0.0 };
+            self.dirty = true;
+        }
+    }
+
+    fn set_quick_look(&mut self, visible: bool) {
+        self.slow_rename = None;
+        self.press = None;
+        self.quick_look = visible;
+        if self.reduce_motion {
+            self.look_phase = if visible { 1.0 } else { 0.0 };
+        }
+        self.dirty = true;
+    }
+
+    fn look_moving(&self) -> bool {
+        if self.quick_look { self.look_phase < 1.0 } else { self.look_phase > 0.0 }
+    }
+
     pub fn frame(&self) -> Frame {
-        layout::frame(self.w, self.h, self.scale, self.view, self.show_pathbar)
+        layout::frame(self.w, self.h, self.scale, self.view, self.show_pathbar).with_preview(self.show_preview)
     }
 
     pub fn resize(&mut self, w: f32, h: f32, scale: f32) {
@@ -311,6 +351,9 @@ impl Browser {
     /// The context-menu key: the menu of the selection, at its item, or of
     /// the folder background.
     pub fn menu_key(&mut self) -> Vec<Action> {
+        if self.quick_look {
+            return Vec::new();
+        }
         let f = self.frame();
         let s = self.scale;
         let paths = self.selected_paths();
@@ -365,6 +408,8 @@ impl Browser {
         // Coming up out of a folder selects it, as Finder does.
         let from_child = model::parent(&self.path).is_some_and(|p| model::same_path(&p, path));
         let child_name = from_child.then(|| model::leaf(&self.path).to_string());
+        self.quick_look = false;
+        self.look_phase = 0.0;
         self.path = path.to_string();
         self.list.clear();
         self.load = Load::Loading;
@@ -494,6 +539,27 @@ impl Browser {
         vec![Action::SaveOptions]
     }
 
+    pub fn toggle_preview(&mut self) -> Vec<Action> {
+        self.show_preview = !self.show_preview;
+        self.slow_rename = None;
+        self.clamp_scroll();
+        if let Some(pos) = self.list.cursor.filter(|&c| self.list.is_selected(c)) {
+            self.ensure_visible(pos);
+            self.scroll = self.target;
+        }
+        self.dirty = true;
+        vec![Action::SaveOptions]
+    }
+
+    pub(super) fn preview_entry(&self) -> Option<&Entry> {
+        if self.list.selected_count() != 1 {
+            return None;
+        }
+        self.list.cursor.filter(|&p| self.list.is_selected(p))
+            .and_then(|p| self.list.entry(p))
+            .or_else(|| self.list.selected_entries().next())
+    }
+
     pub fn toggle_pathbar(&mut self) -> Vec<Action> {
         self.show_pathbar = !self.show_pathbar;
         self.clamp_scroll();
@@ -593,7 +659,12 @@ impl Browser {
     /// Wheel input in pixels (positive scrolls down). Notches animate;
     /// touchpad deltas apply at once so the content follows the fingers.
     pub fn wheel(&mut self, dy: f32, smooth: bool) {
-        self.target = (self.target + dy).clamp(0.0, self.max_scroll());
+        if self.quick_look {
+            return;
+        }
+        let smooth = smooth && !self.reduce_motion;
+        let origin = if smooth { self.target } else { self.scroll };
+        self.target = (origin + dy).clamp(0.0, self.max_scroll());
         if !smooth {
             self.scroll = self.target;
         }
@@ -622,6 +693,9 @@ impl Browser {
             self.target = bottom - f.content.h;
         }
         self.clamp_scroll();
+        if self.reduce_motion {
+            self.scroll = self.target;
+        }
         self.dirty = true;
     }
 
@@ -652,7 +726,7 @@ impl Browser {
     // -- time -------------------------------------------------------------
 
     pub fn animating(&self) -> bool {
-        (self.scroll - self.target).abs() > 0.5
+        self.look_moving() || self.scroll != self.target
             || self.scrollbar_t > 0.0
             || self.search_focus
             || self.rename.is_some()
@@ -660,22 +734,50 @@ impl Browser {
             || matches!(self.press, Some(Press::Band { .. }))
     }
 
+    /// Win32 timers are only needed at display cadence while pixels move.
+    /// The opaque scrollbar hold and the caret can sleep between changes.
+    pub fn timer_ms(&self) -> u32 {
+        if !self.animating() {
+            return 0;
+        }
+        if self.look_moving() || self.scroll != self.target || (0.0 < self.scrollbar_t && self.scrollbar_t <= 0.38)
+            || matches!(self.press, Some(Press::Band { .. }))
+        {
+            return 15;
+        }
+        let mut wait: f32 = 0.08;
+        if let Some((_, at)) = self.slow_rename {
+            wait = wait.min(at - self.time);
+        }
+        if self.search_focus || self.rename.is_some() {
+            wait = wait.min(0.53 - (self.time - self.caret_since).rem_euclid(0.53));
+        }
+        (wait * 1000.0).ceil().clamp(15.0, 80.0) as u32
+    }
+
     /// Advances animations by `dt` seconds.
     pub fn tick(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
         self.time += dt;
-        if (self.scroll - self.target).abs() > 0.5 {
-            // Critically damped approach: most of the distance in ~80 ms.
-            let k = 1.0 - (-dt * 22.0).exp();
-            self.scroll += (self.target - self.scroll) * k;
-            self.dirty = true;
-        } else if self.scroll != self.target {
-            self.scroll = self.target;
+        if self.look_moving() {
+            let duration = if self.quick_look { 0.16 } else { -0.12 };
+            self.look_phase = (self.look_phase + dt / duration).clamp(0.0, 1.0);
             self.dirty = true;
         }
+        if self.scroll != self.target {
+            let prev = self.scroll_y();
+            // The same distance in the same time at every refresh rate.
+            let k = 1.0 - (-dt * 22.0).exp();
+            self.scroll += (self.target - self.scroll) * k;
+            if (self.target - self.scroll).abs() <= 0.5 {
+                self.scroll = self.target;
+            }
+            self.dirty |= prev != self.scroll_y();
+        }
         if self.scrollbar_t > 0.0 {
+            let before = self.scrollbar_alpha();
             self.scrollbar_t = (self.scrollbar_t - dt).max(0.0);
-            self.dirty = true;
+            self.dirty |= before != self.scrollbar_alpha();
         }
         if self.search_focus || self.rename.is_some() {
             // Only the caret blinks; redraw on its phase changes.
@@ -737,6 +839,10 @@ impl Browser {
 
     /// What is under window pixel `x, y`.
     pub fn hit(&self, x: f32, y: f32, text: &Text) -> Hit {
+        if self.quick_look {
+            // Do not let pointer or native drag/drop hit items under the sheet.
+            return Hit::None;
+        }
         let f = self.frame();
         let s = self.scale;
         for i in 0..3 {
@@ -758,6 +864,9 @@ impl Browser {
             }
             if f.view_seg.contains(x, y) {
                 return if x < f.view_seg.x + f.view_seg.w / 2.0 { Hit::ViewIcons } else { Hit::ViewList };
+            }
+            if f.preview_button.contains(x, y) {
+                return Hit::Preview;
             }
             if f.new_folder.contains(x, y) {
                 return Hit::NewFolder;
@@ -879,15 +988,19 @@ impl Browser {
 
     pub fn mouse_move(&mut self, x: f32, y: f32, text: &Text) -> Vec<Action> {
         let f = self.frame();
-        let lit = f.lights().contains(x, y);
+        let lit = !self.quick_look && f.lights().contains(x, y);
         if lit != self.lights_hover {
             self.lights_hover = lit;
             self.dirty = true;
         }
         let h = self.hit(x, y, text);
         if h != self.hover {
+            // Moving across rows is not a visual change; the interaction
+            // model still receives the exact hit for selection and dragging.
+            let paints = |hit| matches!(hit, Hit::Back | Hit::Forward | Hit::ViewIcons | Hit::ViewList | Hit::Preview
+                | Hit::NewFolder | Hit::Place(..) | Hit::Eject(..) | Hit::Crumb(_) | Hit::Scrollbar);
+            self.dirty |= paints(h) || paints(self.hover);
             self.hover = h;
-            self.dirty = true;
         }
         let s = self.scale;
         match self.press.clone() {
@@ -972,6 +1085,13 @@ impl Browser {
 
     /// Left button down. `double` is the second click of a double-click.
     pub fn mouse_down(&mut self, x: f32, y: f32, mods: Mods, double: bool, text: &Text) -> Vec<Action> {
+        if self.quick_look {
+            let sheet = self.frame().quick_look();
+            if !sheet.contains(x, y) || sheet_close(sheet, self.scale).contains(x, y) {
+                self.set_quick_look(false);
+            }
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let hit = self.hit(x, y, text);
         self.hover = hit;
@@ -1093,6 +1213,7 @@ impl Browser {
             Hit::Forward => self.forward(),
             Hit::ViewIcons => self.set_view(View::Icons),
             Hit::ViewList => self.set_view(View::List),
+            Hit::Preview => self.toggle_preview(),
             Hit::NewFolder => self.new_folder(),
             Hit::SearchClear => {
                 self.search = Field::default();
@@ -1370,6 +1491,26 @@ impl Browser {
     /// A key press; returns None when the browser does not use the key (the
     /// host then lets Windows have it, e.g. Alt+F4 or Alt+Space).
     pub fn key(&mut self, key: u32, mods: Mods) -> Option<Vec<Action>> {
+        if self.quick_look {
+            match key {
+                vk::ESCAPE | vk::SPACE if !mods.alt => self.set_quick_look(false),
+                vk::LEFT | vk::UP | vk::RIGHT | vk::DOWN if !mods.alt && !self.list.is_empty() => {
+                    let pos = self.list.cursor.filter(|&c| self.list.is_selected(c))
+                        .or_else(|| self.list.selected_positions().first().copied()).unwrap_or_default();
+                    let next = if matches!(key, vk::LEFT | vk::UP) {
+                        pos.saturating_sub(1)
+                    } else {
+                        (pos + 1).min(self.list.len() - 1)
+                    };
+                    self.list.select_only(next);
+                    self.ensure_visible(next);
+                }
+                vk::W if mods.ctrl => return Some(vec![Action::Close]),
+                _ if mods.alt => return None,
+                _ => {} // Preview is read-only. Never pass Delete or Paste through.
+            }
+            return Some(Vec::new());
+        }
         if let Some(r) = self.field_key(key, mods) {
             return Some(r);
         }
@@ -1378,6 +1519,15 @@ impl Browser {
         let cursor = self.list.cursor;
         let ctrl_only = mods.ctrl && !mods.alt;
         let r = match key {
+            vk::P if mods.alt && !mods.ctrl && !self.editing() => self.toggle_preview(),
+            vk::SPACE if !self.editing() && !mods.ctrl && !mods.alt && !mods.shift
+                && (self.type_buf.is_empty() || self.time - self.type_at > TYPE_RESET)
+                && self.preview_entry().is_some() => {
+                    self.type_buf.clear();
+                    self.set_quick_look(true);
+                    Vec::new()
+                }
+            vk::ESCAPE if self.show_preview && self.frame().preview.w > 0.0 => self.toggle_preview(),
             vk::LEFT if mods.alt => self.back(),
             vk::RIGHT if mods.alt => self.forward(),
             vk::UP if mods.alt => self.up(),
@@ -1474,7 +1624,7 @@ impl Browser {
 
     /// Typed text: goes to a focused field, else selects by name.
     pub fn char(&mut self, c: char) -> Vec<Action> {
-        if c.is_control() {
+        if self.quick_look || c.is_control() {
             return Vec::new();
         }
         self.dirty = true;
@@ -1561,6 +1711,38 @@ impl Browser {
         Some((format!("e{size}:{ext}"), size, false))
     }
 
+    /// Keep a single high-resolution preview per window and at most one
+    /// request in flight. Holding the arrow keys cannot flood the icon worker.
+    fn request_preview(&mut self, out: &mut Vec<IconRequest>) {
+        let size = if self.quick_look || self.look_phase > 0.0 { 768 } else { 256 };
+        let request = self.preview_entry().filter(|e| !e.dir && THUMBS.contains(&e.ext.as_str())).map(|e| {
+            let path = self.path_of(e);
+            (format!("q:{size}:{}:{}:{path}", e.modified, e.size), path)
+        });
+        if request.as_ref().map(|(key, _)| key) != self.preview_key.as_ref()
+            && let Some(previous) = self.preview_key.take()
+        {
+            self.icons.remove(&previous);
+        }
+        if self.preview_pending || self.preview_key.is_some() {
+            return;
+        }
+        if let Some((key, path)) = request {
+            self.preview_key = Some(key.clone());
+            self.preview_pending = true;
+            self.icons.insert(key.clone(), IconSlot::Pending);
+            out.push(IconRequest { key, path, size, thumbnail: true });
+        }
+    }
+
+    pub(super) fn preview_image(&self) -> Option<&Image> {
+        let key = self.preview_key.as_ref()?;
+        match self.icons.get(key)? {
+            IconSlot::Ready(img) => Some(img),
+            _ => None,
+        }
+    }
+
     /// Icons the visible items need that nobody has asked for yet; they are
     /// marked pending.
     pub fn icon_requests(&mut self) -> Vec<IconRequest> {
@@ -1572,6 +1754,14 @@ impl Browser {
             View::List => layout::row_range(sy, sy + f.content.h, n, self.scale),
         };
         let mut out = Vec::new();
+        if self.quick_look && self.preview_entry().is_none() {
+            self.set_quick_look(false);
+        }
+        if f.preview.w > 0.0 || self.quick_look || self.look_phase > 0.0 {
+            self.request_preview(&mut out);
+        } else if let Some(previous) = self.preview_key.take() {
+            self.icons.remove(&previous);
+        }
         for pos in range {
             let Some(e) = self.list.entry(pos) else { continue };
             let Some((key, size, thumbnail)) = self.icon_key(e) else { continue };
@@ -1585,9 +1775,21 @@ impl Browser {
 
     /// An icon arrived (None: the shell had none).
     pub fn icon_loaded(&mut self, key: String, img: Option<Rc<Image>>) {
+        if key.starts_with("q:") {
+            self.preview_pending = false;
+            if self.preview_key.as_ref() != Some(&key) {
+                // A stale completion opens the slot for the latest selection.
+                self.dirty = true;
+                return;
+            }
+        }
         self.icons.insert(key, img.map(IconSlot::Ready).unwrap_or(IconSlot::Missing));
         self.dirty = true;
     }
+}
+
+pub(super) fn sheet_close(sheet: Rect, s: f32) -> Rect {
+    Rect::new(sheet.x + 10.0 * s, sheet.y + 8.0 * s, 26.0 * s, 26.0 * s)
 }
 
 /// "C:\x", "\\server\share", "D:" — text the search field treats as a path.
@@ -1794,6 +1996,111 @@ mod tests {
         assert_eq!(b.scroll_y(), 100.0);
         b.wheel(10_000.0, false);
         assert_eq!(b.scroll_y(), b.max_scroll().round());
+    }
+
+    #[test]
+    fn preview_toggles_preserve_selection_and_field_input() {
+        let mut b = browser();
+        b.list.select_only(23);
+        let m = Mods::default();
+        with_text(|text| {
+            let r = b.frame().preview_button;
+            assert_eq!(b.hit(r.x + 5.0, r.y + 5.0, text), Hit::Preview);
+            b.mouse_down(r.x + 5.0, r.y + 5.0, m, false, text);
+            b.mouse_up(r.x + 5.0, r.y + 5.0, text);
+            let f = b.frame();
+            assert!(b.show_preview && f.preview.w > 0.0);
+            assert_eq!(b.hit(f.preview.x + 5.0, f.preview.y + 5.0, text), Hit::None);
+            assert_eq!(b.preview_entry().unwrap().name, "file23.txt");
+        });
+        b.resize(640.0, 540.0, 1.0);
+        assert!(b.show_preview && b.frame().preview.w == 0.0);
+        b.resize(1060.0, 640.0, 1.0);
+        assert!(b.frame().preview.w > 0.0);
+        b.key(vk::ESCAPE, m);
+        assert!(!b.show_preview && b.list.is_selected(23));
+        b.key(vk::P, Mods { alt: true, ..m });
+        assert!(b.show_preview);
+        b.key(vk::P, Mods { alt: true, ..m });
+        assert!(!b.show_preview);
+        b.begin_rename(23);
+        b.key(vk::SPACE, m);
+        b.char(' ');
+        assert!(!b.show_preview && b.renaming().unwrap().1.text().contains(' '));
+    }
+
+    #[test]
+    fn quick_look_is_read_only_interruptible_and_honours_reduced_motion() {
+        let mut b = browser();
+        let m = Mods::default();
+        b.list.select_only(1);
+        b.key(vk::SPACE, m);
+        assert!(b.quick_look && b.animating());
+        b.tick(0.05);
+        let phase = b.look_phase;
+        b.key(vk::ESCAPE, m);
+        assert!(!b.quick_look && b.look_phase == phase);
+        b.tick(0.02);
+        assert!(b.look_phase < phase);
+        b.set_reduce_motion(true);
+        assert!(b.look_phase == 0.0 && !b.animating());
+        b.key(vk::SPACE, m);
+        assert_eq!(b.look_phase, 1.0);
+        b.key(vk::RIGHT, m);
+        assert!(b.list.is_selected(2));
+        assert!(b.key(vk::DELETE, m).unwrap().is_empty());
+        assert!(b.key(vk::V, Mods { ctrl: true, ..m }).unwrap().is_empty());
+        with_text(|text| {
+            assert!(b.drag_over(325.0, 266.0, text).is_none());
+            b.mouse_down(12.0, 12.0, m, false, text);
+        });
+        assert!(!b.quick_look && b.list.is_selected(2));
+        b.wheel(150.0, true);
+        assert_eq!(b.scroll_y(), 150.0);
+    }
+
+    #[test]
+    fn stale_preview_completions_are_discarded_and_selection_is_coalesced() {
+        let mut b = browser();
+        b.list.set_entries((1..=4).map(|i| Entry::new(format!("{i}.jpg"), false, i, 0, 0)).collect());
+        b.set_view(View::List);
+        b.toggle_preview();
+        b.list.select_only(0);
+        let request = b.icon_requests().into_iter().find(|r| r.thumbnail).unwrap();
+        assert_eq!(request.size, 256);
+        for pos in [1, 2, 3] {
+            b.list.select_only(pos);
+            assert!(b.icon_requests().is_empty());
+        }
+        b.icon_loaded(request.key, None);
+        let requests = b.icon_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.ends_with("4.jpg"));
+        b.icon_loaded(requests[0].key.clone(), None);
+        assert!(b.icon_requests().is_empty());
+        b.list.select_all();
+        b.icon_requests();
+        assert!(b.preview_key.is_none());
+        assert!(!b.icons.keys().any(|k| k.starts_with("q:")));
+    }
+
+    #[test]
+    fn idle_scrollbar_does_not_render_and_precision_input_interrupts_wheel() {
+        let mut b = browser();
+        b.wheel(250.0, true);
+        b.tick(0.016);
+        let prev = b.scroll;
+        b.wheel(3.0, false);
+        assert_eq!(b.scroll, prev + 3.0);
+        b.dirty = false;
+        for _ in 0..50 {
+            b.tick(0.016);
+            assert!(!b.dirty);
+        }
+        for _ in 0..30 {
+            b.tick(0.016);
+        }
+        assert!(b.dirty && b.timer_ms() == 0);
     }
 
     #[test]
