@@ -9,8 +9,8 @@ pub const TOOLBAR_H: f32 = 52.0;
 /// The sidebar floats this far from the window's top, left and bottom edges.
 pub const INSET: f32 = 8.0;
 pub const SIDEBAR_W: f32 = 200.0;
-/// Smaller than Tahoe's ≈18 pt: the window corner on Windows 11 is only 8 px.
-pub const SIDEBAR_R: f32 = 14.0;
+/// The inset surface has its own continuous corner, independent of the OS frame.
+pub const SIDEBAR_R: f32 = 18.0;
 
 pub const LIGHT_D: f32 = 14.0;
 pub const LIGHT_PITCH: f32 = 23.0;
@@ -28,7 +28,7 @@ pub const SB_TEXT_X: f32 = 46.0;
 pub const SB_SEL_L: f32 = 10.0;
 pub const SB_SEL_R: f32 = 9.0;
 pub const SB_SEL_H: f32 = 30.0;
-pub const SB_SEL_RADIUS: f32 = 10.0;
+pub const SB_SEL_RADIUS: f32 = SB_SEL_H / 2.0;
 pub const SB_FONT: f32 = 13.0;
 pub const SB_HEADER_FONT: f32 = 11.0;
 
@@ -119,6 +119,8 @@ pub struct Frame {
     pub search: Rect,
     pub view_seg: Rect,
     pub new_folder: Rect,
+    pub preview_button: Rect,
+    pub preview: Rect,
     pub title_x: f32,
     /// Column headers (list view only; zero height otherwise).
     pub header: Rect,
@@ -138,10 +140,18 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
     let mut x = w - RIGHT_PAD * s;
     let search_w = SEARCH_W * s;
     // A narrow window drops the search field width before anything else.
-    let room = x - nav.right() - 3.0 * TOOL_GAP * s - 2.0 * SEG_W * s - bh - 120.0 * s;
+    let can_preview = w >= 760.0 * s;
+    let preview_space = if can_preview { bh + TOOL_GAP * s } else { 0.0 };
+    let room = x - preview_space - nav.right() - 3.0 * TOOL_GAP * s - 2.0 * SEG_W * s - bh - 120.0 * s;
     let search_w = search_w.min(room).max(100.0 * s);
     x -= search_w;
     let search = Rect::new(x, cy - bh / 2.0, search_w, bh);
+    let preview_button = if can_preview {
+        x -= preview_space;
+        Rect::new(x, cy - bh / 2.0, bh, bh)
+    } else {
+        Rect::default()
+    };
     x -= TOOL_GAP * s + bh;
     let new_folder = Rect::new(x, cy - bh / 2.0, bh, bh);
     x -= TOOL_GAP * s + 2.0 * SEG_W * s;
@@ -162,6 +172,8 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
         search,
         view_seg,
         new_folder,
+        preview_button,
+        preview: Rect::default(),
         title_x: nav.right() + TITLE_GAP * s,
         header,
         content,
@@ -171,6 +183,26 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
 }
 
 impl Frame {
+    /// Bounding box shared by the Quick Look renderer and hit testing.
+    pub fn quick_look(&self) -> Rect {
+        let w = (self.w * 0.76).min(840.0 * self.s).round();
+        let h = (self.h * 0.84).min(660.0 * self.s).round();
+        Rect::new(((self.w - w) * 0.5).round(), ((self.h - h) * 0.5).round(), w, h)
+    }
+
+    /// Keep a full-width toolbar and breadcrumb bar. In compact windows hide
+    /// the inspector without forgetting the user's preference.
+    pub fn with_preview(mut self, enabled: bool) -> Self {
+        if enabled && self.preview_button.w > 0.0 {
+            let w = (self.toolbar.w * 0.30).clamp(212.0 * self.s, 300.0 * self.s).round();
+            self.content.w -= w;
+            self.header.w -= w;
+            let y = self.toolbar.bottom();
+            self.preview = Rect::new(self.content.right(), y, w, (self.pathbar.y - y).max(0.0));
+        }
+        self
+    }
+
     /// The traffic light `i` (0 close, 1 minimize, 2 zoom) as a circle box.
     pub fn light(&self, i: usize) -> Rect {
         let d = LIGHT_D * self.s;
@@ -343,6 +375,25 @@ pub fn row_range(y0: f32, y1: f32, n: usize, s: f32) -> std::ops::Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_never_covers_the_grid_header_or_breadcrumbs() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            for w in [640.0, 759.0, 760.0, 1111.0, 2048.0] {
+                for view in [View::List, View::Icons] {
+                    let f = frame(w * s, 640.0 * s, s, view, true).with_preview(true);
+                    assert_eq!(f.preview.w > 0.0, w >= 760.0);
+                    assert!(f.content.w >= 320.0 * s);
+                    assert!(!f.preview.intersects(&f.content));
+                    assert!(!f.preview.intersects(&f.header));
+                    assert!(!f.preview.intersects(&f.pathbar));
+                    assert!(f.view_seg.x > f.title_x);
+                    assert!(!f.preview_button.intersects(&f.search));
+                    assert!(!f.preview_button.intersects(&f.new_folder));
+                }
+            }
+        }
+    }
 
     #[test]
     fn frame_regions_tile_the_window() {

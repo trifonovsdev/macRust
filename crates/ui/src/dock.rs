@@ -136,6 +136,7 @@ pub struct Dock {
     slots: Vec<Slot>,
     mouse: Option<(f32, f32)>,
     last_mx: f32,
+    slab: RefCell<glass::DockSlab>,
     /// Magnification amount, 0..1.
     mag: Tween,
     tip: Tween,
@@ -166,6 +167,7 @@ impl Dock {
             slots: Vec::new(),
             mouse: None,
             last_mx: 0.0,
+            slab: RefCell::default(),
             mag: Tween::new(0.0),
             tip: Tween::new(0.0),
             tip_slot: None,
@@ -313,12 +315,25 @@ impl Dock {
     }
 
     pub fn animating(&self) -> bool {
-        !self.mag.settled()
+        self.tracking()
+            || !self.mag.settled()
             || !self.tip.settled()
             || self.slots.iter().any(|s| !s.appear.settled() || s.bounce.is_some())
     }
 
+    fn tracking(&self) -> bool {
+        self.cfg.magnify && self.mouse.is_some_and(|(x, _)| self.last_mx != x)
+    }
+
     pub fn update(&mut self, dt: f32) {
+        if let Some((x, _)) = self.mouse && self.tracking() {
+            // Smooth the centre of magnification only, never pointer events.
+            // A 12 ms time constant suppresses input jitter at any refresh rate.
+            self.last_mx += (x - self.last_mx) * (1.0 - (-dt.max(0.0) / 0.012).exp());
+            if (x - self.last_mx).abs() <= 0.15 * self.scale {
+                self.last_mx = x;
+            }
+        }
         self.mag.step(dt);
         self.tip.step(dt);
         for s in &mut self.slots {
@@ -342,17 +357,17 @@ impl Dock {
         let s = self.scale;
         let icon0 = self.cfg.icon * s;
         let tile0 = icon0 * TILE;
-        let mut cells: Vec<(Cell, f32)> = Vec::new();
+        let mut cells = Vec::with_capacity(self.slots.len() + 1);
         let has_apps = self.slots.iter().any(|x| x.e.section == Section::Apps);
         let mut sep_done = false;
         for (i, sl) in self.slots.iter().enumerate() {
             if sl.e.section == Section::Stacks && !sep_done && has_apps {
-                cells.push((Cell::Separator, SEP_W * self.v() * s));
+                cells.push((Cell::Separator, 0.0, SEP_W * self.v() * s));
                 sep_done = true;
             }
-            cells.push((Cell::Slot(i), tile0 * sl.appear.value.max(0.0)));
+            cells.push((Cell::Slot(i), 0.0, tile0 * sl.appear.value.max(0.0)));
         }
-        let total0: f32 = cells.iter().map(|c| c.1).sum();
+        let total0: f32 = cells.iter().map(|c| c.2).sum();
         let start0 = (win_w - total0) / 2.0;
         let amount = if self.cfg.magnify { self.mag.value.clamp(0.0, 1.0) } else { 0.0 };
         let maxf = (self.cfg.magnified / self.cfg.icon).max(1.0);
@@ -360,26 +375,28 @@ impl Dock {
         // The gap between icon boxes keeps its width; boxes and the separator scale.
         let gap0 = tile0 - icon0;
         let mut cum0 = start0;
-        let mut widths = Vec::with_capacity(cells.len());
-        for (c, w0) in &cells {
-            let f = 1.0 + (maxf - 1.0) * amount * bell((mx - (cum0 + w0 / 2.0)) / tile0);
+        let mut total = 0.0;
+        for (c, _, width) in &mut cells {
+            let w0 = *width;
+            if amount > 0.0 {
+                let f = 1.0 + (maxf - 1.0) * amount * bell((mx - (cum0 + w0 / 2.0)) / tile0);
+                *width = match c {
+                    Cell::Slot(i) => {
+                        let a = self.slots[*i].appear.value.max(0.0);
+                        (tile0 - gap0) * a * f + gap0 * a
+                    }
+                    Cell::Separator => w0 * f,
+                };
+            }
             cum0 += w0;
-            widths.push(match c {
-                Cell::Slot(i) => {
-                    let a = self.slots[*i].appear.value.max(0.0);
-                    (tile0 - gap0) * a * f + gap0 * a
-                }
-                Cell::Separator => w0 * f,
-            });
+            total += *width;
         }
-        let total: f32 = widths.iter().sum();
         // Centred on the screen whatever the cursor does (measured).
         let start = (win_w - total) / 2.0;
         let mut x = start;
-        let mut out = Vec::with_capacity(cells.len());
-        for ((c, _), w) in cells.iter().zip(&widths) {
-            out.push((*c, x, *w));
-            x += w;
+        for (_, left, width) in &mut cells {
+            *left = x;
+            x += *width;
         }
         let v = icon0 * ART;
         let bh = v * BAR;
@@ -390,7 +407,7 @@ impl Dock {
         let bg = (x0, (win_h - GAP_BOTTOM * s - bh).round(), x1 - x0, bh);
         // The box bottom: the tile is centred in the bar, the box adds the canvas margin.
         let icon_bottom = bg.1 + bh / 2.0 + icon0 / 2.0;
-        Geo { cells: out, bg, icon_bottom, icon0 }
+        Geo { cells, bg, icon_bottom, icon0 }
     }
 
     fn icon_box(&self, g: &Geo, slot: usize, x: f32, w: f32) -> (f32, f32, f32) {
@@ -435,8 +452,10 @@ impl Dock {
     }
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
+        if self.mouse.is_none() || !self.cfg.magnify {
+            self.last_mx = x;
+        }
         self.mouse = Some((x, y));
-        self.last_mx = x;
         self.mag.to(1.0, MAG_IN_S, smoothstep);
         self.refresh_hover();
     }
@@ -530,8 +549,8 @@ impl Dock {
         // No shadow: macOS 26 draws none under the dock.
         let shape = glass::Shape { x: bx, y: by, w: bw, h: bh, r: bh * RADIUS };
         match (&self.backdrop, &ctx.vibrancy) {
-            (Some(b), _) => b.dock(pm, shape, th.dark, s),
-            (None, Some(v)) => glass::dock_slab(pm, v, wr.x as f32, wr.y as f32, shape, th.dark, s),
+            (Some(b), _) => self.slab.borrow_mut().draw(pm, &b.vib, (0.0, 0.0), shape, th.dark, s),
+            (None, Some(v)) => self.slab.borrow_mut().draw(pm, v, (wr.x as f32, wr.y as f32), shape, th.dark, s),
             (None, None) => {
                 if let Some(path) = gfx::squircle(bx, by, bw, bh, shape.r) {
                     gfx::fill(pm, &path, th.dock_fallback());
@@ -724,6 +743,23 @@ mod tests {
             d.update(1.0 / 120.0);
         }
         assert!(d.tip.value < 0.01 && !d.animating());
+    }
+
+    #[test]
+    fn magnification_tracks_a_new_target_and_stops_rendering() {
+        let mut d = Dock::new(DockConfig { magnify: true, icon: 52.0, magnified: 104.0 });
+        d.mouse_move(100.0, 20.0);
+        d.mouse_move(300.0, 20.0);
+        d.update(1.0 / 120.0);
+        assert!(d.last_mx > 100.0 && d.last_mx < 300.0 && d.tracking());
+        for _ in 0..60 {
+            d.update(1.0 / 120.0);
+        }
+        assert!(!d.animating());
+        assert_eq!(d.last_mx, 300.0);
+        d.mouse_leave();
+        d.mouse_move(500.0, 20.0);
+        assert_eq!(d.last_mx, 500.0);
     }
 
     #[test]

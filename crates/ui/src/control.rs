@@ -132,6 +132,7 @@ pub struct ControlCenter {
     backdrop: Option<Backdrop>,
     material: RefCell<Option<(bool, Pixmap)>>,
     halo: RefCell<Option<Pixmap>>,
+    content_layer: RefCell<Option<Pixmap>>,
     pill_w: Cell<f32>,
     /// Seconds along the opening; closing runs it back to zero.
     phase: f32,
@@ -154,6 +155,7 @@ impl ControlCenter {
             backdrop: None,
             material: RefCell::new(None),
             halo: RefCell::new(None),
+            content_layer: RefCell::new(None),
             pill_w: Cell::new(90.0 * scale),
             phase: 0.0,
             closing: false,
@@ -493,12 +495,19 @@ impl ControlCenter {
         crate::panel::fade_all(pm, glass_a);
         if content_a >= 0.999 {
             self.draw_content(pm, ctx);
-        } else if content_a > 0.0
-            && let Some(mut layer) = Pixmap::new(pm.width(), pm.height())
-        {
-            self.draw_content(&mut layer, ctx);
-            crate::panel::fade_all(&mut layer, content_a);
-            pm.draw_pixmap(0, 0, layer.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+        } else if content_a > 0.0 {
+            // Reuse the opening layer for the closing animation too. Apply
+            // opacity during composition, not in another full-surface walk.
+            let mut slot = self.content_layer.borrow_mut();
+            if slot.as_ref().is_none_or(|p| p.width() != pm.width() || p.height() != pm.height()) {
+                *slot = Pixmap::new(pm.width(), pm.height());
+            }
+            if let Some(layer) = slot.as_mut() {
+                layer.fill(Color::TRANSPARENT);
+                self.draw_content(layer, ctx);
+                let paint = tiny_skia::PixmapPaint { opacity: content_a, ..Default::default() };
+                pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+            }
         }
     }
 
@@ -522,11 +531,10 @@ impl ControlCenter {
             let r = self.rect(h);
             self.module(pm, ctx, r, r.2 / 2.0, self.lit(h) && h != Hit::Dark);
         }
-        let mut sliders = vec![Hit::Sound];
-        if self.display {
-            sliders.insert(0, Hit::Display);
-        }
-        for h in sliders {
+        for h in [Hit::Display, Hit::Sound] {
+            if h == Hit::Display && !self.display {
+                continue;
+            }
             self.module(pm, ctx, self.slider(h), RADIUS * s, false);
         }
         let p = self.pill();

@@ -1,16 +1,28 @@
 //! Rendering of the file manager window. Content is drawn first and the
 //! toolbar, headers and bars on top, so nothing scrolled needs clipping.
 
-use tiny_skia::{Color, Pixmap};
+use tiny_skia::{Color, GradientStop, LinearGradient, Pixmap, Point, SpreadMode, Transform};
 
 use super::art::{self, Dir, PlaceIcon};
 use super::format;
 use super::layout::{self, Columns, Frame, Grid, Rect, View};
 use super::model::{self, Column, Entry};
-use super::view::{Browser, Hit, IconSlot, Load};
+use super::view::{Browser, Hit, IconSlot, Load, Section};
 use crate::Ctx;
 use crate::gfx::{self, Image, fade, rgba};
 use crate::text::{Text, Weight};
+
+/// Static chrome has its own layer. Traffic lights (which change on focus
+/// and hover) are composited separately. Never cache file content here.
+pub(super) struct SidebarCache {
+    layer: Pixmap,
+    scale: f32,
+    dark: bool,
+    active: bool,
+    path: String,
+    sections: Vec<Section>,
+    hit: Hit,
+}
 
 struct Pal {
     dark: bool,
@@ -43,9 +55,9 @@ impl Pal {
         let sel_dim = pick(rgba(220, 220, 222, 1.0), rgba(70, 70, 74, 1.0));
         Self {
             dark: d,
-            base: pick(rgba(240, 240, 241, 1.0), rgba(38, 38, 40, 1.0)),
+            base: pick(rgba(245, 246, 249, 1.0), rgba(31, 32, 36, 1.0)),
             content: pick(rgba(255, 255, 255, 1.0), rgba(30, 30, 32, 1.0)),
-            panel: pick(rgba(249, 249, 250, 1.0), rgba(48, 48, 51, 1.0)),
+            panel: pick(rgba(248, 249, 252, 1.0), rgba(48, 49, 54, 1.0)),
             panel_edge: pick(rgba(0, 0, 0, 0.07), rgba(255, 255, 255, 0.08)),
             stripe: pick(rgba(0, 0, 0, 0.04), rgba(255, 255, 255, 0.035)),
             label: t.label(),
@@ -57,7 +69,7 @@ impl Pal {
             tile: pick(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.12)),
             control: pick(rgba(255, 255, 255, 1.0), rgba(255, 255, 255, 0.16)),
             control_edge: pick(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.05)),
-            control_on: pick(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.16)),
+            control_on: pick(rgba(28, 33, 49, 0.09), rgba(255, 255, 255, 0.16)),
             hover: pick(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.07)),
             field: pick(rgba(255, 255, 255, 1.0), rgba(30, 30, 32, 1.0)),
             text_sel: pick(rgba(179, 215, 255, 1.0), rgba(63, 99, 139, 1.0)),
@@ -71,13 +83,29 @@ impl Pal {
 }
 
 fn rounded(pm: &mut Pixmap, r: Rect, radius: f32, c: Color) {
-    if let Some(p) = gfx::squircle(r.x, r.y, r.w, r.h, radius) {
+    if let Some(p) = gfx::surface(r.x, r.y, r.w, r.h, radius) {
         gfx::fill(pm, &p, c);
     }
 }
 
+/// The inset surface picks up cool ambient light at the top and a subtle
+/// neutral shade along the lower edge. Use a single fill, not a blur pass.
+fn glass_fill(pm: &mut Pixmap, r: Rect, radius: f32, top: Color, bottom: Color) {
+    let Some(path) = gfx::surface(r.x, r.y, r.w, r.h, radius) else { return };
+    let shader = LinearGradient::new(
+        Point::from_xy(r.x, r.y), Point::from_xy(r.x + 0.10 * r.w, r.bottom()),
+        vec![GradientStop::new(0.0, top), GradientStop::new(1.0, bottom)],
+        SpreadMode::Pad, Transform::identity(),
+    );
+    if let Some(shader) = shader {
+        gfx::fill_shader(pm, &path, shader);
+    } else {
+        gfx::fill(pm, &path, top);
+    }
+}
+
 fn rounded_stroke(pm: &mut Pixmap, r: Rect, radius: f32, c: Color, w: f32) {
-    if let Some(p) = gfx::squircle(r.x + w / 2.0, r.y + w / 2.0, r.w - w, r.h - w, radius) {
+    if let Some(p) = gfx::surface(r.x + w / 2.0, r.y + w / 2.0, r.w - w, r.h - w, radius) {
         gfx::stroke(pm, &p, c, w);
     }
 }
@@ -167,8 +195,9 @@ impl Browser {
     pub fn draw(&self, pm: &mut Pixmap, ctx: &Ctx) {
         let f = self.frame();
         let p = Pal::new(ctx, self.active);
-        pm.fill(p.base);
-        gfx::fill_rect(pm, f.toolbar.x, 0.0, f.toolbar.w, f.h, p.content);
+        // Opaque content is the majority of the surface. The sidebar layer
+        // covers the rest, so there is no second window-sized compositing pass.
+        pm.fill(p.content);
         self.draw_content(pm, ctx, &f, &p);
         self.draw_toolbar(pm, ctx, &f, &p);
         if self.view == View::List {
@@ -177,9 +206,15 @@ impl Browser {
             // Content scrolled under the toolbar gets an edge, as in Tahoe.
             gfx::fill_rect(pm, f.content.x, f.toolbar.bottom(), f.content.w, f.s.max(1.0).round(), p.separator);
         }
+        if f.preview.w > 0.0 {
+            self.draw_preview(pm, ctx, &f, &p);
+        }
         self.draw_bottom(pm, ctx, &f, &p);
         self.draw_sidebar(pm, ctx, &f, &p);
         self.draw_lights(pm, &f, &p);
+        if self.look_phase > 0.0 {
+            self.draw_quick_look(pm, ctx, &f, &p);
+        }
     }
 
     fn icon_image(&self, e: &Entry) -> Option<&Image> {
@@ -214,6 +249,125 @@ impl Browser {
                 let doc = if dark { &self.art.document_dark } else { &self.art.document };
                 doc.draw(pm, x.round(), y.round(), size.round(), 1.0, false);
             }
+        }
+    }
+
+    fn draw_quick_look(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let Some(e) = self.preview_entry() else { return };
+        let s = f.s;
+        let phase = crate::anim::smoothstep(self.look_phase);
+        let mut sheet = f.quick_look();
+        if sheet.h < 130.0 * s || sheet.w < 150.0 * s {
+            return;
+        }
+        let cx = sheet.x + sheet.w / 2.0;
+        let dy = (1.0 - phase) * 12.0 * s;
+        sheet.y += dy;
+        let radius = 19.0 * s;
+        gfx::fill_rect(pm, 0.0, 0.0, f.w, f.h, rgba(0, 0, 0, phase * 0.24));
+        ctx.shadow(radius, 15.0 * s).draw(pm, sheet.x, sheet.y + 7.0 * s, sheet.w, sheet.h, rgba(0, 0, 0, 0.39 * phase));
+        rounded(pm, sheet, radius, fade(p.panel, phase));
+        rounded_stroke(pm, sheet, radius, fade(p.panel_edge, phase), s);
+        let close = super::view::sheet_close(sheet, s);
+        let cy = close.y + close.h / 2.0;
+        art::clear_button(pm, close.x + close.w / 2.0, cy, 17.0 * s, fade(p.tertiary, phase), fade(p.panel, phase));
+        let fs = 13.0 * s;
+        let title = ellipsize_middle(&ctx.text, &e.name, fs, Weight::Bold, sheet.w - 88.0 * s);
+        let tw = ctx.text.measure(&title, fs, Weight::Bold);
+        ctx.text.draw(pm, &title, (cx - tw / 2.0).round(), baseline(&ctx.text, cy, fs), fs, Weight::Bold, fade(p.label, phase), None);
+        let image = self.preview_image();
+        let img = image.or_else(|| self.icon_image(e)).unwrap_or(if p.dark { &self.art.document_dark } else { &self.art.document });
+        let (w, h) = (img.base().width() as f32, img.base().height() as f32);
+        let max_side = if image.is_some() { f32::INFINITY } else { 154.0 * s };
+        let k = ((sheet.w - 44.0 * s) / w).min((sheet.h - 94.0 * s) / h).min(max_side / w.max(h));
+        let k = k * (0.958 + 0.042 * phase);
+        let x = (cx - w * k * 0.5).round();
+        let y = (sheet.y + (sheet.h - h * k) * 0.5 + 2.0 * s).round();
+        img.draw(pm, x, y, k * w.max(h), phase, false);
+        let kind = self.list.kinds.of(e);
+        let info = if e.dir { kind.to_owned() } else { format!("{kind} · {}", format::size(e.size, self.strings.ru)) };
+        let fs = 12.0 * s;
+        let info = ctx.text.ellipsize(&info, fs, Weight::Regular, sheet.w - 40.0 * s);
+        let tw = ctx.text.measure(&info, fs, Weight::Regular);
+        let base = baseline(&ctx.text, sheet.bottom() - 20.0 * s, fs);
+        ctx.text.draw(pm, &info, (cx - tw / 2.0).round(), base, fs, Weight::Regular, fade(p.secondary, phase), None);
+    }
+
+    /// The inspector never opens a file or launches its default app. It
+    /// uses the existing shell thumbnail worker and catalogued metadata.
+    fn draw_preview(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let r = snap(f.preview);
+        let s = f.s;
+        let hair = s.round().max(1.0);
+        let pad = (18.0 * s).round();
+        let width = r.w - 2.0 * pad;
+        let cx = r.x + 0.5 * r.w;
+        let clip = Some((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32));
+        gfx::fill_rect(pm, r.x, r.y, r.w, r.h, p.content);
+        gfx::fill_rect(pm, r.x, r.y + 6.0 * s, hair, r.h - 12.0 * s, p.separator);
+        let center = |pm: &mut Pixmap, text: &str, cy: f32, size: f32, weight: Weight, color: Color| {
+            let text = ellipsize_middle(&ctx.text, text, size, weight, width);
+            let tw = ctx.text.measure(&text, size, weight);
+            ctx.text.draw(pm, &text, (cx - tw * 0.5).round(), baseline(&ctx.text, cy, size), size, weight, color, clip);
+        };
+        let Some(e) = self.preview_entry() else {
+            let n = self.list.selected_count();
+            let label = if n == 0 { self.strings.no_selection.to_owned() } else { format::status(n, 0, None, self.strings.ru) };
+            center(pm, &label, r.y + r.h * 0.5, 13.0 * s, Weight::Medium, p.secondary);
+            return;
+        };
+        let mut y = r.y + pad;
+        let side = width.min((r.h - 110.0 * s).max(0.0)).round();
+        if side > 32.0 * s {
+            if let Some(img) = self.preview_image() {
+                let (iw, ih) = (img.base().width() as f32, img.base().height() as f32);
+                let scale = side / iw.max(ih);
+                let (dw, dh) = ((iw * scale).round(), (ih * scale).round());
+                let (x, top) = ((cx - dw / 2.0).round(), (y + (side - dh) * 0.35).round());
+                ctx.shadow(2.0 * s, 4.0 * s).draw(pm, x, top + 2.0 * s, dw, dh, rgba(0, 0, 0, 0.18));
+                img.draw(pm, x, top, side, 1.0, false);
+                y = top + dh;
+            } else {
+                let size = side.min(122.0 * s);
+                self.draw_icon(pm, e, cx - size * 0.5, y, size, p.dark);
+                y += size;
+            }
+        }
+        y += 24.0 * s;
+        center(pm, &e.name, y, 14.0 * s, Weight::Bold, p.label);
+        let kind = self.list.kinds.of(e);
+        let detail = if e.dir { kind.to_owned() } else { format!("{kind} · {}", format::size(e.size, self.strings.ru)) };
+        center(pm, &detail, y + 21.0 * s, 12.0 * s, Weight::Regular, p.secondary);
+        y += 47.0 * s;
+        if r.bottom() - y < 74.0 * s {
+            return;
+        }
+        let x = r.x + pad;
+        gfx::fill_rect(pm, x, y.round(), width, hair, p.separator);
+        y += 21.0 * s;
+        let fs = 12.0 * s;
+        ctx.text.draw(pm, self.strings.info, x, baseline(&ctx.text, y, fs), fs, Weight::Bold, p.label, clip);
+        let date = format::date(e.modified, self.now, self.tz, self.strings.ru);
+        let size = if e.dir { String::new() } else { format::size(e.size, self.strings.ru) };
+        let weight = Weight::Regular;
+        y += 14.0 * s;
+        for (label, value) in [(self.strings.kind, kind), (self.strings.size, size.as_str()), (self.strings.modified, date.as_str())] {
+            if value.is_empty() {
+                continue;
+            }
+            let lw = ctx.text.measure(label, fs, weight);
+            let vw = ctx.text.measure(value, fs, weight);
+            let stacked = lw + vw + 14.0 * s > width;
+            let row_h = if stacked { 42.0 } else { 26.0 } * s;
+            if y + row_h > r.bottom() - 6.0 * s {
+                break;
+            }
+            let base = baseline(&ctx.text, y + 12.0 * s, fs);
+            ctx.text.draw(pm, label, x, base, fs, weight, p.secondary, clip);
+            let (vx, vy) = if stacked { (x, base + 17.0 * s) } else { ((x + width - vw).round(), base) };
+            let shown = ctx.text.ellipsize(value, fs, weight, width);
+            ctx.text.draw(pm, &shown, vx, vy, fs, weight, p.label, clip);
+            y += row_h;
         }
     }
 
@@ -445,7 +599,9 @@ impl Browser {
             let sh = ctx.shadow(r.h / 2.0, 3.0 * s);
             sh.draw(pm, r.x, r.y + 1.0 * s, r.w, r.h, rgba(0, 0, 0, 0.1));
         }
-        rounded(pm, r, r.h / 2.0, p.control);
+        let top = if p.dark { rgba(255, 255, 255, 0.20) } else { p.control };
+        let bottom = if p.dark { rgba(255, 255, 255, 0.115) } else { rgba(250, 251, 253, 1.0) };
+        glass_fill(pm, r, r.h / 2.0, top, bottom);
         rounded_stroke(pm, r, r.h / 2.0, p.control_edge, s.max(1.0).round() * 0.75);
     }
 
@@ -504,6 +660,29 @@ impl Browser {
             p.label,
             (1.4 * s).max(1.0),
         );
+
+        // Show Preview: a split-view symbol whose right panel fills on activation.
+        if f.preview_button.w > 0.0 {
+            self.control(pm, ctx, f.preview_button, p);
+            let r = f.preview_button;
+            let cx = r.x + r.w * 0.5;
+            let cy = r.y + r.h * 0.5;
+            let on = f.preview.w > 0.0;
+            if on || pressed(Hit::Preview) {
+                let inset = 3.0 * s;
+                let inner = snap(Rect::new(r.x + inset, r.y + inset, r.w - 2.0 * inset, r.h - 2.0 * inset));
+                rounded(pm, inner, inner.h / 2.0, if on { fade(p.accent, 0.13) } else { p.hover });
+            }
+            let glyph = snap(Rect::new(cx - 8.5 * s, cy - 7.0 * s, 17.0 * s, 14.0 * s));
+            let ink = if on { p.accent } else { p.label };
+            let stroke = (1.4 * s).max(1.0);
+            rounded_stroke(pm, glyph, 3.0 * s, ink, stroke);
+            let line = (glyph.right() - 6.0 * s).round();
+            gfx::fill_rect(pm, line, glyph.y + s, stroke.round(), glyph.h - 2.0 * s, ink);
+            if on {
+                rounded(pm, Rect::new(line + s, glyph.y + s, 4.0 * s, glyph.h - 2.0 * s), s, fade(ink, 0.46));
+            }
+        }
 
         // Search field.
         let r = snap(f.search);
@@ -572,8 +751,8 @@ impl Browser {
         let t = s.max(1.0).round();
         let fs = layout::STATUS_FONT * s;
         let top = if f.pathbar.h > 0.0 { f.pathbar.y } else { f.status.y };
-        gfx::fill_rect(pm, f.content.x, top, f.content.w, f.h - top, p.content);
-        gfx::fill_rect(pm, f.content.x, top.round(), f.content.w, t, p.separator);
+        gfx::fill_rect(pm, f.status.x, top, f.status.w, f.h - top, p.content);
+        gfx::fill_rect(pm, f.status.x, top.round(), f.status.w, t, p.separator);
         if f.pathbar.h > 0.0 {
             let crumbs = self.crumbs();
             let boxes = self.crumb_boxes(&ctx.text);
@@ -599,7 +778,7 @@ impl Browser {
                     }
                 }
             }
-            gfx::fill_rect(pm, f.content.x, f.status.y.round(), f.content.w, t, p.separator);
+            gfx::fill_rect(pm, f.status.x, f.status.y.round(), f.status.w, t, p.separator);
         }
         let text = match self.load {
             Load::Loading if self.list.is_empty() => self.strings.loading.to_string(),
@@ -611,12 +790,43 @@ impl Browser {
     }
 
     fn draw_sidebar(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let w = (f.sidebar.right().round() as u32).min(pm.width());
+        let h = pm.height();
+        let hit = match self.hover {
+            Hit::Place(..) | Hit::Eject(..) => self.hover,
+            _ => Hit::None,
+        };
+        let mut cache = self.sidebar_cache.borrow_mut();
+        let valid = cache.as_ref().is_some_and(|c| {
+            c.layer.width() == w && c.layer.height() == h && c.scale == f.s && c.dark == p.dark
+                && c.active == self.active && c.hit == hit && c.path == self.path && c.sections == self.sections
+        });
+        if !valid {
+            let Some(mut layer) = Pixmap::new(w, h) else { return };
+            layer.fill(p.base);
+            self.paint_sidebar(&mut layer, ctx, f, p);
+            *cache = Some(SidebarCache {
+                layer, scale: f.s, dark: p.dark, active: self.active, path: self.path.clone(), sections: self.sections.clone(), hit,
+            });
+        }
+        if let Some(layer) = cache.as_ref() {
+            let stride = pm.width() as usize * 4;
+            let row = w as usize * 4;
+            for (dst, src) in pm.data_mut().chunks_exact_mut(stride).zip(layer.layer.data().chunks_exact(row)) {
+                dst[..row].copy_from_slice(src);
+            }
+        }
+        gfx::fill_rect(pm, w as f32, f.sidebar.y + 12.0 * f.s, 1.0, f.sidebar.h - 24.0 * f.s, p.panel_edge);
+    }
+
+    fn paint_sidebar(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
         let s = f.s;
         let sb = snap(f.sidebar);
         let r = layout::SIDEBAR_R * s;
         let sh = ctx.shadow(r, 5.0 * s);
         sh.draw(pm, sb.x, sb.y + 1.0 * s, sb.w, sb.h, if p.dark { rgba(0, 0, 0, 0.35) } else { rgba(0, 0, 0, 0.07) });
-        rounded(pm, sb, r, p.panel);
+        let bottom = if p.dark { rgba(39, 40, 46, 1.0) } else { rgba(235, 239, 246, 1.0) };
+        glass_fill(pm, sb, r, p.panel, bottom);
         rounded_stroke(pm, sb, r, p.panel_edge, s.max(1.0).round() * 0.75);
 
         let clip = Some((sb.x as i32, sb.y as i32, sb.right() as i32, sb.bottom() as i32));
@@ -636,17 +846,19 @@ impl Browser {
             }
             let place = &self.sections[si].places[pi];
             let current = !self.path.is_empty() && model::same_path(&place.path, &self.path);
-            if current {
+            let hovered = self.hover == Hit::Place(si, pi) || self.hover == Hit::Eject(si, pi);
+            if current || hovered {
                 let row = snap(Rect::new(
                     sb.x + layout::SB_SEL_L * s,
                     cy - layout::SB_SEL_H * s / 2.0,
                     sb.w - (layout::SB_SEL_L + layout::SB_SEL_R) * s,
                     layout::SB_SEL_H * s,
                 ));
-                rounded(pm, row, layout::SB_SEL_RADIUS * s, if p.dark { rgba(255, 255, 255, 0.1) } else { rgba(0, 0, 0, 0.065) });
+                let color = if current { p.control_on } else { p.hover };
+                rounded(pm, row, layout::SB_SEL_RADIUS * s, color);
             }
-            let col = if current { p.accent } else { p.label };
-            let icol = if current { p.accent } else { fade(p.label, 0.8) };
+            let col = if current && self.active { p.accent } else { p.label };
+            let icol = if current && self.active { p.accent } else { fade(p.label, 0.8) };
             let isz = (layout::SB_ICON * s).round();
             art::place(pm, place.icon, (sb.x + layout::SB_ICON_X * s).round(), (cy - isz / 2.0).round(), isz, icol);
             let tx = (sb.x + layout::SB_TEXT_X * s).round();

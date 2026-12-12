@@ -45,7 +45,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Profile, SHStrDupW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -86,7 +86,7 @@ struct Win {
     watched: u64,
     last_refresh: Option<Instant>,
     last_tick: Instant,
-    anim: bool,
+    timer_ms: u32,
     tracking: bool,
     zoom_down: bool,
     /// (started, folder listed before in this process)
@@ -197,6 +197,15 @@ fn set_dark(hwnd: HWND, dark: bool) {
     }
 }
 
+fn reduce_motion() -> bool {
+    let mut enabled = 1i32;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+            Some(&mut enabled as *mut i32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    enabled == 0
+}
+
 pub fn register_class() {
     let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
     let wc = WNDCLASSEXW {
@@ -250,6 +259,8 @@ pub fn open(path: Option<String>, select: Option<String>) {
     b.list.sort = opts.sort;
     b.list.show_hidden = opts.hidden;
     b.show_pathbar = opts.pathbar;
+    b.show_preview = opts.preview;
+    b.set_reduce_motion(reduce_motion());
     b.sections = sections;
     b.root_names = roots;
     b.list.kinds.map = kinds;
@@ -267,7 +278,7 @@ pub fn open(path: Option<String>, select: Option<String>) {
         watched: 0,
         last_refresh: None,
         last_tick: Instant::now(),
-        anim: false,
+        timer_ms: 0,
         tracking: false,
         zoom_down: false,
         opening: None,
@@ -376,7 +387,7 @@ impl Win {
     /// Bookkeeping after every event: repaint, the animation timer, icon
     /// requests. Returns a new window title when it changed.
     fn after(&mut self, sh: &mut Shared) -> Option<String> {
-        let reqs = self.b.icon_requests();
+        let reqs = if self.b.dirty { self.b.icon_requests() } else { Vec::new() };
         if !reqs.is_empty() {
             for (key, img) in sh.request_icons(self.hwnd, reqs) {
                 self.b.icon_loaded(key, img);
@@ -387,20 +398,22 @@ impl Win {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
-        let anim = self.b.animating();
-        if anim && !self.anim {
-            self.last_tick = Instant::now();
-            unsafe { SetTimer(Some(self.hwnd), T_ANIM, 15, None) };
-        } else if !anim && self.anim {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_ANIM);
+        let interval = self.b.timer_ms();
+        if self.timer_ms != interval {
+            if interval == 0 {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_ANIM);
+                }
+            } else {
+                self.last_tick = Instant::now();
+                unsafe { SetTimer(Some(self.hwnd), T_ANIM, interval, None) };
             }
+            self.timer_ms = interval;
         }
-        self.anim = anim;
-        let title = self.b.title().to_string();
+        let title = self.b.title();
         (title != self.title).then(|| {
-            self.title = title.clone();
-            title
+            self.title = title.to_string();
+            self.title.clone()
         })
     }
 
@@ -504,6 +517,7 @@ const ID_SORT: u32 = 10;
 const ID_FOLDERS_FIRST: u32 = 14;
 const ID_HIDDEN: u32 = 20;
 const ID_PATHBAR: u32 = 21;
+const ID_PREVIEW: u32 = 22;
 const ID_NEW_FOLDER: u32 = 30;
 const ID_REFRESH: u32 = 32;
 const ID_EXPLORER: u32 = 40;
@@ -529,6 +543,7 @@ fn background_extras(b: &Browser) -> Vec<Extra> {
             ],
         },
         Extra::Item { id: ID_HIDDEN, label: format!("{}\tCtrl+Shift+.", s.show_hidden), checked: b.list.show_hidden },
+        Extra::Item { id: ID_PREVIEW, label: format!("{}\tAlt+P", s.show_preview), checked: b.show_preview },
         Extra::Item { id: ID_PATHBAR, label: s.show_path_bar.into(), checked: b.show_pathbar },
         Extra::Item { id: ID_REFRESH, label: format!("{}\tF5", s.refresh), checked: false },
         Extra::Separator,
@@ -553,6 +568,7 @@ fn own_command(b: &mut Browser, id: u32) -> Vec<Action> {
             vec![Action::SaveOptions]
         }
         ID_HIDDEN => b.toggle_hidden(),
+        ID_PREVIEW => b.toggle_preview(),
         ID_PATHBAR => b.toggle_pathbar(),
         ID_NEW_FOLDER => b.new_folder(),
         ID_REFRESH => vec![Action::Refresh],
@@ -659,6 +675,7 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
                     sh.opts.sort = w.b.list.sort;
                     sh.opts.hidden = w.b.list.show_hidden;
                     sh.opts.pathbar = w.b.show_pathbar;
+                    sh.opts.preview = w.b.show_preview;
                     sh.save_options();
                 });
             }
@@ -976,6 +993,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wp.0 as u32;
             let m = mods();
+            // Do not retrigger a toggle on auto-repeat; still permit typing
+            // repeated spaces and leave AltGr input alone.
+            if lp.0 & (1 << 30) != 0 && !m.ctrl && (key == vk::SPACE || (m.alt && key == vk::P))
+                && !with_win(hwnd, |w, _| w.b.editing()).unwrap_or(true)
+            {
+                return Some(LRESULT(0));
+            }
             // Text clipboard inside the search and rename fields.
             if m.ctrl && !m.alt && matches!(key, vk::C | vk::X | vk::V) {
                 let editing = with_win(hwnd, |w, _| w.b.editing().then(|| w.b.field_selection_text()).flatten()).flatten();
@@ -1035,6 +1059,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_SETTINGCHANGE => {
+            let reduce = reduce_motion();
+            with_win(hwnd, |w, _| w.b.set_reduce_motion(reduce));
+            finish(hwnd);
             let what = if lp.0 != 0 { unsafe { PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
             if what == "ImmersiveColorSet" && with_shared(|s| s.update_theme()) == Some(true) {
                 let dark = with_shared(|s| s.ctx.theme.dark).unwrap_or(false);

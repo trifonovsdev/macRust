@@ -44,14 +44,20 @@ pub fn folder(pm: &mut Pixmap, x: f32, y: f32, s: f32) {
     if let Some(p) = pb.finish() {
         grad(pm, &p, top, top + s * 0.4, rgba(76, 162, 236, 1.0), rgba(58, 142, 222, 1.0));
     }
+    // A recessed inner lip separates the tab from the translucent front.
+    let inset = s * 0.023;
+    if let Some(path) = gfx::squircle(l + inset, top + 0.119 * s, w - inset * 2.0, s * 0.14, 0.042 * s) {
+        grad(pm, &path, top + 0.12 * s, top + 0.18 * s, rgba(218, 243, 255, 0.98), rgba(151, 209, 250, 1.0));
+    }
     // Front plate.
     let fy = top + s * 0.15;
     let fh = s * 0.6;
     if let Some(p) = gfx::squircle(l, fy, w, fh, s * 0.07) {
-        grad(pm, &p, fy, fy + fh, rgba(128, 200, 252, 1.0), rgba(94, 176, 246, 1.0));
+        grad(pm, &p, fy, fy + fh, rgba(125, 207, 255, 1.0), rgba(56, 160, 247, 1.0));
+        gfx::stroke(pm, &p, rgba(22, 107, 213, 0.25), (s * 0.009).max(0.5));
     }
     // The lit top edge of the front plate.
-    if let Some(p) = gfx::squircle(l, fy, w, (s * 0.012).max(0.8), s * 0.006) {
+    if let Some(p) = gfx::surface(l + r * 0.55, fy, w - r * 1.1, (s * 0.012).max(0.8), s * 0.006) {
         gfx::fill(pm, &p, rgba(255, 255, 255, 0.45));
     }
 }

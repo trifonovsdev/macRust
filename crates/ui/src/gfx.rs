@@ -41,6 +41,31 @@ const C4: f32 = 0.074_911_39;
 const C5: f32 = 0.372_823_9;
 const C6: f32 = 0.169_060_13;
 
+/// A continuous corner has to start *before* its nominal radius. When two
+/// corners meet (a toolbar pill, a slider or a circular button), switch to
+/// true semicircles instead of squeezing the corners into a rounded box.
+pub fn surface(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let a = w.min(h) * 0.5;
+    if a <= 0.0 || r < a - 0.01 {
+        return squircle(x, y, w, h, r);
+    }
+    let b = x + w;
+    let d = y + h;
+    let k = a * 0.552_284_8;
+    let mut p = PathBuilder::new();
+    p.move_to(x + a, y);
+    p.line_to(b - a, y);
+    p.cubic_to(b - a + k, y, b, y + a - k, b, y + a);
+    p.line_to(b, d - a);
+    p.cubic_to(b, d - a + k, b - a + k, d, b - a, d);
+    p.line_to(x + a, d);
+    p.cubic_to(x + a - k, d, x, d - a + k, x, d - a);
+    p.line_to(x, y + a);
+    p.cubic_to(x, y + a - k, x + a - k, y, x + a, y);
+    p.close();
+    p.finish()
+}
+
 /// Rounded rectangle with continuous ("squircle") corners.
 pub fn squircle(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.0 || h <= 0.0 {
@@ -137,6 +162,10 @@ pub fn box_blur(buf: &mut [u8], w: usize, h: usize, ch: usize, r: usize, passes:
     if r == 0 || w == 0 || h == 0 {
         return;
     }
+    if ch == 4 && r == 3 {
+        blur_rgba7(buf, w, h, passes);
+        return;
+    }
     let n = w.max(h) * ch;
     let mut src = vec![0u8; n];
     for _ in 0..passes {
@@ -146,6 +175,42 @@ pub fn box_blur(buf: &mut [u8], w: usize, h: usize, ch: usize, r: usize, passes:
             blur_line(&src[..w * ch], row, w, ch, r);
         }
         blur_columns(buf, w, h, ch, r);
+    }
+}
+
+/// The two vibrancy levels both use a 7-pixel kernel. Seven independent
+/// byte streams let LLVM vectorise the entire row (including division by
+/// the constant 7). The largest biased sum is 7 * 255 + 3, safe in u16.
+fn blur_rgba7(buf: &mut [u8], w: usize, h: usize, passes: usize) {
+    #[inline]
+    fn filter(dst: &mut [u8], taps: [&[u8]; 7]) {
+        let [a, b, c, d, e, f, g] = taps;
+        let n = dst.len();
+        assert!(taps.iter().all(|row| row.len() >= n));
+        for i in 0..n {
+            let sum = a[i] as u16 + b[i] as u16 + c[i] as u16 + d[i] as u16 + e[i] as u16 + f[i] as u16 + g[i] as u16;
+            dst[i] = ((sum + 3) / 7) as u8;
+        }
+    }
+
+    let stride = w * 4;
+    let mut tmp = vec![0; stride * h];
+    let mut padded = vec![0; stride + 24];
+    for _ in 0..passes {
+        for (src, dst) in buf.chunks_exact(stride).zip(tmp.chunks_exact_mut(stride)) {
+            for i in [0, 4, 8] {
+                padded[i..i + 4].copy_from_slice(&src[..4]);
+                padded[stride + 12 + i..stride + 16 + i].copy_from_slice(&src[stride - 4..]);
+            }
+            padded[12..stride + 12].copy_from_slice(src);
+            filter(dst, std::array::from_fn(|i| &padded[i * 4..][..stride]));
+        }
+        for (y, dst) in buf[..stride * h].chunks_exact_mut(stride).enumerate() {
+            filter(dst, std::array::from_fn(|i| {
+                let row = (y + i).saturating_sub(3).min(h - 1);
+                &tmp[row * stride..][..stride]
+            }));
+        }
     }
 }
 
@@ -234,9 +299,12 @@ impl ShadowTex {
         let lead = pad + self.edge as i32;
         let mid = lead;
         let map = |t: i32, total: i32| -> usize {
-            if t < lead {
+            // Small capsule buttons have no room for two full corner
+            // patches. Meet at the midpoint instead of clipping the far side.
+            let limit = lead.min((total + 1) / 2);
+            if t < limit {
                 t.min(n - 1) as usize
-            } else if t >= total - lead {
+            } else if t >= total - limit {
                 (t - (total - n)).clamp(0, n - 1) as usize
             } else {
                 mid as usize
@@ -583,6 +651,23 @@ mod tests {
         assert!(bottom.alpha() > top.alpha(), "{top:?} {bottom:?}");
         assert!(bottom.alpha() < 80 && bottom.red() == 0, "{bottom:?}");
         assert_eq!(out.pixel(128, 250).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn fast_vibrancy_blur_is_bit_exact_even_for_tiny_inputs() {
+        for (w, h) in [(1, 1), (2, 5), (9, 1), (1, 10), (151, 37)] {
+            let mut reference: Vec<u8> = (0..w * h * 4).map(|i| (i * 227 + i / 3) as u8).collect();
+            let mut optimized = reference.clone();
+            for _ in 0..3 {
+                for row in reference.chunks_exact_mut(w * 4) {
+                    let original = row.to_vec();
+                    blur_line(&original, row, w, 4, 3);
+                }
+                blur_columns(&mut reference, w, h, 4, 3);
+                box_blur(&mut optimized, w, h, 4, 3, 1);
+                assert_eq!(optimized, reference);
+            }
+        }
     }
 
     #[test]

@@ -207,11 +207,11 @@ impl Listing {
 
     /// Adds a batch while a folder is still loading.
     pub fn extend(&mut self, more: Vec<Entry>) {
-        let cursor_name = self.cursor.and_then(|c| self.entry(c)).map(|e| e.name.clone());
-        self.selected.extend(std::iter::repeat_n(false, more.len()));
+        self.selected.resize(self.entries.len() + more.len(), false);
         self.entries.extend(more);
-        self.rebuild();
-        self.cursor = cursor_name.and_then(|n| self.position_of(&n));
+        // Existing storage indices are stable on append. Shift-select must
+        // keep its original anchor, not an item that just sorted before it.
+        self.resort_keep_cursor();
     }
 
     pub fn clear(&mut self) {
@@ -261,23 +261,21 @@ impl Listing {
     fn rebuild(&mut self) {
         let f = &self.filter;
         let show_hidden = self.show_hidden;
-        let mut vis: Vec<u32> = (0..self.entries.len() as u32)
-            .filter(|&i| {
-                let e = &self.entries[i as usize];
-                (show_hidden || !e.hidden()) && (f.is_empty() || e.lower.contains(f.as_str()))
-            })
-            .collect();
-        let (entries, sort, kinds) = (&self.entries, self.sort, &self.kinds);
-        vis.sort_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize], sort, kinds));
-        // A selected entry that is filtered out stops being selected: actions
-        // must only ever touch what the user sees.
-        let shown: HashSet<u32> = vis.iter().copied().collect();
-        for (i, s) in self.selected.iter_mut().enumerate() {
-            if *s && !shown.contains(&(i as u32)) {
-                *s = false;
+        let mut vis = std::mem::take(&mut self.visible);
+        vis.clear();
+        vis.reserve(self.entries.len());
+        for (i, e) in self.entries.iter().enumerate() {
+            if (show_hidden || !e.hidden()) && (f.is_empty() || e.lower.contains(f.as_str())) {
+                vis.push(i as u32);
+            } else if self.selected[i] {
+                // A filtered-out item must never be acted upon. Drop it here
+                // instead of building a second set of every visible index.
+                self.selected[i] = false;
+                self.selected_n -= 1;
             }
         }
-        self.selected_n = self.selected.iter().filter(|s| **s).count();
+        let (entries, sort, kinds) = (&self.entries, self.sort, &self.kinds);
+        vis.sort_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize], sort, kinds));
         self.visible = vis;
     }
 
@@ -311,7 +309,14 @@ impl Listing {
     }
 
     pub fn select_none(&mut self) {
-        self.selected.iter_mut().for_each(|s| *s = false);
+        if self.selected_n == 0 {
+            return;
+        }
+        if self.selected_n == 1 && let Some(i) = self.cursor.filter(|&p| self.is_selected(p)) {
+            self.set(i, false);
+            return;
+        }
+        self.selected.fill(false);
         self.selected_n = 0;
     }
 
@@ -636,6 +641,21 @@ mod tests {
         assert_eq!(l.selected_positions(), [2]);
         assert_eq!(l.cursor, Some(2));
         l.set_filter("c");
+        assert_eq!(l.selected_count(), 0);
+    }
+
+    #[test]
+    fn inserted_batch_keeps_the_shift_anchor_on_the_same_file() {
+        let mut l = Listing::default();
+        l.set_entries(vec![e("b", false), e("c", false), e("d", false)]);
+        l.select_only(1);
+        l.extend(vec![e("a", false)]);
+        l.move_to(3, true);
+        let selected: Vec<_> = l.selected_entries().map(|e| e.name.as_str()).collect();
+        assert_eq!(selected, ["c", "d"]);
+        l.set_filter("c");
+        assert_eq!(l.selected_count(), 1);
+        l.select_none();
         assert_eq!(l.selected_count(), 0);
     }
 

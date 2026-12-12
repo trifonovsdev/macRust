@@ -34,7 +34,9 @@ impl Reveal {
     pub fn close(&mut self) {
         if !self.closing {
             self.closing = true;
+            let velocity = self.value.velocity;
             self.value = Spring::new(self.value.value, 0.2, 1.0).epsilon(0.002);
+            self.value.velocity = velocity;
             self.value.to(0.0);
         }
     }
@@ -70,11 +72,11 @@ pub fn fade_all(pm: &mut Pixmap, a: f32) {
 pub fn body(pm: &mut Pixmap, ctx: &Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, s: f32) {
     let th = ctx.theme;
     ctx.shadow(r, 16.0 * s).draw(pm, x, y + 8.0 * s, w, h, if th.dark { rgba(0, 0, 0, 0.5) } else { rgba(0, 0, 0, 0.2) });
-    if let Some(p) = gfx::squircle(x, y, w, h, r) {
+    if let Some(p) = gfx::surface(x, y, w, h, r) {
         gfx::fill(pm, &p, th.panel());
         gfx::stroke(pm, &p, th.panel_border(), 1.0);
     }
-    if let Some(p) = gfx::squircle(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r - 1.0) {
+    if let Some(p) = gfx::surface(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r - 1.0) {
         gfx::stroke(pm, &p, th.panel_rim(), 1.0);
     }
 }
@@ -85,7 +87,7 @@ pub fn tile_color(th: Theme) -> Color {
 
 #[allow(clippy::too_many_arguments)]
 pub fn tile(pm: &mut Pixmap, th: Theme, x: f32, y: f32, w: f32, h: f32, r: f32, lit: bool) {
-    if let Some(p) = gfx::squircle(x, y, w, h, r) {
+    if let Some(p) = gfx::surface(x, y, w, h, r) {
         gfx::fill(pm, &p, tile_color(th));
         if lit {
             gfx::fill(pm, &p, if th.dark { rgba(255, 255, 255, 0.06) } else { rgba(0, 0, 0, 0.04) });
@@ -115,13 +117,13 @@ pub fn toggle(pm: &mut Pixmap, th: Theme, cx: f32, cy: f32, r: f32, on: bool, pr
 /// macOS 26 slider: a thick capsule whose filled part ends in a round knob.
 pub fn slider(pm: &mut Pixmap, ctx: &Ctx, x: f32, y: f32, w: f32, h: f32, v: f32) {
     let th = ctx.theme;
-    let track = gfx::squircle(x, y, w, h, h / 2.0);
+    let track = gfx::surface(x, y, w, h, h / 2.0);
     if let Some(p) = &track {
         gfx::fill(pm, p, if th.dark { rgba(255, 255, 255, 0.13) } else { rgba(0, 0, 0, 0.11) });
     }
     let kx = x + h / 2.0 + v.clamp(0.0, 1.0) * (w - h);
     // Ends under the knob centre, so no sliver of it shows past the knob.
-    if let Some(p) = gfx::squircle(x, y, (kx - x).max(h), h, h / 2.0) {
+    if let Some(p) = gfx::surface(x, y, (kx - x).max(h), h, h / 2.0) {
         gfx::fill(pm, &p, rgba(255, 255, 255, if th.dark { 0.92 } else { 1.0 }));
     }
     if !th.dark

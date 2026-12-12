@@ -42,17 +42,46 @@ fn app_icon() -> Rc<Image> {
     Rc::new(Image::new(pm))
 }
 
-fn photo(seed: u32) -> Rc<Image> {
-    let (w, h) = (256u32, 170u32);
+/// A deterministic alpine lake, drawn into a synthetic file thumbnail.
+/// Generated here so the offline previews never need a user's actual photos.
+fn photo(seed: u32, side: u32) -> Rc<Image> {
+    let w = side.max(128);
+    let h = w * 2 / 3;
     let mut pm = Pixmap::new(w, h).unwrap();
-    let hue = (seed * 47 % 255) as u8;
-    for y in 0..h {
-        let t = y as f32 / h as f32;
-        let c = rgba((hue as f32 * (1.0 - t) + 40.0 * t) as u8, (120.0 + 80.0 * t) as u8, (220.0 - 120.0 * t) as u8, 1.0);
-        gfx::fill_rect(&mut pm, 0.0, y as f32, w as f32, 1.0, c);
-    }
-    if let Some(p) = gfx::circle(180.0, 50.0, 22.0) {
-        gfx::fill(&mut pm, &p, rgba(255, 236, 170, 1.0));
+    let phase = (seed % 79) as f32 * 0.13;
+    let warm = seed.is_multiple_of(2);
+    let upper = if warm { [55.0, 68.0, 134.0] } else { [45.0, 112.0, 178.0] };
+    let lower = if warm { [255.0, 180.0, 134.0] } else { [207.0, 236.0, 249.0] };
+    let horizon = 0.66;
+    for (i, px) in pm.data_mut().chunks_exact_mut(4).enumerate() {
+        let x = (i as u32 % w) as f32 / w as f32;
+        let y = (i as u32 / w) as f32 / h as f32;
+        let water = y > horizon;
+        let wave = (y * 512.0 + (x * 18.0).sin()).sin() * 0.008 + (y * 293.0 + x * 14.0).cos() * 0.006;
+        let v = if water { 2.0 * horizon - y + wave } else { y };
+        let sun = ((x - 0.67) * 1.5).hypot(v - 0.32);
+        let mut rgb: [f32; 3] = std::array::from_fn(|c| {
+            let t = (v / 0.58).clamp(0.0, 1.0);
+            upper[c] + (lower[c] - upper[c]) * t + 38.0 * (-5.0 * sun).exp()
+        });
+        if sun < 0.063 {
+            rgb = [255.0, 245.0, 214.0];
+        }
+        for (z, shade) in [[131.0, 144.0, 185.0], [62.0, 97.0, 146.0], [32.0, 59.0, 95.0], [12.0, 37.0, 64.0]].iter().enumerate() {
+            let u = phase + 1.9 * z as f32 + 7.0 * x;
+            let peak = 0.356 + 0.095 * z as f32
+                + 0.089 * u.sin() + 0.036 * (3.7 * u).cos() + 0.009 * (14.3 * u).sin() + 0.004 * (33.0 * u).cos();
+            if v > peak {
+                let light = if v < peak + 0.036 && z == 0 { 0.38 } else { 0.0 };
+                rgb = std::array::from_fn(|c| shade[c] + (lower[c] - shade[c]) * light);
+            }
+        }
+        for c in 0..3 {
+            let blue = [15.0, 64.0, 97.0][c];
+            let out = if water { rgb[c] * 0.6 + blue * 0.4 + wave * 530.0 } else { rgb[c] };
+            px[c] = out.clamp(0.0, 255.0) as u8;
+        }
+        px[3] = 255;
     }
     Rc::new(Image::new(pm))
 }
@@ -146,8 +175,9 @@ fn kinds(ru: bool) -> Vec<(String, String)> {
 fn fill_icons(b: &mut Browser, text: &Text) {
     for r in b.icon_requests() {
         let ext = r.key.rsplit(['.', ':']).next().unwrap_or("").to_string();
-        let img = if r.thumbnail {
-            Some(photo(r.key.len() as u32))
+        let img = if r.thumbnail && ext != "pdf" {
+            let seed = r.path.bytes().map(u32::from).sum();
+            Some(photo(seed, r.size))
         } else {
             match ext.as_str() {
                 "docx" => Some(doc_icon(text, rgba(43, 87, 154, 1.0), "W")),
@@ -211,6 +241,28 @@ fn main() {
         }
     }
     // States: inactive window with rename, search, hover on lights, band.
+    for (name, dark, view, scale) in [
+        ("finder-preview-light", false, View::Icons, 1.0),
+        ("finder-preview-dark", true, View::List, 1.0),
+        ("finder-preview-2x", false, View::List, 2.0),
+        ("finder-preview-125", true, View::Icons, 1.25),
+    ] {
+        shot(&out, name, dark, scale, view, true, &|b, _| {
+            b.list.select_only(b.list.position_of("IMG_2531.jpeg").unwrap());
+            b.toggle_preview();
+        });
+    }
+    shot(&out, "finder-quick-look", false, 1.0, View::Icons, true, &|b, _| {
+        b.list.select_only(b.list.position_of("IMG_2531.jpeg").unwrap());
+        b.key(macrust_ui::files::view::vk::SPACE, Mods::default());
+        for _ in 0..22 {
+            b.tick(1.0 / 120.0);
+        }
+    });
+    shot(&out, "finder-preview-en", false, 1.0, View::List, false, &|b, _| {
+        b.list.select_only(b.list.position_of("Apple-iPhone-17-color-lineup-250909.zip").unwrap());
+        b.toggle_preview();
+    });
     shot(&out, "state-rename-en", false, 1.0, View::Icons, false, &|b, _| {
         b.list.select_only(4);
         b.begin_rename(4);

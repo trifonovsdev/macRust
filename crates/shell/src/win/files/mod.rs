@@ -81,6 +81,7 @@ pub struct Options {
     pub sort: Sort,
     pub hidden: bool,
     pub pathbar: bool,
+    pub preview: bool,
     /// Last window size, in points.
     pub w: i32,
     pub h: i32,
@@ -88,7 +89,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { view: View::Icons, sort: Sort::default(), hidden: false, pathbar: true, w: 920, h: 560 }
+        Self { view: View::Icons, sort: Sort::default(), hidden: false, pathbar: true, preview: false, w: 920, h: 560 }
     }
 }
 
@@ -117,6 +118,7 @@ fn load_options() -> Options {
             "folders_first" => o.sort.folders_first = b,
             "show_hidden" => o.hidden = b,
             "path_bar" => o.pathbar = b,
+            "preview" => o.preview = b,
             "width" => o.w = v.parse().unwrap_or(o.w).clamp(480, 4000),
             "height" => o.h = v.parse().unwrap_or(o.h).clamp(320, 3000),
             _ => {}
@@ -133,12 +135,13 @@ fn save_options(o: &Options) {
         Column::Kind => "kind",
     };
     let text = format!(
-        "# macRust file manager. Ctrl+Shift+. shows hidden files.\nview = {}\nsort = {col}\nascending = {}\nfolders_first = {}\nshow_hidden = {}\npath_bar = {}\nwidth = {}\nheight = {}\n",
+        "# macRust file manager. Ctrl+Shift+. shows hidden files.\nview = {}\nsort = {col}\nascending = {}\nfolders_first = {}\nshow_hidden = {}\npath_bar = {}\npreview = {}\nwidth = {}\nheight = {}\n",
         if o.view == View::List { "list" } else { "icons" },
         o.sort.ascending,
         o.sort.folders_first,
         o.hidden,
         o.pathbar,
+        o.preview,
         o.w,
         o.h
     );
@@ -230,7 +233,11 @@ impl Shared {
                 if self.icon_cache.len() > 4000 {
                     self.icon_cache.retain(|k, _| k.starts_with('e'));
                 }
-                self.icon_cache.insert(key.clone(), img.clone());
+                // A large preview is owned by its window, not by the global
+                // extension cache (thousands of these would retain >1 GiB).
+                if !key.starts_with("q:") {
+                    self.icon_cache.insert(key.clone(), img.clone());
+                }
                 for h in self.icon_waiting.remove(&key).unwrap_or_default() {
                     out.push((h, key.clone(), img.clone()));
                 }

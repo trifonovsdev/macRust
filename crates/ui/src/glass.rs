@@ -404,6 +404,47 @@ pub fn draw(pm: &mut Pixmap, v: &Vibrancy, mat: &Pixmap, ox: f32, oy: f32, shape
 /// no bevel, no lens and no shadow. `ox, oy` is the window's position in the
 /// sampler's coordinates.
 pub fn dock_slab(pm: &mut Pixmap, v: &Vibrancy, ox: f32, oy: f32, shape: Shape, dark: bool, scale: f32) {
+    render_dock(pm, v, (ox, oy), shape, dark, scale, None);
+}
+
+#[derive(PartialEq)]
+struct SlabKey {
+    id: u64,
+    origin: (f32, f32),
+    dark: bool,
+    scale: f32,
+    width: u32,
+    y: i32,
+    bottom: i32,
+}
+
+/// Only opaque pixels beyond the rim can be reused. Cache one horizontal
+/// strip, never a texture per zoom level; moving the window or a new capture
+/// changes the key, even if the shape stays put. The rim is always relit.
+#[derive(Default)]
+pub(crate) struct DockSlab {
+    key: Option<SlabKey>,
+    rows: Vec<std::ops::Range<usize>>,
+    pixels: Vec<u8>,
+}
+
+impl DockSlab {
+    pub fn draw(&mut self, pm: &mut Pixmap, v: &Vibrancy, origin: (f32, f32), shape: Shape, dark: bool, scale: f32) {
+        let y = (shape.y.floor() as i32 - 1).clamp(0, pm.height() as i32);
+        let bottom = ((shape.y + shape.h).ceil() as i32 + 1).clamp(y, pm.height() as i32);
+        let key = SlabKey { id: v.id, origin, dark, scale, width: pm.width(), y, bottom };
+        if self.key.as_ref() != Some(&key) {
+            let n = (bottom - y) as usize;
+            self.key = Some(key);
+            self.rows.clear();
+            self.rows.resize(n, 0..0);
+            self.pixels.resize(n * pm.width() as usize * 4, 0);
+        }
+        render_dock(pm, v, origin, shape, dark, scale, Some(self));
+    }
+}
+
+fn render_dock(pm: &mut Pixmap, v: &Vibrancy, (ox, oy): (f32, f32), shape: Shape, dark: bool, scale: f32, mut cache: Option<&mut DockSlab>) {
     if shape.w < 1.0 || shape.h < 1.0 {
         return;
     }
@@ -421,7 +462,29 @@ pub fn dock_slab(pm: &mut Pixmap, v: &Vibrancy, ox: f32, oy: f32, shape: Shape, 
     let dst = pm.data_mut();
     for y in y0..y1 {
         let fy = y as f32 + 0.5;
-        for x in x0..x1 {
+        let row = (y - y0) as usize;
+        let base = y as usize * stride;
+        let mut hit = x0..x0;
+        let mut span = 0..0;
+        if let Some(buf) = cache.as_ref()
+            && let Some(dx) = shape.inner_half_span(fy, scale + 1.0)
+        {
+            // Leave an extra pixel either side for subpixel coverage.
+            let left = ((cx - dx).ceil() as i32).clamp(x0, x1) as usize;
+            let right = ((cx + dx).floor() as i32).clamp(x0, x1) as usize;
+            if left < right {
+                span = left..right;
+                let old = &buf.rows[row];
+                let lo = old.start.max(left);
+                let hi = old.end.min(right);
+                if lo < hi {
+                    let start = row * stride;
+                    dst[base + 4 * lo..base + 4 * hi].copy_from_slice(&buf.pixels[start + 4 * lo..start + 4 * hi]);
+                    hit = lo as i32..hi as i32;
+                }
+            }
+        }
+        for x in (x0..hit.start).chain(hit.end..x1) {
             let fx = x as f32 + 0.5;
             let (d, nx, ny) = shape.sdf(fx, fy);
             let cov = (0.5 - d).clamp(0.0, 1.0);
@@ -456,6 +519,22 @@ pub fn dock_slab(pm: &mut Pixmap, v: &Vibrancy, ox: f32, oy: f32, shape: Shape, 
                 dst[o + k] = (col[k].clamp(0.0, 255.0) * cov + dst[o + k] as f32 * inv + 0.5).min(255.0) as u8;
             }
             dst[o + 3] = (255.0 * cov + dst[o + 3] as f32 * inv + 0.5).min(255.0) as u8;
+        }
+        if let Some(buf) = cache.as_mut() && !span.is_empty() {
+            let start = row * stride;
+            let old = &mut buf.rows[row];
+            for range in [span.start..span.end.min(old.start), old.end.max(span.start)..span.end] {
+                if !range.is_empty() {
+                    let (l, r) = (4 * range.start, 4 * range.end);
+                    buf.pixels[start + l..start + r].copy_from_slice(&dst[base + l..base + r]);
+                }
+            }
+            // Never merge disjoint spans: the gap may contain uninitialised glass.
+            if span.start > old.end || span.end < old.start {
+                *old = span;
+            } else {
+                *old = old.start.min(span.start)..old.end.max(span.end);
+            }
         }
     }
 }
@@ -551,6 +630,27 @@ impl Backdrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_glass_matches_reference_as_dock_moves_and_resizes() {
+        let mut bg = Pixmap::new(270, 100).unwrap();
+        for (i, px) in bg.data_mut().chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[i as u8, (i / 9) as u8, (i / 270) as u8, 255]);
+        }
+        let mut slab = DockSlab::default();
+        for v in [Vibrancy::new(&bg), Vibrancy::new(&bg)] {
+            for (dark, scale, ox) in [(false, 1.0, 0.0), (true, 2.0, 0.0), (true, 2.0, 9.0)] {
+                for (x, w) in [(60.0, 100.0), (31.2, 188.5), (72.0, 46.0), (-8.0, 50.0), (180.0, 96.0), (0.0, 270.0)] {
+                    let shape = Shape { x, y: 18.0, w, h: 60.0, r: 21.0 };
+                    let mut a = bg.clone();
+                    let mut b = a.clone();
+                    dock_slab(&mut a, &v, ox, 0.0, shape, dark, scale);
+                    slab.draw(&mut b, &v, (ox, 0.0), shape, dark, scale);
+                    assert!(a.data() == b.data(), "x={x}, w={w}, dark={dark}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn sdf_is_negative_inside_and_normals_point_out() {
