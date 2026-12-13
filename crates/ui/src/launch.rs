@@ -10,6 +10,13 @@ pub const ENTRANCE_S: f32 = 0.185;
 const DUPLICATE_WINDOW: Duration = Duration::from_millis(550);
 const MAX_RECENT: usize = 32;
 
+/// A third-party window cannot be asked to suppress its own DWM transition.
+/// Use the Dock thumbnail only when Windows' particular minimize/restore
+/// animation is already off, and the user's general motion setting is on.
+pub fn dock_thumbnail_allowed(client_motion: bool, native_minimize_motion: Option<bool>) -> bool {
+    client_motion && native_minimize_motion == Some(false)
+}
+
 /// Ignore accidental double clicks even if a window appears between clicks.
 /// Other apps never wait, and an app that failed can be retried after 550 ms.
 #[derive(Default)]
@@ -134,6 +141,14 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_thumbnail_never_competes_with_native_or_reduced_motion() {
+        assert!(dock_thumbnail_allowed(true, Some(false)));
+        assert!(!dock_thumbnail_allowed(true, Some(true)));
+        assert!(!dock_thumbnail_allowed(false, Some(false)));
+        assert!(!dock_thumbnail_allowed(true, None));
+    }
 
     fn path() -> Path {
         Path::new(WinRect { x: -210, y: -10, w: 850, h: 600 }, Some(Point { x: -120, y: 910 }), 1.5)

@@ -114,21 +114,28 @@ and multipage document browsing are not provided.
 Finder windows opened from the macRust Dock unfurl from the pinned icon
 using the reverse Genie (350 ms). One Finder window can also funnel into the
 Dock and unfold again on a Dock click. It uses the same curve in either
-direction, takes pixels only from Finder's own client, and swaps the cover
-for a synchronously painted real window without changing its final layout.
-Windows spanning displays, maximized layouts, and unsupported geometry
-fall back to the regular window behavior. Non-Dock Finder launches retain
-the short 185 ms lift/fade.
+direction, takes pixels only from Finder's own client, and switches to the
+real window after painting it. System transitions are suppressed only on
+the Finder window and its temporary cover, through the handoff. The raster
+is paced independently of the low-priority GUI timer. When repeated frames
+miss their budget, the window finishes normally rather than stuttering.
+Large, maximized and off-monitor windows skip the warp. Non-Dock Finder
+launches retain the short 185 ms lift/fade.
 
 To try just the regular Finder window opening with a synthetic bottom
-anchor and no shell, run `macrust.exe --files --from-dock sample`.
+anchor and no shell, run `macrust.exe --files --isolated-preview --from-dock sample`.
+The isolated preview does not forward requests to an installed Finder or
+write its settings.
 `window_opening = false` disables the new Finder motion in macRust settings;
 `animate_opening = true` enables the optional 210 ms icon hop. Finder,
 Spotlight and Control Center also respect Windows' Animation effects switch.
 
-Third-party apps launch normally. Existing Scale/Genie support for already
-open windows is unchanged, and there are no new process hooks, desktop
-capture, injections or desktop/OS settings for this Finder effect.
+Third-party apps launch normally. When an existing window is minimized or
+restored from the Dock, macRust can use the lighter DWM Scale transition
+only if native Windows minimize/restore animation is already off and
+general Animation effects are on. Otherwise Windows handles the action
+alone. macRust does not turn off those settings or change other apps'
+transition attributes, and does not add process hooks for this.
 
 ## Settings
 

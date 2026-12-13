@@ -1,7 +1,6 @@
-//! Minimize into a Dock icon and restore out of it with the macOS Genie
-//! (`macrust_ui::genie` draws it). The window is captured, Windows' own
-//! minimize animation is kept off, and a click-through layered overlay just
-//! below the Dock plays the warp at display refresh.
+//! Legacy shell snapshot renderer, no longer started for external windows.
+//! Finder warps its own render via files/motion.rs; other applications use
+//! the explicitly gated, documented DWM thumbnail route in scale.rs.
 //!
 //! No blink means the overlay's first frame is composed while the window is
 //! still on screen, and the window is back on screen before the last frame
@@ -16,11 +15,9 @@
 //! frame up until screen capture, which leaves our windows out, shows the
 //! real window under it.
 //!
-//! The Windows animation is one global setting (SPI_SETANIMATION,
-//! iMinAnimate). It stays off while the shell runs so that a minimize from a
-//! title bar plays the Genie too; a marker file puts it back after a crash
-//! (the `--watch` watchdog and the next start call `release_min_animate`). A
-//! user who turned the animation off in Windows gets no Genie either.
+//! Windows animation settings are not modified to play an effect. The old
+//! marker recovery remains only for a previous version that crashed while
+//! it was temporarily suppressing native minimize animation.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -47,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use super::capture::{self, Capture};
-use super::util::{data_dir, log, trace, wide};
+use super::util::{data_dir, trace, wide};
 use super::winops;
 
 /// Snapshots kept for restoring windows minimized with the Genie.
@@ -80,18 +77,16 @@ pub(super) fn spi_min_animate() -> Option<bool> {
     Some(ai.iMinAnimate != 0)
 }
 
-/// Changes the setting for this session only: not written to the profile and
-/// not broadcast, so a crash without the watchdog lasts until sign-out.
-fn spi_set_min_animate(on: bool) -> bool {
-    let mut ai = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: on as i32 };
+/// One-time recovery of a setting changed by an earlier macRust version.
+fn restore_legacy_min_animate() {
+    let mut ai = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 1 };
     unsafe {
-        SystemParametersInfoW(
+        let _ = SystemParametersInfoW(
             SPI_SETANIMATION,
             ai.cbSize,
             Some(&mut ai as *mut _ as *mut _),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
+        );
     }
 }
 
@@ -99,22 +94,19 @@ fn marker() -> std::path::PathBuf {
     data_dir().join("min-animation-off.txt")
 }
 
-/// Turns Windows' minimize animation off; the marker is written first, so a
-/// crash at any point leaves enough behind to turn it back on.
-pub(super) fn suppress() -> bool {
-    let _ = std::fs::write(marker(), "1");
-    if spi_set_min_animate(false) {
-        return true;
-    }
-    let _ = std::fs::remove_file(marker());
-    false
-}
-
-/// Puts Windows' minimize animation back if we turned it off. Safe to call
-/// from the watchdog, at start-up and from the panic hook.
+/// Undo only the old deployed marker's recorded override. Unknown marker
+/// contents, unreadable state, or a setting already back on cannot justify
+/// changing Windows' preferences. The marker is never written by this build.
 pub fn release_min_animate() {
-    if std::fs::remove_file(marker()).is_ok() {
-        spi_set_min_animate(true);
+    let path = marker();
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 1)
+        || !std::fs::read(&path).is_ok_and(|v| v == b"1")
+    {
+        return;
+    }
+    let Some(already_on) = spi_min_animate() else { return };
+    if std::fs::remove_file(path).is_ok() && !already_on {
+        restore_legacy_min_animate();
     }
 }
 
@@ -501,15 +493,12 @@ struct Cached {
 }
 
 pub struct Genie {
-    /// The user has Windows' minimize animation on.
+    /// Whether the old snapshot route was enabled.
     pub enabled: bool,
     /// The menu bar's height in px: the overlay starts below it.
     top: i32,
-    /// Windows' animation is off for the whole session (title-bar minimizes
-    /// play the Genie too); otherwise only around our own calls.
+    /// Older title-bar interception route, disabled in this version.
     session: bool,
-    /// Off around our own calls when not `session`.
-    op_suppressed: bool,
     pub win11: bool,
     dock: HWND,
     overlay: Option<Overlay>,
@@ -521,47 +510,16 @@ pub struct Genie {
     /// Invisible resize borders of windows seen on screen.
     borders: HashMap<isize, (i32, i32, i32, i32)>,
     cost: (f64, f64, u32),
-    probed: bool,
     /// Scratch for `draw_under`.
     glass_buf: Vec<u8>,
-}
-
-/// Logs whether DWM lets this process set an attribute of another app's
-/// window: DWMWA_TRANSITIONS_FORCEDISABLED is set to its default (FALSE),
-/// which changes nothing. If it is allowed, a later version can leave
-/// Windows' minimize animation on (the shell hook then asks before every
-/// minimize) and switch it off per window instead.
-fn probe_transitions(h: HWND) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-    let off = windows::core::BOOL(0);
-    let r = unsafe {
-        DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, size_of::<windows::core::BOOL>() as u32)
-    };
-    log(format!(
-        "genie: DWM transitions attribute on another app's window: {}",
-        match r {
-            Ok(()) => "allowed".to_string(),
-            Err(e) => format!("refused ({:#010x})", e.code().0),
-        }
-    ));
 }
 
 impl Genie {
     /// `active`: the Genie is the chosen minimize effect; otherwise this
     /// stays idle and leaves Windows' animation alone.
     pub fn new(dock: HWND, capture: bool, active: bool) -> Genie {
-        let enabled = active && spi_min_animate().unwrap_or(false);
-        let session = enabled && capture && suppress();
-        if active {
-            log(format!(
-            "minimize effect: genie, {}",
-            match (enabled, session) {
-                (false, _) => "off (Windows minimize animation is off)",
-                (true, true) => "on, title-bar minimizes too",
-                (true, false) => "on for the Dock only (no screen capture)",
-            }
-            ));
-        }
+        let enabled = active && capture && super::scale::dock_animation_allowed();
+        let session = false;
         let build = super::system::reg_string(
             windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
             "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
@@ -570,7 +528,6 @@ impl Genie {
         Genie {
             enabled,
             session,
-            op_suppressed: false,
             win11: build.and_then(|b| b.parse::<u32>().ok()).is_some_and(|b| b >= 22000),
             dock,
             overlay: None,
@@ -580,7 +537,6 @@ impl Genie {
             stamp: 0,
             borders: HashMap::new(),
             cost: (0.0, 0.0, 0),
-            probed: false,
             glass_buf: Vec::new(),
             top: 0,
         }
@@ -617,10 +573,6 @@ impl Genie {
         if !winops::is_minimized(h) {
             self.borders.insert(h.0 as isize, winops::borders(h));
         }
-        if !self.probed {
-            self.probed = true;
-            probe_transitions(h);
-        }
     }
 
     pub fn borders_of(&self, h: HWND) -> Option<(i32, i32, i32, i32)> {
@@ -645,9 +597,6 @@ impl Genie {
         let items: Vec<Item> = items.into_iter().take(self.room()).collect();
         if items.is_empty() {
             return;
-        }
-        if !self.session && !self.op_suppressed {
-            self.op_suppressed = suppress();
         }
         self.disarm();
         let now = Instant::now();
@@ -710,9 +659,6 @@ impl Genie {
             self.restore_native(h, activate);
             return;
         };
-        if !self.session && !self.op_suppressed {
-            self.op_suppressed = suppress();
-        }
         self.disarm();
         trace(format!("genie restore start: {}x{}", c.w, c.h));
         let expect = genie::grid_samples(&c.px, c.w, c.h, GRID);
@@ -873,10 +819,6 @@ impl Genie {
     /// `animating()`. `cap` tells when a restored window is on screen.
     pub fn step(&mut self, screen: (i32, i32), mut cap: Option<&mut Capture>) {
         let now = Instant::now();
-        // Something else turned Windows' animation back on.
-        if self.session && spi_min_animate() == Some(true) {
-            spi_set_min_animate(false);
-        }
         if self.runs.is_empty() {
             self.finish_all();
             return;
@@ -1000,10 +942,6 @@ impl Genie {
                 self.cost.1
             ));
             self.cost = (0.0, 0.0, 0);
-        }
-        if self.op_suppressed {
-            release_min_animate();
-            self.op_suppressed = false;
         }
     }
 

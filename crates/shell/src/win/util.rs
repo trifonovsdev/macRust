@@ -25,8 +25,23 @@ pub fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
-/// %APPDATA%\macRust, created on first use.
+static PREVIEW_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Only the explicit Finder preview uses a fresh temp directory. Fail
+/// closed instead of touching the installed app's data if creation fails.
+pub(super) fn init_preview_data() -> std::io::Result<()> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    let dir = std::env::temp_dir().join(format!("macRust-Finder-Preview-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    PREVIEW_DATA.set(dir).map_err(|_| std::io::Error::other("preview data already initialized"))
+}
+
+/// %APPDATA%\macRust, or the explicit preview's own fresh directory.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = PREVIEW_DATA.get() {
+        return dir.clone();
+    }
     let base = known_folder(&FOLDERID_RoamingAppData).unwrap_or_else(std::env::temp_dir);
     let dir = base.join("macRust");
     let _ = std::fs::create_dir_all(&dir);

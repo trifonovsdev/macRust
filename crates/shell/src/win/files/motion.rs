@@ -2,14 +2,14 @@
 //! area. The small click-through surface exists only for the transition; the
 //! Finder remains a normal Windows window for placement, Snap and Alt+Tab.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use macrust_ui::WinRect;
-use macrust_ui::genie::{self, Bounds, Dir, Dst, OwnClock, OwnPath, Snapshot};
+use macrust_ui::genie::{Bounds, Dir, Dst, OwnBudget, OwnClock, OwnPath, Snapshot};
 use macrust_ui::launch::{Anchor, Point};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
@@ -19,9 +19,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindowPlacement,
-    IsIconic, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -108,6 +110,84 @@ pub(super) fn sample_anchor(m: WinRect, scale: f32) -> Anchor {
     }
 }
 
+/// Window-local suppression, applied before the window is exposed and
+/// retained until the real paint has reached DWM. Never accepts a window
+/// belonging to another process. No system animation setting is changed.
+pub(super) struct TransitionFence {
+    hwnd: HWND,
+    before: i32,
+}
+
+fn own_window(hwnd: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+fn set_transition(hwnd: HWND, v: i32) -> windows::core::Result<()> {
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&v as *const i32).cast(),
+            size_of::<i32>() as u32,
+        )
+    }
+}
+
+impl TransitionFence {
+    pub fn begin(hwnd: HWND) -> Option<Self> {
+        if !own_window(hwnd) {
+            return None;
+        }
+        let mut before = 0i32;
+        // The attribute is documented for Set. If a compositor does not
+        // serve Get, these are newly created/otherwise default Finder HWNDs.
+        unsafe {
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&mut before as *mut i32).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+        set_transition(hwnd, 1).ok()?;
+        Some(Self { hwnd, before })
+    }
+
+    pub fn wait_for_composition(&self) {
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+}
+
+impl Drop for TransitionFence {
+    fn drop(&mut self) {
+        if own_window(self.hwnd) {
+            let _ = set_transition(self.hwnd, self.before);
+        }
+    }
+}
+
+pub(super) fn show_without_activation(hwnd: HWND, show: bool) -> bool {
+    let swp = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    // Avoid ShowWindow's first-call STARTUPINFO override for a newly
+    // created animation surface or a hidden normal client window.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | swp,
+        )
+        .is_ok()
+    }
+}
+
 struct Layer {
     hwnd: HWND,
     dc: HDC,
@@ -143,6 +223,12 @@ impl Layer {
                 None,
             )
             .ok()?;
+            // Suppress transitions of the carrier itself. A layered bitmap
+            // still belongs to a regular top-level HWND as far as DWM goes.
+            if set_transition(hwnd, 1).is_err() {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 let _ = DestroyWindow(hwnd);
@@ -192,7 +278,20 @@ impl Layer {
         }
     }
 
-    fn present(&mut self, snap: &Snapshot, path: OwnPath, phase: f32) -> bool {
+    fn conceal(&mut self) {
+        if self.shown {
+            show_without_activation(self.hwnd, false);
+            self.shown = false;
+        }
+    }
+
+    fn present(
+        &mut self,
+        snap: &Snapshot,
+        path: OwnPath,
+        phase: f32,
+    ) -> Option<(Duration, Duration)> {
+        let began = Instant::now();
         let r = self.surface;
         let (w, h) = (r.w as usize, r.h as usize);
         let px = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h * 4) };
@@ -203,17 +302,13 @@ impl Layer {
             x: r.x,
             y: r.y,
         };
-        genie::clear(&mut dst, self.painted);
-        let b = path.draw(snap, phase, &mut dst);
+        let b = path.draw_layer(snap, phase, &mut dst, self.painted);
         self.painted = b;
+        let raster = began.elapsed();
+        let upload_start = Instant::now();
         if b.is_empty() {
-            if self.shown {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
-                self.shown = false;
-            }
-            return true;
+            self.conceal();
+            return Some((raster, upload_start.elapsed()));
         }
         // Upload the tight envelope of this frame, not a monitor-sized DIB.
         let dst = POINT {
@@ -232,7 +327,7 @@ impl Layer {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {
-            if UpdateLayeredWindow(
+            UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&dst),
@@ -243,16 +338,13 @@ impl Layer {
                 Some(&blend),
                 ULW_ALPHA,
             )
-            .is_err()
-            {
-                return false;
-            }
-            if !self.shown {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.shown = true;
-            }
+            .ok()?;
         }
-        true
+        if !self.shown && !show_without_activation(self.hwnd, true) {
+            return None;
+        }
+        self.shown = true;
+        Some((raster, upload_start.elapsed()))
     }
 }
 
@@ -269,59 +361,76 @@ impl Drop for Layer {
 
 pub(super) struct Run {
     layer: Layer,
+    transition: TransitionFence,
     path: OwnPath,
     snap: Snapshot,
     clock: OwnClock,
     presented: f32,
     foreground: HWND,
+    clean_end: bool,
+    interval: Duration,
+    clock_sample: Instant,
+    budget: OwnBudget,
+    frames: u32,
+    largest_raster: Duration,
+    largest_upload: Duration,
+    largest_gap: Duration,
+    outcome: &'static str,
 }
 
 impl Run {
     pub fn prepare(
         path: OwnPath,
         source: &[u32],
-        client: WinRect,
         radius: f32,
         dir: Dir,
         foreground: HWND,
+        transition: TransitionFence,
+        interval: Duration,
     ) -> Option<Self> {
-        let (w, h) = (
-            usize::try_from(client.w).ok()?,
-            usize::try_from(client.h).ok()?,
-        );
+        let (w, h) = path.window_size();
         if source.len() != w.checked_mul(h)? {
             return None;
         }
-        let mut px = vec![0; source.len() * 4];
-        for (dst, &pixel) in px.chunks_exact_mut(4).zip(source) {
-            dst.copy_from_slice(&pixel.to_le_bytes());
-        }
-        genie::round_corners(&mut px, w, h, radius);
-        let mut snap = Snapshot::new(px, w, h);
+        let mut snap = Snapshot::from_finder_bgra(source, w, h, radius);
         snap.build_levels_owned();
         let mut layer = Layer::new(path.surface())?;
         let presented = if dir == Dir::Minimize { 0.0 } else { 1.0 };
-        if !layer.present(&snap, path, presented) {
-            return None;
-        }
+        layer.present(&snap, path, presented)?;
         if dir == Dir::Minimize && unsafe { DwmFlush() }.is_err() {
             return None;
         }
+        let now = Instant::now();
         Some(Self {
             layer,
+            transition,
             path,
             snap,
-            clock: OwnClock::new(Instant::now(), dir),
+            clock: OwnClock::new(now, dir),
             presented,
             foreground,
+            clean_end: false,
+            interval,
+            clock_sample: now,
+            budget: OwnBudget::new(interval),
+            frames: 0,
+            largest_raster: Duration::ZERO,
+            largest_upload: Duration::ZERO,
+            largest_gap: Duration::ZERO,
+            outcome: "interrupted",
         })
     }
 
-    pub fn retarget(&mut self, dir: Dir) {
+    pub fn retarget(&mut self, dir: Dir) -> bool {
         if self.dir() != dir {
-            self.clock.retarget(Instant::now(), self.presented, dir);
+            let now = Instant::now();
+            self.clock.retarget(now, self.presented, dir);
+            self.clock_sample = now;
+            self.budget = OwnBudget::new(self.interval);
             self.foreground = unsafe { GetForegroundWindow() };
+            return true;
         }
+        false
     }
 
     pub fn dir(&self) -> Dir {
@@ -332,7 +441,8 @@ impl Run {
         // The intended minimize can transfer foreground to the next app.
         // Accept that transfer, but don't cover another subsequent switch.
         self.foreground = unsafe { GetForegroundWindow() };
-        self.clock = OwnClock::new(Instant::now(), Dir::Minimize);
+        self.clock_sample = Instant::now();
+        self.clock = OwnClock::new(self.clock_sample, Dir::Minimize);
     }
 
     /// True while alive. On an upload failure, the caller still performs the
@@ -340,50 +450,96 @@ impl Run {
     pub fn advance(&mut self) -> bool {
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_invalid() && foreground != self.foreground {
+            self.outcome = "foreground changed";
             return false;
         }
-        let (phase, done) = self.clock.frame(Instant::now());
-        if !self.layer.present(&self.snap, self.path, phase) {
+        let now = Instant::now();
+        let (phase, done) = self.clock.frame(now);
+        let gap = now.duration_since(self.clock_sample);
+        self.clock_sample = now;
+        let Some((raster, upload)) = self.layer.present(&self.snap, self.path, phase) else {
+            self.outcome = "layer update failed";
             return false;
-        }
+        };
+        self.frames += 1;
+        self.largest_gap = self.largest_gap.max(gap);
+        self.largest_raster = self.largest_raster.max(raster);
+        self.largest_upload = self.largest_upload.max(upload);
         self.presented = phase;
+        if done {
+            self.clean_end = true;
+            self.outcome = "complete";
+        } else if !self.budget.observe(gap, raster + upload) {
+            self.outcome = "frame budget exhausted";
+            return false;
+        }
         !done
     }
 
-    pub fn show(self, hwnd: HWND) {
-        // Hold the last overlay across the synchronous paint and composition.
-        show_real(hwnd, self.foreground);
-        unsafe {
-            let _ = DwmFlush();
+    pub fn show(mut self, hwnd: HWND, paint_serial: impl Fn() -> u64) {
+        // On fallback don't hang a partial warp over the normal window.
+        if !self.clean_end {
+            self.layer.conceal();
         }
+        let before = paint_serial();
+        show_real(hwnd, self.foreground);
+        let painted = paint_serial() != before;
+        if !painted
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+            && !unsafe { IsIconic(hwnd) }.as_bool()
+        {
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+                );
+            }
+        }
+        let painted = paint_serial() != before;
+        self.transition.wait_for_composition();
+        super::trace(format!(
+            "finder genie handoff: real paint acknowledged={painted}"
+        ));
+        // Layer drops before the transition fence; the next native operation
+        // on the real Finder uses exactly its previous transition policy.
     }
 }
 
-fn transitions(hwnd: HWND, disabled: bool) {
-    let v = i32::from(disabled);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            (&v as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
+impl Drop for Run {
+    fn drop(&mut self) {
+        if self.frames > 0 {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            super::trace(format!(
+                "finder genie {}x{}: {}, {} submitted frames; target {:.1} ms, max gap/raster/upload {:.1}/{:.1}/{:.1} ms",
+                self.snap.w,
+                self.snap.h,
+                self.outcome,
+                self.frames,
+                ms(self.interval),
+                ms(self.largest_gap),
+                ms(self.largest_raster),
+                ms(self.largest_upload)
+            ));
+        }
     }
 }
 
 pub(super) fn minimize_real(hwnd: HWND) {
-    transitions(hwnd, true);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
     }
-    transitions(hwnd, false);
 }
 
 pub(super) fn show_real(hwnd: HWND, allowed_foreground: HWND) {
-    transitions(hwnd, true);
     unsafe {
         let activate = GetForegroundWindow() == allowed_foreground;
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if IsIconic(hwnd).as_bool()
+            || (!IsWindowVisible(hwnd).as_bool() && !show_without_activation(hwnd, true))
+        {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         // The non-activating show normally restores a minimized normal window.
         // If Windows leaves it iconic, only a still-current click may activate.
         if activate && IsIconic(hwnd).as_bool() {
@@ -399,5 +555,4 @@ pub(super) fn show_real(hwnd: HWND, allowed_foreground: HWND) {
             RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
         );
     }
-    transitions(hwnd, false);
 }

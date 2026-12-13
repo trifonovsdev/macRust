@@ -577,9 +577,38 @@ mod windows_release_check {
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
             (pid == finder.0.id() && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(hwnd)
         });
+        let before = super::super::genie::spi_min_animate();
+        let policy = super::super::scale::dock_animation_allowed();
+        match super::super::scale::probe_thumbnail(hwnd) {
+            Ok((w, h)) if w > 0 && h > 0 => println!("DWM thumbnail registered in an owned test surface for separate Finder process ({w}x{h}); Dock policy currently eligible={policy}."),
+            result => println!("Runner did not provide a usable DWM thumbnail ({result:?}); native fallback is required."),
+        }
+        use macrust_ui::genie::Dir;
+        use super::super::{files, winops};
+        let general_motion = super::super::system::animation_effects_enabled();
+        let anchor = files::sample_dock_anchor(hwnd).expect("known owned Finder and sample monitor");
+        // Use the real Dock IPC route only against the known disposable child.
+        assert!(files::dock_move(hwnd, Dir::Minimize, anchor));
+        wait_until(|| winops::is_minimized(hwnd).then_some(()));
+        assert!(files::dock_move(hwnd, Dir::Restore, anchor));
+        wait_until(|| (!winops::is_minimized(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(()));
+        assert_eq!(super::super::genie::spi_min_animate(), before, "fixture must not change Windows minimize animation");
+        assert_eq!(super::super::system::animation_effects_enabled(), general_motion, "fixture must not change Windows general motion");
+        println!("Verified Dock IPC against the real Finder process, minimize/restore, unchanged Windows motion options.");
         unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
         assert!(finder.wait_for_exit().success(), "candidate Finder did not close cleanly");
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
+        let diagnostics = std::fs::read_to_string(super::super::files::trace_path()).unwrap_or_default();
+        assert!(diagnostics.contains("Finder first client paint"), "real Finder window never reported a successful client blit");
+        let handoffs: Vec<_> = diagnostics.lines().filter(|l| l.contains("finder genie handoff:")).collect();
+        if !handoffs.is_empty() {
+            assert!(handoffs.iter().all(|l| l.contains("real paint acknowledged=true")), "unpainted window at Genie handoff");
+            for l in diagnostics.lines().filter(|l| l.contains("finder genie ") || l.contains("finder genie handoff:")) {
+                println!("{l}");
+            }
+        } else {
+            println!("The runner only observed the native Finder startup fallback; no animated DWM handoff was recorded.");
+        }
         println!("The exact staged EXE opened a visible Finder HWND at its new path and closed normally: {checksum}");
     }
 }

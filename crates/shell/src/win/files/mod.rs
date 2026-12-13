@@ -6,6 +6,7 @@
 mod dragdrop;
 mod fsenum;
 mod motion;
+mod pacer;
 mod shellops;
 mod window;
 
@@ -493,6 +494,14 @@ fn parse_args(args: &[String]) -> OpenRequest {
 
 /// Runs the file manager process; `args` follow `--files`.
 pub fn run(args: &[String]) {
+    let isolated = args.iter().any(|a| a == "--isolated-preview");
+    if isolated && super::util::init_preview_data().is_err() {
+        unsafe {
+            MessageBoxW(None, w!("The standalone Finder preview could not create its private data directory."), w!("macRust preview"), MB_OK | MB_ICONWARNING);
+        }
+        return;
+    }
+    let host_class = if isolated { w!("macRust.FilesPreviewHost") } else { HOST_CLASS };
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current().name().unwrap_or("?").to_string();
         log(format!("files: panic in {thread}: {info}"));
@@ -511,20 +520,22 @@ pub fn run(args: &[String]) {
     let OpenRequest { path, select, origin } = parse_args(args);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let mutex = CreateMutexW(None, false, w!("Local\\macRust.files"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(m) = mutex {
-                let _ = CloseHandle(m);
-            }
-            // The running one may still be starting: give its host window time to appear.
-            for _ in 0..25 {
-                if forward(path.as_deref(), select.as_deref(), origin) {
-                    return;
+        if !isolated {
+            let mutex = CreateMutexW(None, false, w!("Local\\macRust.files"));
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Ok(m) = mutex {
+                    let _ = CloseHandle(m);
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                // The running one may still be starting: give its host window time to appear.
+                for _ in 0..25 {
+                    if forward(path.as_deref(), select.as_deref(), origin) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                log("files: the running file manager did not answer");
+                return;
             }
-            log("files: the running file manager did not answer");
-            return;
         }
         // Drag and drop and the clipboard need OLE on the UI thread.
         if let Err(e) = OleInitialize(None) {
@@ -538,12 +549,12 @@ pub fn run(args: &[String]) {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(host_proc),
         hInstance: hinst.into(),
-        lpszClassName: HOST_CLASS,
+        lpszClassName: host_class,
         ..Default::default()
     };
     unsafe { RegisterClassExW(&wc) };
     let Ok(host) = (unsafe {
-        CreateWindowExW(WINDOW_EX_STYLE(0), HOST_CLASS, PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None)
+        CreateWindowExW(WINDOW_EX_STYLE(0), host_class, PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None)
     }) else {
         log("files: could not create the host window");
         return;
@@ -654,6 +665,13 @@ pub fn dock_move(target: HWND, dir: Dir, anchor: Anchor) -> bool {
     let verb = if dir == Dir::Minimize { "min" } else { "show" };
     let payload = format!("{}\0{verb}\0{}", super::util::hwnd_to_isize(target), anchor.arg());
     send(host, MOVE_TAG, &payload, 60, dir == Dir::Restore)
+}
+
+#[cfg(test)]
+pub(super) fn sample_dock_anchor(target: HWND) -> Option<Anchor> {
+    owned_host(target)?;
+    let geo = motion::Geometry::measure(target)?;
+    Some(motion::sample_anchor(geo.monitor, window::scale_of(target)))
 }
 
 /// What the shell would hand to Explorer, as (folder, item to select) when
