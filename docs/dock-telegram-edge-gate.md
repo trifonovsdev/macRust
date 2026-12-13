@@ -50,32 +50,66 @@ the standard production build does not include that harness.
    and restores it on exit, with no reveal at the edge.
 4. Unknown locale, failed reveal, blocked controls, a lost focus, or a
    window that Win32 marks visible but the viewer physically covers is not
-   a pass. Do not tag/publish unless this live gate passes on the exact build.
+   a pass. Keep general rollout blocked unless this live gate passes on the
+   exact build.
 
 The hosted workflow launches two actual official old macRust binaries to apply
-a verified, **already downloaded** candidate at startup. It tests actual
-Search/Quit/Finder and a synthetic HWND fixture with OS cursor/geometry/hit
-testing on the disposable runner. It does not verify Telegram itself, mixed
-DPI, visual parity, or a not-yet-published network download.
+a verified, **already downloaded** candidate at startup. Both must pass the
+real Search and Quit checks; the Finder/swap and native geometry controls are
+also mandatory. The strict edge exercise uses a new test.4 startup upgrade and
+a separate synthetic HWND to check OS cursor, geometry and hit testing. It
+runs and reports independently: a failure still makes the job red. When every
+mandatory check passed, a red feature step may produce a clearly experimental
+artifact with its status recorded, not a feature pass. This does not verify
+stock Telegram, mixed DPI, visual parity, or the public network download.
 
-## Release and rollback after the gate
+## Testing distribution and general rollout
 
-The workflow artifact is explicitly LAB ONLY. Verify its commit, GitHub run
-and PE version, EXE SHA256 and exact `macrust.exe.sha256`. Only the root release
-operator can stage those two files, as a non-latest prerelease with a tag at
-that exact verified commit, and publish after checking the field gate. First
-verify anonymously that the published assets match and that current updater
-selects the tag. Never overwrite a released version with different bytes.
+Verify the experimental artifact's exact GitHub commit, native run and PE
+version, EXE SHA256 and exact `macrust.exe.sha256`. Keep the artifact private
+to the tester or install its checked pair on a disposable test copy through
+the app's existing local updater. A draft can stage the exact pair without
+being served by the public feed. Neither option is a public auto-update.
 
-If users have installed a bad prerelease, removing/withdrawing its assets
-stops new downloads but does not downgrade them. Safe rollback for already
-updated users: a new higher prerelease number built from the known-good
-product tree, with the same exact-build/checksum/upgrade gates. A user who
-chooses a manual rollback can exit macRust, verify the official previous
-asset and replace only the launcher binary; process and settings are not
-changed by this package.
+A public GitHub pre-release with both updater assets is **not** per-user
+opt-in. Existing clients include pre-releases, download them on the scheduled
+check, and with default `auto_update = true` install an already downloaded
+update at the next startup without a menu click. GitHub's non-latest flag
+does not change that. Treat a public pre-release as a general rollout, not a
+private QA channel. After the field gate and approval, use a non-latest
+pre-release tag at the exact verified commit and check assets and old-client
+feed anonymously. Never overwrite a released version with different bytes.
+
+## Manual rollback to the pinned test.4
+
+1. Close the Telegram viewer if needed, then Quit macRust through its logo
+   menu and verify that the process exited. Back up the current launcher
+   under a name not matching the updater's `macrust.old*.exe` cleanup pattern.
+2. While macRust is stopped, back up `%APPDATA%\macRust\settings.txt` and set
+   only `auto_update = false`. Move only the staged
+   `macrust-0.8.3-test.5.exe` and `macrust-0.8.3-test.5.exe.sha256` files, if
+   present, out of `%LOCALAPPDATA%\macRust\update`.
+3. Download [official test.4][test4], confirm its EXE SHA256 is
+   `54d9b1574811e8d61e99c8bdb591cca6cfc7e0ebe8c3cf86c34b17d1e0d953f6`,
+   and copy it over the stopped launcher at the original executable path.
+   Do not replace the data folder or change system settings.
+4. Launch that verified executable once with `--no-update` and confirm
+   About shows `0.8.3-test.4`. The flag is one invocation only. The saved
+   setting blocks automatic install, not background download; don't choose
+   Install while the experiment remains in the feed.
+
+For future downloads, the release operator can withdraw the exact public
+test.5 release from the feed. On a mutable release, return it to draft or
+remove the exact checksum asset and verify anonymously that the updater no
+longer selects it. GitHub immutable releases may require removing that exact
+release rather than editing its assets; check immutability first. Don't touch
+other release assets or reuse an immutable release tag. Withdrawal doesn't
+clear already downloaded payloads and cannot downgrade installed copies.
+A true automatic rollback needs a higher prerelease number built from the
+known-good test.4 product tree and tested with the same safety gates.
 
 [viewer]: https://github.com/telegramdesktop/tdesktop/blob/v7.5.3/Telegram/SourceFiles/media/view/media_view_overlay_widget.cpp#L5301-L5318
 [toggle]: https://github.com/telegramdesktop/tdesktop/blob/v7.5.3/Telegram/SourceFiles/media/view/media_view_overlay_widget.cpp#L6426-L6452
 [testdc]: https://github.com/telegramdesktop/tdesktop/wiki/Cheat-Codes
 [harness]: https://github.com/telegramdesktop/tdesktop/blob/v7.5.3/Telegram/SourceFiles/test/docs/launch.md
+[test4]: https://github.com/trifonovsdev/macRust/releases/tag/v0.8.3-test.4

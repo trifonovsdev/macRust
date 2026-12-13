@@ -1,4 +1,9 @@
 //! Own-window stand-in for hosted native regression only. Not Telegram.
+
+// The real native viewer is a GUI process. Do not start a console-subsystem
+// process that can introduce a distinct activation on this hosted desktop.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::ffi::c_void;
 type Hwnd = isize;
 type Instance = isize;
