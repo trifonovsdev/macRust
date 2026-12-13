@@ -111,15 +111,24 @@ and multipage document browsing are not provided.
 
 ## Launch motion
 
-Finder lifts and fades after its first paint (185 ms; also available in the
-standalone file manager). The Dock can give a single optional 210 ms launch
-hop. Third-party apps are opened normally through Windows, without effects
-applied to their windows. The existing DWM Scale/Genie effects are for
-restoring or minimizing, not for starting those apps.
+Finder windows opened from the macRust Dock unfurl from the pinned icon
+using the reverse Genie (350 ms). One Finder window can also funnel into the
+Dock and unfold again on a Dock click. It uses the same curve in either
+direction, takes pixels only from Finder's own client, and swaps the cover
+for a synchronously painted real window without changing its final layout.
+Windows spanning displays, maximized layouts, and unsupported geometry
+fall back to the regular window behavior. Non-Dock Finder launches retain
+the short 185 ms lift/fade.
 
-In the settings, window_opening = false disables the Finder entrance;
-animate_opening = true enables the short Dock hop. Finder, Spotlight and
-Control Center also respect the Windows Animation effects switch.
+To try just the regular Finder window opening with a synthetic bottom
+anchor and no shell, run `macrust.exe --files --from-dock sample`.
+`window_opening = false` disables the new Finder motion in macRust settings;
+`animate_opening = true` enables the optional 210 ms icon hop. Finder,
+Spotlight and Control Center also respect Windows' Animation effects switch.
+
+Third-party apps launch normally. Existing Scale/Genie support for already
+open windows is unchanged, and there are no new process hooks, desktop
+capture, injections or desktop/OS settings for this Finder effect.
 
 ## Settings
 

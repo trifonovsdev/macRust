@@ -54,6 +54,34 @@ impl Point {
     }
 }
 
+/// Measured art and top edge of the visible Dock, in physical screen pixels.
+/// A bare point from an older launcher can still be used for a simple lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub center: Point,
+    pub width: i32,
+    pub clip: i32,
+}
+
+impl Anchor {
+    pub fn parse(arg: &str) -> Option<Self> {
+        let mut p = arg.split(':');
+        let center = Point { x: p.next()?.parse().ok()?, y: p.next()?.parse().ok()? };
+        let Some(w) = p.next() else { return Some(Self { center, width: 0, clip: 0 }) };
+        let width = w.parse().ok()?;
+        let clip = p.next()?.parse().ok()?;
+        (p.next().is_none() && (8..=512).contains(&width)).then_some(Self { center, width, clip })
+    }
+
+    pub fn arg(self) -> String {
+        if self.width == 0 {
+            self.center.arg()
+        } else {
+            format!("{}:{}:{}", self.center.arg(), self.width, self.clip)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub origin: Point,
@@ -153,6 +181,16 @@ mod tests {
         assert_eq!(Point::parse(&p.arg()), Some(p));
         for arg in ["0", "", "2:3:x", "a:13", "999999999999:2"] {
             assert_eq!(Point::parse(arg), None);
+        }
+    }
+
+    #[test]
+    fn anchor_wire_format_and_legacy_points_are_bounded() {
+        let a = Anchor { center: Point { x: -1130, y: 248 }, width: 76, clip: 216 };
+        assert_eq!(Anchor::parse(&a.arg()), Some(a));
+        assert_eq!(Anchor::parse("-1130:248").unwrap().width, 0);
+        for arg in ["42:17:60", "42:17:0:16", "42:17:65536:16", "42:17:65:x", "42:17:65:16:"] {
+            assert!(Anchor::parse(arg).is_none());
         }
     }
 }
