@@ -294,6 +294,14 @@ fn fullscreen_window(h: HWND, display: WinRect, own_pid: u32) -> Option<Cover<Wi
     Some(Cover { window: (h.0 as isize, pid), kind: cover_style(h) })
 }
 
+/// Reuse the production geometry/style classifier for a specifically-owned
+/// CI window without sampling any unrelated foreground window.
+#[cfg(test)]
+pub(super) fn probe_media_fixture(h: HWND, display: WinRect, shell_pid: u32) -> (Option<CoverKind>, bool) {
+    let cover = fullscreen_window(h, display, shell_pid);
+    (cover.map(|c| c.kind), cover.is_some_and(|c| is_telegram_viewer(h, c.window.1)))
+}
+
 #[cfg(test)]
 mod fullscreen_native {
     use super::*;
