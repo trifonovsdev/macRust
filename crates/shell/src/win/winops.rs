@@ -194,15 +194,17 @@ pub fn restore_frame(h: HWND, borders: Option<(i32, i32, i32, i32)>) -> Option<(
 /// Recheck the live foreground and the monitor where the Dock is placed.
 /// The monitor is selected from the intended Dock rect, including while its
 /// HWND is hidden, not from Explorer's global ABN_FULLSCREENAPP state.
-pub fn foreground_fullscreen(own_pid: u32, dock: WinRect, keep_owner: bool) -> Option<Cover<WindowIdentity>> {
+pub fn foreground_fullscreen(own_pid: u32, dock: WinRect, keep_owner: bool) -> FullscreenObservation {
     let pick = unsafe { MonitorFromRect(&screen_rect(dock), MONITOR_DEFAULTTONULL) };
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     if !unsafe { GetMonitorInfoW(pick, &mut mi) }.as_bool() {
-        return None;
+        return FullscreenObservation::default();
     }
     let display = as_win_rect(mi.rcMonitor);
     let active = unsafe { GetForegroundWindow() };
-    let cover = fullscreen_window(active, display, own_pid).or_else(|| {
+    let direct = fullscreen_window(active, display, own_pid);
+    let media_viewer = direct.filter(|c| is_telegram_viewer(active, c.window.1)).map(|c| c.window);
+    let cover = direct.or_else(|| {
         // Keep a currently hidden Dock behind a fullscreen player when its
         // small owned tool takes focus on the same display. A tool cannot
         // start a hide solely because of its owner.
@@ -215,7 +217,27 @@ pub fn foreground_fullscreen(own_pid: u32, dock: WinRect, keep_owner: bool) -> O
         let owner = unsafe { GetWindow(active, GW_OWNER) }.ok()?;
         fullscreen_window(owner, display, own_pid)
     });
-    (unsafe { GetForegroundWindow() } == active).then_some(cover).flatten()
+    if unsafe { GetForegroundWindow() } == active {
+        FullscreenObservation { cover, media_viewer }
+    } else {
+        FullscreenObservation::default()
+    }
+}
+
+#[derive(Default)]
+pub struct FullscreenObservation {
+    pub cover: Option<Cover<WindowIdentity>>,
+    pub media_viewer: Option<WindowIdentity>,
+}
+
+fn is_telegram_viewer(h: HWND, pid: u32) -> bool {
+    use super::tracker;
+    use crate::media_dock_logic as identity;
+    // Do not request window text until the known native class and process
+    // are established; nothing about the path or title is retained or logged.
+    identity::qt_viewer_class(&tracker::class_name(h))
+        && tracker::process_image(pid).as_deref().is_some_and(identity::telegram_image)
+        && identity::viewer_title(&tracker::title(h))
 }
 
 pub type WindowIdentity = (isize, u32);

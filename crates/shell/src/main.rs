@@ -3,6 +3,8 @@
 mod files_logic;
 #[cfg(any(windows, test))]
 mod fullscreen_logic;
+#[cfg(any(windows, test))]
+mod media_dock_logic;
 mod icon_logic;
 mod net_logic;
 mod wifi_logic;

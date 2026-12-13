@@ -201,6 +201,11 @@ fn file_stem(path: &str) -> String {
     name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
 }
 
+/// Native exe path; no window property queries or app substitutions.
+pub(super) fn process_image(pid: u32) -> Option<String> {
+    process_info(pid).0
+}
+
 /// Whether a process still runs. Pids are reused, so the image path must match too.
 pub fn process_alive(pid: u32, exe: &str) -> bool {
     process_info(pid).0.is_some_and(|e| e.eq_ignore_ascii_case(exe))
