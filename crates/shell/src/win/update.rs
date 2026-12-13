@@ -686,33 +686,105 @@ mod windows_release_check {
         path
     }
 
-    fn exercise_media_edge(fixture: &Path, dock: HWND, shell_pid: u32) {
+    fn exercise_media_edge(fixture: &Path, bar: HWND, dock: HWND, shell_pid: u32) {
+        use super::super::{tracker, winops};
+        use macrust_ui::WinRect;
         use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect};
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            SetThreadDpiAwarenessContext,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-            SM_CXSCREEN, SM_CYSCREEN, SetCursorPos, SetForegroundWindow, WindowFromPoint,
+            GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+            GetWindowLongPtrW, GetWindowRect, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN,
+            SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, WM_NULL, WindowFromPoint,
         };
 
+        // DWM frame bounds are in physical pixels; GetWindowRect can be
+        // virtualized. Match our shell for this test thread only.
+        struct Dpi(DPI_AWARENESS_CONTEXT);
+        impl Drop for Dpi {
+            fn drop(&mut self) { unsafe { let _ = SetThreadDpiAwarenessContext(self.0); } }
+        }
+        let previous_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        // DPI_AWARENESS_CONTEXT_UNAWARE is the valid pseudo-handle -1.
+        assert!(!previous_dpi.0.is_null(), "cannot enter the runner's physical DPI context");
+        let _restore_dpi = Dpi(previous_dpi);
         assert_eq!(fixture.file_name().unwrap(), "Telegram.exe");
-        let pid_of = super::super::tracker::window_pid;
+        let pid_of = tracker::window_pid;
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         assert!(w >= 800 && h >= 600);
         assert_eq!(pid_of(dock), shell_pid);
+        assert_eq!(pid_of(bar), shell_pid);
+        let bounds = |hwnd| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut r).ok() }.map(|_| r)
+        };
+        let dock_monitor = bounds(dock).and_then(|r| {
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let mon = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) };
+            unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool().then(|| {
+                let r = info.rcMonitor;
+                WinRect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
+            })
+        });
         let mut before = POINT::default();
         unsafe { GetCursorPos(&mut before).unwrap(); }
         let visible = || unsafe { IsWindowVisible(dock) }.as_bool();
         let launch = |variant, title| {
             let process = Process(Command::new(fixture).arg(variant)
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-            println!("Synthetic media fixture spawned: {variant}");
+            let pid = process.0.id();
+            println!("Synthetic media fixture spawned: {variant}; pid={pid}");
             let known = wait_until(|| unsafe { FindWindowW(w!("Qt683QWindowOwnDCIcon"), title).ok() }
-                .filter(|&x| pid_of(x) == process.0.id()));
-            // The test may touch only its own synthetic process, never
-            // unrelated foreground windows, and only on a fresh CI desktop.
-            let _ = unsafe { SetForegroundWindow(known) };
-            wait_until(|| (unsafe { GetForegroundWindow() } == known).then_some(()));
-            wait_until(|| (!visible()).then_some(()));
-            println!("Synthetic fixture has foreground and ordinary fullscreen suppression: {variant}");
+                .filter(|&x| pid_of(x) == pid));
+            let fg = || unsafe { GetForegroundWindow() == known };
+            let snapshot = || {
+                assert_eq!(pid_of(known), pid, "fixture owned HWND disappeared");
+                let (cursor, fixture_visible, bar_visible, style, ex, dpi) = unsafe {
+                    let mut pos = POINT::default();
+                    let cursor = GetCursorPos(&mut pos).ok().map(|_| (pos.x, pos.y));
+                    (cursor, IsWindowVisible(known).as_bool(), IsWindowVisible(bar).as_bool(),
+                     GetWindowLongPtrW(known, GWL_STYLE) as u32, GetWindowLongPtrW(known, GWL_EXSTYLE) as u32,
+                     GetDpiForWindow(known))
+                };
+                let native = dock_monitor.map(|m| winops::probe_media_fixture(known, m, shell_pid));
+                format!("fixture={known:?} pid={pid} own_foreground={} fixture_visible={fixture_visible} \
+                    hwnd_rect={:?} dwm_frame={:?} style={style:#x} ex={ex:#x} dpi={dpi} primary_metrics={w}x{h} \
+                    dock_monitor={dock_monitor:?} dock_rect={:?} native_cover_and_viewer={native:?} cursor={cursor:?} \
+                    dock_visible={} bar_visible={bar_visible}", fg(), bounds(known), winops::frame_rect(known),
+                    bounds(dock), visible())
+            };
+            // Only request activation of our own synthetic HWND. Retain the
+            // same hide assertion, and require it under confirmed foreground
+            // instead of after an unrelated window might have taken focus.
+            let activate_requested = unsafe { SetForegroundWindow(known) }.as_bool();
+            let at_launch = snapshot();
+            println!("Synthetic media immediately after activation: requested={activate_requested} {at_launch}");
+            assert!(wait_for_stable(|| fg().then_some(())).is_some(),
+                "Synthetic media never retained foreground: begin: {at_launch}; end: {}", snapshot());
+            let at_stable = snapshot();
+            println!("Synthetic media after sustained foreground: {at_stable}");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let (mut foreground_samples, mut total_samples) = (0, 0);
+            loop {
+                total_samples += 1;
+                if fg() {
+                    foreground_samples += 1;
+                    if !visible() && fg() { break; }
+                }
+                if Instant::now() >= deadline {
+                    assert_eq!(pid_of(bar), shell_pid, "shell bar HWND disappeared");
+                    let responsive = unsafe {
+                        SendMessageTimeoutW(bar, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, 350, None).0 != 0
+                    };
+                    panic!("Synthetic media Dock never hid under foreground: foreground_samples={foreground_samples}/{total_samples} \
+                        bar_responsive={responsive}; stable: {at_stable}; end: {}", snapshot());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("Synthetic fixture has foreground and ordinary fullscreen suppression: {variant}; {}", snapshot());
             (process, known)
         };
         let move_pointer = |fg, x, y| {
@@ -885,7 +957,7 @@ mod windows_release_check {
         if old_text == "0.8.3-test.4" {
             let fixture = from_runner(&runner, "MACRUST_CI_MEDIA_EDGE_FIXTURE");
             let dock = visible(w!("macRust dock")).expect("candidate Dock visible before the media fixture");
-            exercise_media_edge(&fixture, dock, pid);
+            exercise_media_edge(&fixture, bar, dock, pid);
         }
 
         let click = |hwnd: HWND, x: i32, y: i32| {
