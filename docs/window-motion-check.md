@@ -35,6 +35,11 @@ primary display; an anchor on a different display is intentionally rejected.
   a runner that actually enables motion. A reduced-motion Windows runner can
   validate placement and fallback, not the visual transition.
 
+After installing a new shell build, close all old Finder windows and reopen
+Finder before comparing: a process already running from the old executable
+retains its old animation implementation. The updated shell retains the old
+Dock command format if that Finder explicitly rejects the new spatial hint.
+
 On an isolated Windows desktop with animations enabled, try a single Finder
 window at normal size and maximized. Click its Dock icon twice, with a pause;
 repeat with quick taps; while restore is moving, give another app focus.
