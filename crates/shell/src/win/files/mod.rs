@@ -532,6 +532,10 @@ fn forward(path: Option<&str>, select: Option<&str>, origin: Option<Origin>) -> 
 }
 
 fn send(host: HWND, tag: usize, text: &str, timeout: u32, activate: bool) -> bool {
+    send_reply(host, tag, text, timeout, activate).unwrap_or(false)
+}
+
+fn send_reply(host: HWND, tag: usize, text: &str, timeout: u32, activate: bool) -> Option<bool> {
     let payload: Vec<u16> = text.encode_utf16().collect();
     let cds = COPYDATASTRUCT { dwData: tag, cbData: (payload.len() * 2) as u32, lpData: payload.as_ptr() as *mut _ };
     unsafe {
@@ -540,7 +544,7 @@ fn send(host: HWND, tag: usize, text: &str, timeout: u32, activate: bool) -> boo
         }
         let mut result = 0usize;
         let r = SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, timeout, Some(&mut result));
-        r.0 != 0 && result == 1
+        (r.0 != 0).then_some(result == 1)
     }
 }
 
@@ -751,12 +755,20 @@ pub fn owns_window(target: HWND) -> bool {
 pub fn dock_move(target: HWND, dir: Dir, anchor: Option<Anchor>, below: Option<HWND>) -> bool {
     let Some(host) = owned_host(target) else { return false };
     let verb = if dir == Dir::Minimize { "min" } else { "show" };
-    let mut payload = format!("{}\0{verb}\0{}", super::util::hwnd_to_isize(target), anchor.map(Anchor::arg).unwrap_or_default());
+    let payload = format!("{}\0{verb}\0{}", super::util::hwnd_to_isize(target), anchor.map(Anchor::arg).unwrap_or_default());
+    let activate = dir == Dir::Restore;
     if let Some(dock) = below {
-        payload.push('\0');
-        payload.push_str(&super::util::hwnd_to_isize(dock).to_string());
+        let with_dock = format!("{payload}\0{}", super::util::hwnd_to_isize(dock));
+        match send_reply(host, MOVE_TAG, &with_dock, 60, activate) {
+            Some(true) => return true,
+            // After a shell update, an already running older Finder can
+            // reject the extra spatial hint. Keep its old control path, but
+            // never enqueue another command merely because it timed out.
+            Some(false) if anchor.is_some() => {}
+            _ => return false,
+        }
     }
-    send(host, MOVE_TAG, &payload, 60, dir == Dir::Restore)
+    send(host, MOVE_TAG, &payload, 60, activate)
 }
 
 #[cfg(test)]
