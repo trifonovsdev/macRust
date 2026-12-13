@@ -47,6 +47,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --target "$env:MSVC_TARGET" -- -D warnings
       - run: cargo build --locked -p macrust --release --target "$env:MSVC_TARGET"
       - name: Verify and stage the exact x64 candidate and disposable fixture
+        id: stage
         shell: pwsh
         run: |
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
@@ -98,7 +99,8 @@ jobs:
           rustc --target "$env:MSVC_TARGET" --edition 2024 -o $edge scripts/windows-media-edge-fixture.rs
           if ($LASTEXITCODE -ne 0) { throw 'Synthetic media-edge fixture did not compile' }
           "MACRUST_CI_MEDIA_EDGE_FIXTURE=$edge" >> $env:GITHUB_ENV
-      - name: Exercise one exact HWND fixture, both real startup upgrades and the Finder smoke
+      - name: Mandatory safety smoke — exact geometry, real upgrades, Search, Quit and Finder
+        id: safety
         shell: pwsh
         timeout-minutes: 4
         run: |
@@ -130,8 +132,28 @@ jobs:
             Invoke-ExactNativeTest 'win::update::windows_release_check::windows_legacy_entry_point'
           }
           Invoke-ExactNativeTest 'win::update::windows_release_check::windows_release_candidate'
-      - name: Record exact asset identity and the limits of the native tests
+      - name: Strict synthetic Telegram edge smoke — never hide failure
+        id: media_edge
         shell: pwsh
+        timeout-minutes: 4
+        env:
+          MACRUST_CI_LEGACY_VERSION: '0.8.3-test.4'
+        run: |
+          $env:MACRUST_CI_LEGACY_RELEASE = Join-Path $env:RUNNER_TEMP 'macrust-official-0.8.3-test.4.exe'
+          $test = 'win::update::windows_release_check::windows_legacy_media_edge'
+          cargo test --locked --color never -p macrust --bin macrust --target "$env:MSVC_TARGET" $test -- --exact --ignored --test-threads=1 --format pretty --color never --show-output |
+            Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0) { throw 'Strict synthetic media edge check failed; this workflow remains red.' }
+          if ($output -cnotcontains 'running 1 test' -or $output -cnotcontains "test $test ... ok" -or
+              -not ($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ')) {
+            throw 'The exact strict media edge check did not run and pass exactly once.'
+          }
+      - name: Record exact asset identity and the separate native test outcomes
+        id: verification
+        if: ${{ always() && !cancelled() && steps.stage.outcome == 'success' && steps.safety.outcome == 'success' && (steps.media_edge.outcome == 'success' || steps.media_edge.outcome == 'failure') }}
+        shell: pwsh
+        env:
+          MEDIA_EDGE_OUTCOME: ${{ steps.media_edge.outcome }}
         run: |
           $exe = $env:MACRUST_CI_CANDIDATE
           $hash = $env:MACRUST_CI_CANDIDATE_SHA256
@@ -151,6 +173,8 @@ jobs:
             commit = $env:GITHUB_SHA
             run = $env:GITHUB_RUN_ID
             run_attempt = $env:GITHUB_RUN_ATTEMPT
+            package_scope = 'experimental MSVC test build; not approved for general rollout'
+            mandatory_native_safety = 'passed'
             native_startup_upgrade_sources = @('0.8.2', '0.8.3-test.4')
             native_startup_used_predownloaded_payload = $true
             native_menu_quit_from_both_upgrades = $true
@@ -159,9 +183,10 @@ jobs:
             native_dock_ipc_and_maximized_placement = $true
             live_file_swap_corruption_rejection_and_fixture_relaunch = $true
             synthetic_hwnd_fullscreen_classifier = $true
-            synthetic_media_edge_startup_entry_point = $true
+            synthetic_media_edge_startup_entry_point = ($env:MEDIA_EDGE_OUTCOME -ceq 'success')
+            synthetic_media_edge_outcome = $env:MEDIA_EDGE_OUTCOME
             live_release_gate = 'awaiting interactive Telegram A/B'
-            eligible_for_publication = $false
+            automated_publish_eligible = $false
             live_telegram_tested = $false
             mixed_dpi_tested = $false
             live_fullscreen_and_animation_visuals_tested = $false
@@ -171,10 +196,13 @@ jobs:
           if (($files -join ',') -cne 'macrust.exe,macrust.exe.sha256,verification.json') {
             throw 'The package must contain only the exact update pair and verification.json'
           }
-          "Verified MSVC candidate $env:RELEASE_VERSION at $env:GITHUB_SHA. SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          "Experimental MSVC candidate $env:RELEASE_VERSION at $env:GITHUB_SHA. SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+          "Mandatory upgrade/Search/Quit/Finder passed. Strict synthetic media leg: $env:MEDIA_EDGE_OUTCOME. Live Telegram not tested." >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload the experimental pair and its explicitly qualified verification
+        if: ${{ always() && !cancelled() && steps.verification.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macrust-v0.8.3-test.5-msvc-lab-only
+          name: macrust-v0.8.3-test.5-msvc-test-only
           path: ${{ runner.temp }}/macrust-release-test5
           if-no-files-found: error
           retention-days: 7

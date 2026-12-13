@@ -750,11 +750,14 @@ mod windows_release_check {
                      GetDpiForWindow(known))
                 };
                 let native = dock_monitor.map(|m| winops::probe_media_fixture(known, m, shell_pid));
-                format!("fixture={known:?} pid={pid} own_foreground={} fixture_visible={fixture_visible} \
-                    hwnd_rect={:?} dwm_frame={:?} style={style:#x} ex={ex:#x} dpi={dpi} primary_metrics={w}x{h} \
-                    dock_monitor={dock_monitor:?} dock_rect={:?} native_cover_and_viewer={native:?} cursor={cursor:?} \
-                    dock_visible={} bar_visible={bar_visible}", fg(), bounds(known), winops::frame_rect(known),
-                    bounds(dock), visible())
+                let foreground = unsafe { GetForegroundWindow() };
+                let own_foreground = foreground == known;
+                let shell_foreground = pid_of(foreground) == shell_pid;
+                format!("fixture={known:?} pid={pid} own_foreground={own_foreground} shell_foreground={shell_foreground} \
+                    fixture_visible={fixture_visible} hwnd_rect={:?} dwm_frame={:?} style={style:#x} ex={ex:#x} \
+                    dpi={dpi} primary_metrics={w}x{h} dock_monitor={dock_monitor:?} dock_rect={:?} \
+                    native_cover_and_viewer={native:?} cursor={cursor:?} dock_visible={} bar_visible={bar_visible}",
+                    bounds(known), winops::frame_rect(known), bounds(dock), visible())
             };
             // Only request activation of our own synthetic HWND. Retain the
             // same hide assertion, and require it under confirmed foreground
@@ -837,6 +840,16 @@ mod windows_release_check {
     #[test]
     #[ignore = "a pinned public macRust binary starting and updating on a disposable GitHub-hosted Windows VM"]
     fn windows_legacy_entry_point() {
+        windows_legacy_smoke(false);
+    }
+
+    #[test]
+    #[ignore = "strict synthetic media-edge exercise, separately reported on a disposable GitHub-hosted Windows VM"]
+    fn windows_legacy_media_edge() {
+        windows_legacy_smoke(true);
+    }
+
+    fn windows_legacy_smoke(media_edge: bool) {
         use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -859,6 +872,9 @@ mod windows_release_check {
         let old_release = from_runner(&runner, "MACRUST_CI_LEGACY_RELEASE");
         let version = current_version();
         let old_text = std::env::var("MACRUST_CI_LEGACY_VERSION").unwrap_or_else(|_| "0.8.2".into());
+        if media_edge {
+            assert_eq!(old_text, "0.8.3-test.4", "use the pinned test.4 release for the media-edge exercise");
+        }
         let hash = match old_text.as_str() {
             "0.8.2" => "b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5",
             "0.8.3-test.2" => "af404e76d00328c4b4a416a09263910909202be669b78805ee52a66252a15bfa",
@@ -950,15 +966,25 @@ mod windows_release_check {
         assert_eq!(sha256_file(&installed).unwrap(), checksum);
         assert_eq!(taskbar(), taskbar_before, "shell must not hide this test VM's taskbar");
         println!("Official {old_text} performed its actual startup update and relaunched {version}; visible menu bar and Dock belong to the exact installed candidate.");
-        if matches!(old_text.as_str(), "0.8.3-test.2" | "0.8.3-test.3" | "0.8.3-test.4") {
-            super::release_search::exercise_search(pid);
-            println!("The relaunched candidate handled the Search hotkey, query, repeated toggles, Escape, and focus.");
-        }
-        if old_text == "0.8.3-test.4" {
+        super::release_search::exercise_search(pid);
+        println!("The relaunched candidate from {old_text} handled the Search hotkey, query, repeated toggles, Escape, and focus.");
+        // The separate media leg must report every original assertion. On
+        // failure, first close our exact shell through real Quit to avoid
+        // leaving an orphan holding the runner open, then rethrow the failure.
+        let media_result = media_edge.then(|| std::panic::catch_unwind(|| {
+            // Search's HWND can become hidden before Windows completes the
+            // resulting foreground hand-off. Don't measure that transition
+            // as part of the independent viewer test.
+            let search = unsafe { FindWindowW(w!("macRustSurface"), w!("macRust search")).unwrap() };
+            assert_eq!(pid_of(search), pid);
+            assert!(wait_for_stable(|| {
+                let fg = unsafe { GetForegroundWindow() };
+                (!unsafe { IsWindowVisible(search) }.as_bool() && fg != search).then_some(fg)
+            }).is_some(), "Search did not relinquish focus before the independent media fixture");
             let fixture = from_runner(&runner, "MACRUST_CI_MEDIA_EDGE_FIXTURE");
             let dock = visible(w!("macRust dock")).expect("candidate Dock visible before the media fixture");
             exercise_media_edge(&fixture, bar, dock, pid);
-        }
+        }));
 
         let click = |hwnd: HWND, x: i32, y: i32| {
             assert_eq!(pid_of(hwnd), pid, "never interact with unrelated window");
@@ -1035,10 +1061,13 @@ mod windows_release_check {
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
         assert!(latest_log().rsplit_once(updated.as_str())
             .is_some_and(|(_, section)| section.lines().any(|line| line.ends_with(" stopped"))));
-        println!("Quit through macRust's real menu. Taskbar visibility, Windows motion options and macRust settings unchanged.");
-        // The workflow exercises the second upgrade on the same disposable
+        println!("Quit through macRust's real menu after upgrade from {old_text}. Taskbar visibility, Windows motion options and macRust settings unchanged.");
+        // The workflow exercises more than one upgrade on this disposable
         // runner. Remove only the byte-checked settings file created here.
         std::fs::remove_file(settings_path).unwrap();
+        if let Some(Err(failure)) = media_result {
+            std::panic::resume_unwind(failure);
+        }
     }
 
     #[test]
