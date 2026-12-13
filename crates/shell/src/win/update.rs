@@ -467,6 +467,10 @@ fn http_get(url: &logic::Url, max: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()
 }
 
 #[cfg(test)]
+#[path = "../../tests/windows_search.rs"]
+mod release_search;
+
+#[cfg(test)]
 mod windows_release_check {
     use super::*;
     use std::process::{Child, Command, ExitStatus};
@@ -665,7 +669,7 @@ mod windows_release_check {
     }
 
     #[test]
-    #[ignore = "the real v0.8.2 starting and updating on a disposable standard Windows Actions VM"]
+    #[ignore = "a pinned public macRust binary starting and updating on a disposable GitHub-hosted Windows VM"]
     fn windows_legacy_entry_point() {
         use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{
@@ -687,13 +691,15 @@ mod windows_release_check {
         let candidate = from_runner(&runner, "MACRUST_CI_CANDIDATE");
         let old_release = from_runner(&runner, "MACRUST_CI_LEGACY_RELEASE");
         let version = current_version();
-        let old = Version::parse("0.8.2").unwrap();
+        let old_text = std::env::var("MACRUST_CI_LEGACY_VERSION").unwrap_or_else(|_| "0.8.2".into());
+        let hash = match old_text.as_str() {
+            "0.8.2" => "b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5",
+            "0.8.3-test.2" => "af404e76d00328c4b4a416a09263910909202be669b78805ee52a66252a15bfa",
+            _ => panic!("unexpected source release: {old_text}"),
+        };
+        let old = Version::parse(&old_text).unwrap();
         assert!(old < version && version < Version::parse("0.8.3").unwrap());
-        assert_eq!(version.to_string(), "0.8.3-test.2");
-        assert_eq!(
-            sha256_file(&old_release).unwrap(),
-            "b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5",
-        );
+        assert_eq!(sha256_file(&old_release).unwrap(), hash);
         let checksum = logic::parse_sha256_file(&std::fs::read_to_string(sidecar(&candidate)).unwrap()).unwrap();
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
         assert_eq!(candidate.file_name().unwrap(), logic::EXE_ASSET);
@@ -727,7 +733,7 @@ mod windows_release_check {
         std::fs::copy(old_release, &installed).unwrap();
         let installed = std::fs::canonicalize(installed).unwrap();
 
-        // Run the unmodified official v0.8.2 binary as the user normally
+        // Run the unmodified, pinned public binary as the user normally
         // does. Its legitimate startup updater uses our verified test
         // payload and restarts the just-installed candidate. No alternate
         // update server, interception or change to verification rules.
@@ -737,17 +743,18 @@ mod windows_release_check {
             if sha256_file(&installed).is_ok_and(|s| s == checksum) {
                 Some(())
             } else {
-                assert!(legacy.0.try_wait().unwrap().is_none(), "v0.8.2 exited without replacing its installed file");
+                assert!(legacy.0.try_wait().unwrap().is_none(), "v{old_text} exited without replacing its installed file");
                 None
             }
         });
         assert!(legacy.wait_for_exit().success());
         let log_path = data.join("log.txt");
+        let updated = format!("updated from {old_text} to {version}");
+        let starting = format!("starting {version}");
         let logs = wait_until(|| std::fs::read_to_string(&log_path).ok().filter(|s| {
-            s.contains("updated from 0.8.2 to 0.8.3-test.2")
-                && s.contains("starting 0.8.3-test.2") && s.lines().any(|l| l.ends_with(" started"))
+            s.contains(&updated) && s.contains(&starting) && s.lines().any(|l| l.ends_with(" started"))
         }));
-        assert!(logs.contains("update: applying macrust-0.8.3-test.2.exe at start"));
+        assert!(logs.contains(&format!("update: applying macrust-{version}.exe at start")));
 
         let visible = |title| unsafe { FindWindowW(w!("macRustSurface"), title).ok() }
             .filter(|&w| unsafe { IsWindowVisible(w) }.as_bool());
@@ -770,7 +777,11 @@ mod windows_release_check {
         });
         assert_eq!(sha256_file(&installed).unwrap(), checksum);
         assert_eq!(taskbar(), taskbar_before, "shell must not hide this test VM's taskbar");
-        println!("Official 0.8.2 performed its actual startup update and relaunched {version}; visible menu bar and Dock belong to the exact installed candidate.");
+        println!("Official {old_text} performed its actual startup update and relaunched {version}; visible menu bar and Dock belong to the exact installed candidate.");
+        if old_text == "0.8.3-test.2" {
+            super::release_search::exercise_search(pid);
+            println!("The relaunched candidate handled the Search hotkey, query, repeated toggles, Escape, and focus.");
+        }
 
         let click = |hwnd: HWND, x: i32, y: i32| {
             assert_eq!(pid_of(hwnd), pid, "never interact with unrelated window");
@@ -802,6 +813,9 @@ mod windows_release_check {
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
         assert!(std::fs::read_to_string(log_path).unwrap().lines().any(|l| l.ends_with(" stopped")));
         println!("Quit through macRust's real menu. Taskbar visibility, Windows motion options and macRust settings unchanged.");
+        // The workflow exercises the second upgrade on the same disposable
+        // runner. Remove only the byte-checked settings file created here.
+        std::fs::remove_file(settings_path).unwrap();
     }
 
     #[test]

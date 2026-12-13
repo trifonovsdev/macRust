@@ -26,6 +26,10 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
 #[ignore = "requires an explicitly selected macRust test process in a disposable Windows desktop"]
 fn search_hotkey_query_escape_and_reversal() {
     let pid: u32 = std::env::var("MACRUST_SEARCH_TEST_PID").expect("select a disposable test process").parse().unwrap();
+    exercise_search(pid);
+}
+
+pub fn exercise_search(pid: u32) {
     assert_ne!(pid, 0);
     let bar = unsafe { FindWindowW(w!("macRustSurface"), w!("macRust menu bar")).unwrap() };
     let search = unsafe { FindWindowW(w!("macRustSurface"), w!("macRust search")).unwrap() };

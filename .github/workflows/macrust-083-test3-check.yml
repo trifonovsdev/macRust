@@ -1,0 +1,112 @@
+name: macRust 0.8.3-test.3 release check
+
+on:
+  push:
+    branches: [release-check/macrust-0.8.3-test.3]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_VERSION: '0.8.3-test.3'
+  MSVC_TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  windows:
+    name: Windows x64 MSVC build and upgrade smoke
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the hosted Windows x64 toolchain
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'The smoke tests require a disposable GitHub-hosted Windows x64 runner'
+          }
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Wrong candidate commit' }
+          rustup show active-toolchain || rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain unavailable' }
+          if ((rustc -vV) -notcontains "host: $env:MSVC_TARGET") { throw 'Wrong Rust host ABI' }
+      - run: cargo test --locked --workspace --target "$env:MSVC_TARGET"
+      - run: cargo clippy --locked --workspace --all-targets --target "$env:MSVC_TARGET" -- -D warnings
+      - run: cargo build --locked -p macrust --release --target "$env:MSVC_TARGET"
+      - name: Stage the exact candidate and disposable fixture
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'macrust').version
+          if ($version -ne $env:RELEASE_VERSION) { throw "Unexpected compiled version: $version" }
+          $dir = Join-Path $env:RUNNER_TEMP 'macrust-release-test3'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item -LiteralPath "target/$env:MSVC_TARGET/release/macrust.exe" -Destination $dir
+          $exe = Join-Path $dir 'macrust.exe'
+          $info = (Get-Item -LiteralPath $exe).VersionInfo
+          if ($info.FileVersion -ne $version -or $info.ProductVersion -ne $version -or
+              $info.FilePrivatePart -ne 3 -or $info.ProductPrivatePart -ne 3) {
+            throw 'Wrong embedded executable version'
+          }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  macrust.exe" | Set-Content -Encoding ascii -LiteralPath "$exe.sha256"
+          $fixture = Join-Path $env:RUNNER_TEMP 'macrust-upgrade-fixture.exe'
+          rustc --target "$env:MSVC_TARGET" --edition 2024 -o $fixture scripts/windows-update-fixture.rs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows fixture did not compile' }
+          "MACRUST_CI_CANDIDATE=$exe" >> $env:GITHUB_ENV
+          "MACRUST_CI_FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Test real startup upgrades from 0.8.2 and 0.8.3-test.2 and exercise Search
+        shell: pwsh
+        run: |
+          $legacy = @(
+            @{ version = '0.8.2'; sha256 = 'b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5' }
+            @{ version = '0.8.3-test.2'; sha256 = 'af404e76d00328c4b4a416a09263910909202be669b78805ee52a66252a15bfa' }
+          )
+          foreach ($old in $legacy) {
+            $version = $old.version
+            $path = Join-Path $env:RUNNER_TEMP "macrust-official-$version.exe"
+            Invoke-WebRequest "https://github.com/trifonovsdev/macRust/releases/download/v$version/macrust.exe" -OutFile $path
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $old.sha256) {
+              throw "Unexpected public v$version bytes; do not run the legacy fixture"
+            }
+            $env:MACRUST_CI_LEGACY_RELEASE = $path
+            $env:MACRUST_CI_LEGACY_VERSION = $version
+            cargo test --locked -p macrust --target "$env:MSVC_TARGET" windows_legacy_entry_point -- --ignored --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Startup upgrade failed from v$version" }
+          }
+      - name: Test Finder and Dock IPC, maximized placement and corrupt updates
+        run: cargo test --locked -p macrust --target "$env:MSVC_TARGET" windows_release_candidate -- --ignored --nocapture --test-threads=1
+      - name: Record exact tested asset identity
+        shell: pwsh
+        run: |
+          $exe = $env:MACRUST_CI_CANDIDATE
+          $sidecar = (Get-Content -Raw -LiteralPath "$exe.sha256").TrimEnd()
+          if ($sidecar -cmatch '^([0-9a-f]{64})  macrust\.exe$') {
+            $expected = $Matches[1]
+          } else {
+            throw 'Malformed updater checksum'
+          }
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'The tested asset has changed'
+          }
+          @{
+            version = $env:RELEASE_VERSION
+            target = $env:MSVC_TARGET
+            sha256 = $expected
+            commit = $env:GITHUB_SHA
+            run = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            native_startup_upgrade_sources = @('0.8.2', '0.8.3-test.2')
+            native_search_hotkey_query_escape_and_focus = $true
+            native_finder_start_stop_and_gestures = $true
+            native_dock_ipc_and_maximized_placement = $true
+            live_file_swap_and_fixture_relaunch = $true
+          } | ConvertTo-Json | Set-Content -Encoding ascii -LiteralPath (Join-Path (Split-Path $exe) 'verification.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macrust-v0.8.3-test.3-verified-windows-x64
+          path: ${{ runner.temp }}/macrust-release-test3
+          if-no-files-found: error
+          retention-days: 7
