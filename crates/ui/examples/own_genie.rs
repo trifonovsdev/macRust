@@ -251,7 +251,7 @@ fn bench(w: i32, h: i32) {
         .collect();
     let t = Instant::now();
     let mut source = Snapshot::new(pixels, sw, sh);
-    source.build_levels();
+    source.build_levels_owned();
     let prep = t.elapsed().as_secs_f64() * 1000.0;
     let r = p.surface();
     let mut payload = vec![0; r.w as usize * r.h as usize * 4];
@@ -307,7 +307,7 @@ fn main() {
         finder.width() as usize,
         finder.height() as usize,
     );
-    snap.build_levels();
+    snap.build_levels_owned();
     let (desktop, dock, dock_rect, anchor) = desktop(&ctx);
     let p = OwnPath::new(
         WINDOW,

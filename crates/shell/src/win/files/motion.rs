@@ -292,10 +292,13 @@ impl Run {
         if source.len() != w.checked_mul(h)? {
             return None;
         }
-        let mut px: Vec<u8> = source.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut px = vec![0; source.len() * 4];
+        for (dst, &pixel) in px.chunks_exact_mut(4).zip(source) {
+            dst.copy_from_slice(&pixel.to_le_bytes());
+        }
         genie::round_corners(&mut px, w, h, radius);
         let mut snap = Snapshot::new(px, w, h);
-        snap.build_levels();
+        snap.build_levels_owned();
         let mut layer = Layer::new(path.surface())?;
         let presented = if dir == Dir::Minimize { 0.0 } else { 1.0 };
         if !layer.present(&snap, path, presented) {
