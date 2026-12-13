@@ -1,0 +1,61 @@
+name: macRust Dock native HWND fixture
+
+on:
+  push:
+    branches: [qa/macrust-telegram-viewer]
+
+permissions:
+  contents: read
+
+jobs:
+  native-hwnd:
+    name: Exactly one synthetic HWND classifier test (Windows x64 MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the exact revision and run the isolated fixture
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -cne 'push' -or
+              $env:GITHUB_REF -cne 'refs/heads/qa/macrust-telegram-viewer' -or
+              $env:GITHUB_ACTIONS -cne 'true' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'The fixture is restricted to the QA branch on disposable GitHub-hosted Windows x64'
+          }
+          $commit = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+              $commit -cne $env:GITHUB_SHA -or $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA) {
+            throw 'The workflow and checkout are not both at the triggering commit'
+          }
+          Write-Host "Exact checkout and workflow commit: $commit"
+          $target = 'x86_64-pc-windows-msvc'
+          rustup show active-toolchain || rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust toolchain unavailable' }
+          $compiler = rustc -vV
+          if ($LASTEXITCODE -ne 0 -or $compiler -cnotcontains "host: $target") {
+            throw 'Expected the Windows x64 MSVC toolchain'
+          }
+
+          $test = 'win::winops::fullscreen_native::detect_real_bounds_of_windowed_viewer_owned_tool_and_borderless_video'
+          cargo test --locked --color never -p macrust --bin macrust --target $target $test -- --exact --ignored --test-threads=1 --format pretty --color never |
+            Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0) { throw 'Native HWND fixture failed' }
+          if ($output -cnotcontains 'running 1 test' -or
+              $output -cnotcontains "test $test ... ok" -or
+              -not ($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ')) {
+            throw 'The exact HWND fixture did not run and pass exactly once'
+          }
+
+          @(
+            '### Synthetic Dock HWND classifier'
+            "- Commit: $commit"
+            "- GitHub run $env:GITHUB_RUN_ID, attempt $env:GITHUB_RUN_ATTEMPT"
+            "- Target: $target"
+            "- Passed exactly one test: $test"
+            '- Scope: fixture-owned windows only; no running macRust shell, Telegram, mixed-DPI or live fullscreen check.'
+          ) | Add-Content -Encoding utf8 -LiteralPath $env:GITHUB_STEP_SUMMARY
