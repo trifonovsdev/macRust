@@ -109,6 +109,12 @@ Previews use the Windows thumbnail provider without opening the default
 application. Unsupported types display an icon and metadata. Video playback
 and multipage document browsing are not provided.
 
+Navigation, the view switch, the sidebar, the preview pane and Quick Look
+share the Finder frame clock. The preview pane can reverse when toggled
+mid-animation without delaying list hit targets. Large photos and shadows
+are prepared once, not rebuilt on every frame. Motion stops while the
+Finder window is minimized; caret timing remains separate.
+
 ## Launch motion
 
 Finder windows opened from the macRust Dock unfurl from the pinned icon

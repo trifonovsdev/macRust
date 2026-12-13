@@ -1,6 +1,6 @@
-//! Finder frames used to wait behind every WM_PAINT/WM_TIMER and folder
-//! event. A short-lived waitable timer posts at most one normal message per
-//! frame. The UI thread still owns all HWNDs and GDI resources.
+//! A short-lived application frame scheduler for the Finder client and
+//! its Genie overlay. At most one normal frame message waits per run;
+//! the UI thread still owns the model, HWNDs, paint and GDI resources.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,6 +85,14 @@ pub(super) struct Pacer {
     queued: Arc<AtomicBool>,
 }
 
+pub(super) struct FrameAck(Arc<AtomicBool>);
+
+impl Drop for FrameAck {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Pacer {
     pub fn start(hwnd: HWND, timing: Timing) -> Option<Self> {
         let stop = Arc::new(Signal(
@@ -111,6 +119,7 @@ impl Pacer {
             .spawn(move || {
                 let hwnd = hwnd_from_isize(h);
                 let mut next = timing.first_tick;
+                let mut queued_at = None::<Instant>;
                 loop {
                     let at = Instant::now();
                     // Jump across any expired deadlines instead of replaying a
@@ -140,11 +149,19 @@ impl Pacer {
                         }
                         break;
                     }
-                    if !pending.swap(true, Ordering::AcqRel)
-                        && unsafe { PostMessageW(Some(hwnd), MESSAGE, WPARAM(id), LPARAM(0)) }
-                            .is_err()
-                    {
-                        break;
+                    if pending.swap(true, Ordering::AcqRel) {
+                        // A modal/re-entrant dispatch can discard a frame
+                        // before the UI borrows its model. Abort the run
+                        // once instead of waiting forever for its ack.
+                        if queued_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(280)) {
+                            unsafe { let _ = PostMessageW(Some(hwnd), MESSAGE, WPARAM(id), LPARAM(1)); }
+                            break;
+                        }
+                    } else {
+                        if unsafe { PostMessageW(Some(hwnd), MESSAGE, WPARAM(id), LPARAM(0)) }.is_err() {
+                            break;
+                        }
+                        queued_at = Some(Instant::now());
                     }
                     next += timing.every;
                 }
@@ -153,8 +170,8 @@ impl Pacer {
         Some(Self { id, stop, queued })
     }
 
-    pub fn consumed(&self) {
-        self.queued.store(false, Ordering::Release);
+    pub fn ack_after_paint(&self) -> FrameAck {
+        FrameAck(self.queued.clone())
     }
 }
 
@@ -184,9 +201,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blocked_message_pump_coalesces_the_frame_queue() {
-        let hwnd = Hidden(unsafe {
+    fn hidden_window() -> Hidden {
+        Hidden(unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
@@ -202,7 +218,12 @@ mod tests {
                 None,
             )
             .unwrap()
-        });
+        })
+    }
+
+    #[test]
+    fn blocked_message_pump_coalesces_the_frame_queue() {
+        let hwnd = hidden_window();
         let clock = Timing {
             every: Duration::from_millis(10),
             first_tick: Instant::now(),
@@ -228,8 +249,35 @@ mod tests {
             !next(&mut msg),
             "ticks must not back up behind the UI paint"
         );
-        pacer.consumed();
+        drop(pacer.ack_after_paint());
         wait(&mut msg);
         drop(pacer);
     }
+    #[test]
+    fn abandoned_ack_posts_one_fallback_instead_of_freezing() {
+        let hwnd = hidden_window();
+        let clock = Timing { every: Duration::from_millis(10), first_tick: Instant::now() };
+        let pacer = Pacer::start(hwnd.0, clock).expect("waitable frame clock");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut msg = MSG::default();
+        let next = |msg: &mut MSG| unsafe {
+            PeekMessageW(msg, Some(hwnd.0), MESSAGE, MESSAGE, PM_REMOVE).as_bool()
+        };
+        let mut regular = 0;
+        loop {
+            assert!(Instant::now() < deadline, "fallback was never posted");
+            if next(&mut msg) {
+                assert_eq!(msg.wParam.0, pacer.id);
+                if msg.lParam.0 == 1 { break; }
+                assert_eq!(msg.lParam.0, 0);
+                regular += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(regular, 1, "an abandoned ack must not accumulate ordinary ticks");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!next(&mut msg), "the clock must stop after notifying fallback");
+    }
+
 }

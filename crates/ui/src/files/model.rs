@@ -54,38 +54,36 @@ pub fn stem_len(name: &str) -> usize {
 /// Compares like Finder and Explorer: case-insensitive, digit runs by value
 /// ("file2" < "file10"). Both arguments must already be lower-case.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut ia, mut ib) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let mut da = String::new();
-                while let Some(c) = ia.peek().copied().filter(char::is_ascii_digit) {
-                    da.push(c);
-                    ia.next();
-                }
-                let mut db = String::new();
-                while let Some(c) = ib.peek().copied().filter(char::is_ascii_digit) {
-                    db.push(c);
-                    ib.next();
-                }
-                let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| db.len().cmp(&da.len()));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+    // UTF-8 bytes have the same ordering as Unicode scalar values. Only
+    // ASCII digit runs are special, and their significant pieces can be
+    // compared as slices without allocating two Strings per comparison.
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let (Some((&x, ax)), Some((&y, by))) = (a.split_first(), b.split_first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let (i, j) = (digit_len(a), digit_len(b));
+            let (ra, rb) = (&a[..i], &b[..j]);
+            let (ra, rb) = (&ra[zero_len(ra)..], &rb[zero_len(rb)..]);
+            let ord = ra.len().cmp(&rb.len()).then_with(|| ra.cmp(rb)).then_with(|| j.cmp(&i));
+            if ord != Ordering::Equal {
+                return ord;
             }
-            (Some(ca), Some(cb)) => {
-                if ca != cb {
-                    return ca.cmp(&cb);
-                }
-                ia.next();
-                ib.next();
+            (a, b) = (&a[i..], &b[j..]);
+        } else {
+            if x != y {
+                return x.cmp(&y);
             }
+            (a, b) = (ax, by);
         }
     }
+    a.len().cmp(&b.len())
+}
+
+fn digit_len(s: &[u8]) -> usize {
+    s.iter().position(|c| !c.is_ascii_digit()).unwrap_or(s.len())
+}
+
+fn zero_len(s: &[u8]) -> usize {
+    s.iter().position(|&c| c != b'0').unwrap_or(s.len())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -535,6 +533,40 @@ pub fn same_path(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn natural_slices_match_the_reference_for_unicode_and_leading_zeroes() {
+        fn reference(a: &str, b: &str) -> std::cmp::Ordering {
+            let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+            loop {
+                match (a.peek().copied(), b.peek().copied()) {
+                    (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                        let mut ar = String::new();
+                        let mut br = String::new();
+                        while a.peek().is_some_and(char::is_ascii_digit) { ar.push(a.next().unwrap()); }
+                        while b.peek().is_some_and(char::is_ascii_digit) { br.push(b.next().unwrap()); }
+                        let (at, bt) = (ar.trim_start_matches('0'), br.trim_start_matches('0'));
+                        let ord = at.len().cmp(&bt.len()).then_with(|| at.cmp(bt)).then_with(|| br.len().cmp(&ar.len()));
+                        if ord != std::cmp::Ordering::Equal { return ord; }
+                    }
+                    (Some(x), Some(y)) if x == y => { a.next(); b.next(); }
+                    (a, b) => return a.cmp(&b),
+                }
+            }
+        }
+        let symbols = ['0', '1', '9', 'a', 'b', '.', 'я', '漆', '🌓'];
+        let name = |mut seed: u64| -> String {
+            (0..5 + seed as usize % 9).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                symbols[(seed >> 31) as usize % symbols.len()]
+            }).collect()
+        };
+        for i in 0..10_000 {
+            let (a, b) = (name(i), name(i * 103 + 19));
+            assert_eq!(super::natural_cmp(&a, &b), reference(&a, &b), "{a} / {b}");
+        }
+        assert_eq!(super::natural_cmp("a٠0900", "a٠9"), reference("a٠0900", "a٠9"));
+    }
+
     use super::*;
 
     fn e(name: &str, dir: bool) -> Entry {

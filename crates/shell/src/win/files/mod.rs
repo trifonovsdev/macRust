@@ -13,7 +13,8 @@ mod window;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, channel};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use macrust_ui::files::art::Art;
@@ -134,7 +135,7 @@ fn load_options() -> Options {
     o
 }
 
-fn save_options(o: &Options) {
+fn write_options(path: &Path, o: &Options) {
     let col = match o.sort.column {
         Column::Name => "name",
         Column::Modified => "modified",
@@ -152,7 +153,48 @@ fn save_options(o: &Options) {
         o.w,
         o.h
     );
-    let _ = std::fs::write(options_path(), text);
+    let _ = std::fs::write(path, text);
+}
+
+/// Keep filesystem/roaming-profile writes off the input and paint thread.
+/// The last copy wins; closing Finder briefly waits for its last preferences.
+enum WriteJob {
+    Options(Options),
+    Trace(String),
+}
+
+struct FileWriter {
+    tx: Sender<WriteJob>,
+    done: Receiver<()>,
+}
+
+impl FileWriter {
+    fn start() -> Option<Self> {
+        let opts_path = options_path();
+        let log_path = trace_path();
+        let (tx, rx) = channel();
+        let (done_tx, done) = channel();
+        std::thread::Builder::new().name("files-save".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let (mut opts, mut log) = (None, None);
+                for job in std::iter::once(first).chain(rx.try_iter()).take(64) {
+                    match job {
+                        WriteJob::Options(o) => opts = Some(o),
+                        WriteJob::Trace(s) => log = Some(s),
+                    }
+                }
+                if let Some(o) = opts { write_options(&opts_path, &o); }
+                if let Some(s) = log { let _ = std::fs::write(&log_path, redact(&s)); }
+            }
+            let _ = done_tx.send(());
+        }).ok()?;
+        Some(Self { tx, done })
+    }
+
+    fn finish(self) {
+        drop(self.tx);
+        let _ = self.done.recv_timeout(Duration::from_millis(250));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +215,8 @@ pub(super) struct Shared {
     pub kinds: HashMap<String, String>,
     /// Folders listed before in this process (hashes), for cold/warm timings.
     pub seen: HashSet<u64>,
-    icons: Vec<IconWorker>,
+    icons: Vec<IconWorker<Image>>,
+    writer: Option<FileWriter>,
     icon_next: u64,
     /// Request id -> cache key.
     icon_ids: HashMap<u64, String>,
@@ -232,10 +275,15 @@ impl Shared {
 
     fn icons_arrived(&mut self) -> Vec<(isize, String, Option<Rc<Image>>)> {
         let mut out = Vec::new();
+        // Drain in small batches when a directory's images complete all
+        // at once. Color conversion and mip construction already ran on
+        // each worker, so these deliveries only move prepared pixels.
         for wk in &self.icons {
-            while let Ok((id, rgba)) = wk.rx.try_recv() {
+            let mut used = 0;
+            while used < 12 && let Ok((id, ready)) = wk.rx.try_recv() {
+                used += 1;
                 let Some(key) = self.icon_ids.remove(&id) else { continue };
-                let img = rgba.and_then(|r| system::pixmap_from_rgba(r.w, r.h, r.data)).map(|pm| Rc::new(Image::new(pm)));
+                let img = ready.map(Rc::new);
                 // Per-file icons and thumbnails are many; keep the cache bounded.
                 if self.icon_cache.len() > 4000 {
                     self.icon_cache.retain(|k, _| k.starts_with('e'));
@@ -249,12 +297,25 @@ impl Shared {
                     out.push((h, key.clone(), img.clone()));
                 }
             }
+            if used == 12 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(self.host), WM_APP_ICON, WPARAM(0), LPARAM(0)
+                    );
+                }
+            }
         }
         out
     }
 
     pub fn save_options(&self) {
-        save_options(&self.opts);
+        if let Some(writer) = &self.writer { let _ = writer.tx.send(WriteJob::Options(self.opts)); }
+    }
+
+    pub fn save_trace_later(&self) {
+        if let Some(writer) = &self.writer {
+            let _ = writer.tx.send(WriteJob::Trace(super::util::trace_dump()));
+        }
     }
 
     /// Re-reads drives on a worker thread (startup, device changes).
@@ -564,7 +625,9 @@ pub fn run(args: &[String]) {
     let mut text = Text::bundled();
     load_fonts(&mut text);
     let ctx = Ctx::new(text, Theme { dark: dark_wanted() }, if ru { &Strings::RU } else { &Strings::EN });
-    let icons = (0..3).map(|_| IconWorker::spawn(host, WM_APP_ICON)).collect();
+    let icons = (0..3).map(|_| IconWorker::spawn_with(host, WM_APP_ICON, |r| {
+        Image::from_rgba(r.w, r.h, r.data)
+    })).collect();
     let mut shared = Shared {
         ctx,
         art: Rc::new(Art::new()),
@@ -576,6 +639,7 @@ pub fn run(args: &[String]) {
         kinds: HashMap::new(),
         seen: HashSet::new(),
         icons,
+        writer: FileWriter::start(),
         icon_next: 1,
         icon_ids: HashMap::new(),
         icon_waiting: HashMap::new(),
@@ -604,7 +668,16 @@ pub fn run(args: &[String]) {
     if let Some((hits, misses)) = with_shared(|s| (s.icon_hits, s.icon_misses)) {
         trace(format!("exit: icon cache {hits} hits, {misses} loads"));
     }
-    save_trace();
+    if let Some(Some(writer)) = with_shared(|s| {
+        s.save_options();
+        s.save_trace_later();
+        s.writer.take()
+    }) {
+        writer.finish();
+    } else {
+        with_shared(|s| write_options(&options_path(), &s.opts));
+        save_trace();
+    }
 }
 
 // ---------------------------------------------------------------------------

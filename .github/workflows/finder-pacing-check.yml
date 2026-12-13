@@ -1,8 +1,8 @@
-name: Finder pacing check (no publication)
+name: Finder client motion check (no publication)
 
 on:
   push:
-    branches: [release-check/finder-pacing-082]
+    branches: [release-check/finder-client-motion-082]
 
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows fixture did not compile' }
           "MACRUST_CI_CANDIDATE=$exe" >> $env:GITHUB_ENV
           "MACRUST_CI_FIXTURE=$fixture" >> $env:GITHUB_ENV
-      - name: Check actual Finder paint and safe shutdown
+      - name: Check actual Finder client gestures, window paint and safe shutdown
         run: cargo test --locked -p macrust windows_release_candidate -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
