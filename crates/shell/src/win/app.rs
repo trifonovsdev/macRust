@@ -58,6 +58,7 @@ use super::update;
 use super::workarea;
 use super::util::{known_folder, log, trace};
 use super::winops;
+use crate::fullscreen_logic;
 
 /// Not re-exported by WindowsAndMessaging in this crate version.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -101,6 +102,7 @@ const TIMER_REPORT: usize = 6;
 const TIMER_BACKDROP: usize = 7;
 /// One-shot: checks the work area once Explorer has applied the app bars.
 const TIMER_WORKAREA: usize = 8;
+const TIMER_FULLSCREEN: usize = 9;
 /// Live glass refresh: 30 Hz is smooth enough for what moves behind glass.
 const BACKDROP_MS: u32 = 33;
 const HOTKEY_SEARCH: i32 = 1;
@@ -249,6 +251,9 @@ pub struct App {
     hooks: Vec<HHOOK>,
     last_frame: Option<Instant>,
     fullscreen: bool,
+    fullscreen_confirm: fullscreen_logic::Confirm<winops::WindowIdentity>,
+    fullscreen_timer: bool,
+    fullscreen_resample_until: Option<Instant>,
     taskbar_hidden: bool,
     taskbar_msg: u32,
     own_pid: u32,
@@ -566,6 +571,9 @@ impl App {
             hooks: Vec::new(),
             last_frame: None,
             fullscreen: false,
+            fullscreen_confirm: fullscreen_logic::Confirm::default(),
+            fullscreen_timer: false,
+            fullscreen_resample_until: None,
             taskbar_hidden: false,
             taskbar_msg,
             own_pid: unsafe { GetCurrentProcessId() },
@@ -606,6 +614,7 @@ impl App {
             }
         }
         app.schedule_clock();
+        app.observe_fullscreen(true);
         app
     }
 
@@ -2144,6 +2153,27 @@ impl App {
         self.extras_render();
     }
 
+    fn observe_fullscreen(&mut self, follow_up: bool) {
+        let now = Instant::now();
+        if follow_up {
+            // Foreground/app-bar notifications can lead DWM's new geometry.
+            self.fullscreen_resample_until = Some(now + std::time::Duration::from_millis(240));
+        }
+        let cover = winops::foreground_fullscreen(self.own_pid, self.dock.window_rect(), self.fullscreen);
+        if let Some(hide) = self.fullscreen_confirm.observe(self.fullscreen, cover, now) {
+            self.set_fullscreen(hide);
+        }
+        // Run the short timer only around a notification or pending change.
+        let pending = self.fullscreen_confirm.pending()
+            || self.fullscreen_resample_until.is_some_and(|until| now < until);
+        if pending && !self.fullscreen_timer {
+            self.fullscreen_timer = unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_FULLSCREEN, 40, None) } != 0;
+        } else if !pending && self.fullscreen_timer {
+            let _ = unsafe { KillTimer(Some(self.bar_s.hwnd), TIMER_FULLSCREEN) };
+            self.fullscreen_timer = false;
+        }
+    }
+
     fn set_fullscreen(&mut self, on: bool) {
         if on == self.fullscreen {
             return;
@@ -2373,6 +2403,7 @@ impl App {
                     self.schedule_clock();
                 }
                 TIMER_STATUS => {
+                    self.observe_fullscreen(false);
                     self.refresh_status();
                     self.extras_tick();
                     if self.taskbar_hidden {
@@ -2388,6 +2419,7 @@ impl App {
                         self.refresh_windows();
                     }
                 }
+                TIMER_FULLSCREEN if is_bar => self.observe_fullscreen(false),
                 TIMER_CARET => self.spot_s.dirty = self.spot.shown(),
                 TIMER_BANNER => self.banner_timer(),
                 TIMER_BACKDROP => self.backdrop_tick(),
@@ -2423,6 +2455,7 @@ impl App {
                     self.close_menu(true);
                 }
                 self.refresh_foreground();
+                self.observe_fullscreen(true);
             }
             WM_APP_MINIMIZE => {
                 self.minimize_event(HWND(wp.0 as *mut _), lp.0 & 1 != 0, (lp.0 >> 1) as u32);
@@ -2472,13 +2505,16 @@ impl App {
                     ABN_POSCHANGED if self.last_appbar_place.is_none_or(|t| t.elapsed().as_millis() > 500) => {
                         self.place_appbars()
                     }
-                    // Explorer also announces our own layered windows and
-                    // topmost tool windows; hide only for a real one.
-                    ABN_FULLSCREENAPP if is_bar => self.set_fullscreen(lp.0 != 0 && winops::foreground_is_fullscreen(self.own_pid)),
+                    // Explorer's open/close bit is a notification, not
+                    // proof about the current HWND, monitor or visible frame.
+                    ABN_FULLSCREENAPP if is_bar || is_dock => self.observe_fullscreen(true),
                     _ => {}
                 }
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED if is_bar => self.configure(true),
+            WM_DISPLAYCHANGE | WM_DPICHANGED if is_bar => {
+                self.configure(true);
+                self.observe_fullscreen(true);
+            }
             WM_SETTINGCHANGE if is_bar => {
                 let reduce = !system::animation_effects_enabled();
                 self.spot.set_reduce_motion(reduce);

@@ -1,15 +1,21 @@
 //! Operations on other apps' windows. All asynchronous: a hung app must not
 //! freeze the shell.
 
+use macrust_ui::WinRect;
+
+use crate::fullscreen_logic::{self, Cover, CoverKind};
+
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, MonitorFromWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, HWND_TOP, IsIconic, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOP,
+    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_ASYNCWINDOWPOS, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 pub fn activate(h: HWND) {
@@ -185,30 +191,166 @@ pub fn restore_frame(h: HWND, borders: Option<(i32, i32, i32, i32)>) -> Option<(
     (r.right > r.left && r.bottom > r.top).then(|| (rect(r), false))
 }
 
-/// The foreground window belongs to another process and covers its whole
-/// monitor (a game, a video, a browser in F11).
-pub fn foreground_is_fullscreen(own_pid: u32) -> bool {
-    unsafe {
-        let h = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-        if h.is_invalid() {
-            return false;
+/// Recheck the live foreground and the monitor where the Dock is placed.
+/// The monitor is selected from the intended Dock rect, including while its
+/// HWND is hidden, not from Explorer's global ABN_FULLSCREENAPP state.
+pub fn foreground_fullscreen(own_pid: u32, dock: WinRect, keep_owner: bool) -> Option<Cover<WindowIdentity>> {
+    let pick = unsafe { MonitorFromRect(&screen_rect(dock), MONITOR_DEFAULTTONULL) };
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(pick, &mut mi) }.as_bool() {
+        return None;
+    }
+    let display = as_win_rect(mi.rcMonitor);
+    let active = unsafe { GetForegroundWindow() };
+    let cover = fullscreen_window(active, display, own_pid).or_else(|| {
+        // Keep a currently hidden Dock behind a fullscreen player when its
+        // small owned tool takes focus on the same display. A tool cannot
+        // start a hide solely because of its owner.
+        if !keep_owner || active.is_invalid()
+            || unsafe { MonitorFromWindow(active, MONITOR_DEFAULTTONULL) } != pick
+            || cover_style(active) != CoverKind::OwnedTool
+        {
+            return None;
         }
-        let mut pid = 0;
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid));
-        // The Finder is another macRust process. A maximized Finder whose
-        // resize border reaches the screen edges must not hide its own Dock.
-        if pid == own_pid || super::files::owns_window(h) {
-            return false;
+        let owner = unsafe { GetWindow(active, GW_OWNER) }.ok()?;
+        fullscreen_window(owner, display, own_pid)
+    });
+    (unsafe { GetForegroundWindow() } == active).then_some(cover).flatten()
+}
+
+pub type WindowIdentity = (isize, u32);
+
+fn screen_rect(r: WinRect) -> RECT {
+    RECT { left: r.x, top: r.y, right: r.x.saturating_add(r.w), bottom: r.y.saturating_add(r.h) }
+}
+
+fn as_win_rect(r: RECT) -> WinRect {
+    WinRect { x: r.left, y: r.top, w: r.right.saturating_sub(r.left), h: r.bottom.saturating_sub(r.top) }
+}
+
+fn has_flag(style: isize, mask: u32) -> bool {
+    style & mask as isize == mask as isize
+}
+
+fn cover_style(h: HWND) -> CoverKind {
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    let owned = unsafe { GetWindow(h, GW_OWNER) }.is_ok();
+    CoverKind::from_style(owned, has_flag(ex, WS_EX_TOOLWINDOW.0), has_flag(ex, WS_EX_APPWINDOW.0))
+}
+
+fn fullscreen_window(h: HWND, display: WinRect, own_pid: u32) -> Option<Cover<WindowIdentity>> {
+    if h.is_invalid() || !unsafe { IsWindowVisible(h) }.as_bool() || is_minimized(h) {
+        return None;
+    }
+    let pid = super::tracker::window_pid(h);
+    if pid == 0 || pid == own_pid || super::files::owns_window(h) {
+        return None;
+    }
+    let mut cloaked = 0u32;
+    if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32) }.is_ok() && cloaked != 0 {
+        return None;
+    }
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    if has_flag(ex, WS_EX_NOACTIVATE.0) && !has_flag(ex, WS_EX_APPWINDOW.0) {
+        return None;
+    }
+    let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) };
+    let captioned = has_flag(style, WS_CAPTION.0);
+    let frame = frame_rect(h).or_else(|| {
+        // GetWindowRect may include resize borders. An actually frameless
+        // window can use it when the compositor can't return its bounds.
+        if captioned || has_flag(style, WS_THICKFRAME.0) {
+            return None;
         }
-        let mut wr = RECT::default();
-        if GetWindowRect(h, &mut wr).is_err() {
-            return false;
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.ok()?;
+        Some(as_win_rect(r))
+    })?;
+    if !fullscreen_logic::covers_monitor(frame, display, captioned && is_maximized(h)) {
+        return None;
+    }
+    Some(Cover { window: (h.0 as isize, pid), kind: cover_style(h) })
+}
+
+#[cfg(test)]
+mod fullscreen_native {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{LRESULT, POINT};
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SW_HIDE, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_POPUP, WNDCLASSEXW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    #[test]
+    #[ignore = "synthetic HWNDs only on a disposable GitHub-hosted Windows desktop"]
+    fn detect_real_bounds_of_windowed_viewer_owned_tool_and_borderless_video() {
+        assert!(std::env::var("GITHUB_ACTIONS").is_ok_and(|s| s == "true")
+            && std::env::var("RUNNER_ENVIRONMENT").is_ok_and(|s| s == "github-hosted")
+            && std::env::var("RUNNER_OS").is_ok_and(|s| s == "Windows")
+            && std::env::var("RUNNER_ARCH").is_ok_and(|s| s == "X64"));
+
+        // The helper never activates its windows and never starts macRust.
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
         }
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-            return false;
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
         }
-        let mon = mi.rcMonitor;
-        wr.left <= mon.left && wr.top <= mon.top && wr.right >= mon.right && wr.bottom >= mon.bottom
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let win_class = w!("macRust.FullscreenFixture");
+        let instance = unsafe { GetModuleHandleW(PCWSTR::null()) }.unwrap();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc),
+            hInstance: instance.into(), lpszClassName: win_class, ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassExW(&wc) }, 0);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+        let display = as_win_rect(info.rcMonitor);
+        let bordered = WinRect { y: display.y + 32, h: display.h - 42, ..display };
+        let create = |rect: WinRect, style, extra, owner| Window(unsafe {
+            CreateWindowExW(extra, win_class, w!("synthetic fullscreen input"), style,
+                rect.x, rect.y, rect.w, rect.h, owner, None, Some(instance.into()), None).unwrap()
+        });
+        let owner = create(bordered, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let video = create(display, WS_POPUP, WINDOW_EX_STYLE(0), Some(owner.0));
+        let tool = create(display, WS_POPUP, WS_EX_TOOLWINDOW, Some(owner.0));
+        let no_activate = create(display, WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, Some(owner.0));
+        assert!(fullscreen_window(video.0, display, 0).is_none());
+        let show = |h| { let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) }; };
+        show(owner.0);
+        show(video.0);
+        show(tool.0);
+        show(no_activate.0);
+        let kind = |h, expected| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                if fullscreen_window(h, display, 0).is_some_and(|c| c.kind == expected) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!("expected fullscreen kind {expected:?}; actual frame {:?}", frame_rect(h));
+        };
+        kind(video.0, CoverKind::App); // regular owned fullscreen still works
+        kind(tool.0, CoverKind::OwnedTool);
+        assert!(fullscreen_window(owner.0, display, 0).is_none());
+        assert!(fullscreen_window(no_activate.0, display, 0).is_none());
+        assert!(fullscreen_window(video.0, display, std::process::id()).is_none());
+        assert!(fullscreen_window(video.0, WinRect { x: display.x - display.w, ..display }, 0).is_none());
+        let _ = unsafe { ShowWindow(video.0, SW_SHOWMINNOACTIVE) };
+        assert!(is_minimized(video.0));
+        assert!(fullscreen_window(video.0, display, 0).is_none());
+        let _ = unsafe { ShowWindow(tool.0, SW_HIDE) };
+        assert!(fullscreen_window(tool.0, display, 0).is_none());
     }
 }
