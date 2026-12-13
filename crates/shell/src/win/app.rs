@@ -1009,7 +1009,7 @@ impl App {
                             use macrust_ui::genie::Dir;
                             let restore = shown.is_empty();
                             let dir = if restore { Dir::Restore } else { Dir::Minimize };
-                            if !self.dock_anchor(key).is_some_and(|a| super::files::dock_move(h, dir, a)) {
+                            if !super::files::dock_move(h, dir, self.dock_anchor(key), Some(self.dock_s.hwnd)) {
                                 if restore {
                                     winops::activate(h);
                                 } else {
@@ -1165,20 +1165,22 @@ impl App {
         if super::files::owns_window(h) {
             return None;
         }
-        let (frame, borders) = if winops::is_minimized(h) {
-            let b = self.genie.borders_of(h);
-            (winops::restore_frame(h, b)?.0, b)
+        let record = if winops::is_minimized(h) {
+            self.scale.parked_frame(h)?
         } else {
-            (winops::frame_rect(h)?, Some(winops::borders(h)))
+            scale::DockFrame::shown(h)?
         };
-        let path = self.scale_path(key, frame)?;
-        scale::Item::new(h, path, borders)
+        let path = self.scale_path(key, record.frame)?;
+        scale::Item::new(record, path)
     }
 
     /// `already`: Windows has minimized them (the minimize event).
     fn scale_minimize(&mut self, key: &str, windows: &[HWND], already: bool, via: &'static str) {
         let since = Instant::now();
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
+        if !eligible && !already && via == "dock" {
+            trace(format!("Dock used native minimize: {}", scale::dock_native_reason()));
+        }
         let mut items = Vec::new();
         for &h in windows {
             match if eligible { self.scale_item(key, h) } else { None } {
@@ -1195,11 +1197,17 @@ impl App {
         let since = Instant::now();
         let screen = (self.screen.w, self.screen.h);
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
+        if !eligible {
+            trace(format!("Dock used native restore: {}", scale::dock_native_reason()));
+        }
         // The one to activate goes last, so it ends up in front.
         for (i, &h) in windows.iter().enumerate().rev() {
             let activate = i == 0;
             let item = if eligible && winops::is_minimized(h) { self.scale_item(key, h) } else { None };
             if !item.is_some_and(|it| self.scale.restore(it, activate, screen, since)) {
+                if eligible && winops::is_minimized(h) {
+                    trace("Dock used native restore: no still-valid measured frame for this transition");
+                }
                 if activate {
                     winops::activate(h);
                 } else {

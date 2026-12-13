@@ -17,7 +17,7 @@ use macrust_ui::files::layout::View;
 use macrust_ui::files::model::{self, Column};
 use macrust_ui::files::view::{Load, vk};
 use macrust_ui::files::{Action, Browser, Hit};
-use macrust_ui::genie::{Dir, OwnPath};
+use macrust_ui::genie::Dir;
 use macrust_ui::gfx::Image;
 use macrust_ui::launch::{Anchor, Frame as EntryFrame, Path as EntryPath, Point as DockOrigin};
 use macrust_ui::tiny_skia::Pixmap;
@@ -46,13 +46,13 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::Shell::{FOLDERID_Profile, SHStrDupW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP,
-    GetForegroundWindow, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
+    GetForegroundWindow, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS, SC_MINIMIZE,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE,
     SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -97,9 +97,12 @@ struct Win {
     pacer: Option<Pacer>,
     deferred_listing: bool,
     minimized_at: Option<Geometry>,
+    minimized_maximized: bool,
     rounds: bool,
     pm: Pixmap,
     bgra: Vec<u32>,
+    // A resize allocates an empty buffer; never cover a real window with it.
+    bgra_ready: bool,
     generation: u64,
     current: Arc<AtomicU64>,
     tx: Sender<Batch>,
@@ -349,6 +352,16 @@ fn advance_entrance(hwnd: HWND) {
     }
 }
 
+fn finish_pending_open(hwnd: HWND, foreground: HWND) {
+    // A cancelled pending animation should not reintroduce the native
+    // opening transition. This only touches our own newly created HWND.
+    let fence = TransitionFence::begin(hwnd);
+    let _ = motion::show_real(hwnd, foreground, false);
+    if let Some(fence) = fence {
+        fence.wait_for_composition();
+    }
+}
+
 fn stop_genie(hwnd: HWND, handoff: bool) {
     let Some((run, awaiting, pacer, deferred)) = get(hwnd).and_then(|w| {
         let mut w = w.try_borrow_mut().ok()?;
@@ -365,7 +378,7 @@ fn stop_genie(hwnd: HWND, handoff: bool) {
             if let Some(run) = run.filter(|r| r.dir() == Dir::Restore) {
                 run.show(hwnd, || get(hwnd).and_then(|w| w.try_borrow().ok().map(|w| w.painted)).unwrap_or_default());
             } else if let Some(a) = awaiting {
-                motion::show_real(hwnd, a.foreground);
+                finish_pending_open(hwnd, a.foreground);
             }
         }
     }
@@ -387,9 +400,9 @@ fn release_pending_genie(hwnd: HWND) {
     unsafe { let _ = KillTimer(Some(hwnd), T_GENIE_PENDING); }
     let ok = system::animation_effects_enabled() && a.geo.still_here(hwnd)
         && unsafe { GetForegroundWindow() } == a.foreground
-        && start_genie(hwnd, a.geo, a.anchor, scale_of(hwnd), Dir::Restore, a.foreground);
+        && start_genie(hwnd, a.geo, a.anchor, None, Dir::Restore, a.foreground);
     if !ok {
-        motion::show_real(hwnd, a.foreground);
+        finish_pending_open(hwnd, a.foreground);
     }
 }
 
@@ -460,22 +473,37 @@ fn advance_client(hwnd: HWND, id: Option<usize>, failed: bool) -> bool {
     true
 }
 
-fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreground: HWND) -> bool {
-    let Some(path) = OwnPath::new(geo.client, geo.monitor, a, scale, false) else { return false };
+fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, below: Option<HWND>, dir: Dir, foreground: HWND) -> bool {
+    let scale = scale_of(hwnd);
+    let Some(cover) = geo.cover(a, below, scale) else {
+        trace(format!(
+            "finder genie unavailable: {}x{} at {:.2}x, maximized={}, outside cover/buffer budget or no usable Dock",
+            geo.client.w, geo.client.h, scale, geo.maximized
+        ));
+        return false;
+    };
     let Some(transition) = TransitionFence::begin(hwnd) else { return false };
-    let timing = pacer::Timing::read();
+    let timing = pacer::Timing::cover(geo.maximized);
     let interval = timing.every;
+    let began = Instant::now();
     let run = with_win(hwnd, |w, sh| {
-        if w.b.dirty {
+        if !w.bgra_ready {
             w.render(sh);
         }
         let shape_matches = w.pm.width() as i32 == geo.client.w && w.pm.height() as i32 == geo.client.h;
         if !shape_matches {
             return None;
         }
+        // Already visible or minimized: preserve the last real paint. Don't
+        // sort/re-render a whole maximized Finder on a minimize click.
         let radius = if w.rounds { 8.0 * scale } else { 0.0 };
-        motion::Run::prepare(path, &w.bgra, radius, dir, foreground, transition, interval)
+        let snap = cover.snapshot(&w.bgra, radius)?;
+        motion::Run::prepare(cover, snap, dir, foreground, transition, interval)
     }).flatten();
+    trace(format!(
+        "finder genie preparation: {:.1} ms, maximized={}, started={}",
+        began.elapsed().as_secs_f64() * 1000.0, geo.maximized, run.is_some()
+    ));
     let Some(run) = run else { return false };
     let Some(pacer) = Pacer::start(hwnd, timing) else { return false };
     if unsafe { SetTimer(Some(hwnd), T_GENIE_WATCHDOG, GENIE_WATCHDOG_MS, None) } == 0 {
@@ -486,7 +514,6 @@ fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreg
         w.genie = Some(run);
         w.pacer = Some(pacer);
         w.stop_client_pacing();
-        w.minimized_at = (dir == Dir::Minimize).then_some(geo);
     } else {
         unsafe { let _ = KillTimer(Some(hwnd), T_GENIE_WATCHDOG); }
         return false;
@@ -506,10 +533,19 @@ fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreg
     true
 }
 
-/// The single-window Finder route invoked by the Dock, while we control the
-/// before/after presentation. Native title-bar and Windows taskbar actions do
-/// not start an overlay after the fact.
-pub(super) fn dock_move(hwnd: HWND, dir: Dir, anchor: Anchor) {
+fn remember_minimize(hwnd: HWND) -> Option<Geometry> {
+    let geo = Geometry::measure(hwnd);
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    with_win(hwnd, |w, _| {
+        w.minimized_at = geo;
+        w.minimized_maximized = maximized;
+    });
+    geo
+}
+
+/// The controlled Finder route invoked by its Dock. Other Windows title-bar
+/// and taskbar gestures are not replayed through another effect after the fact.
+pub(super) fn dock_move(hwnd: HWND, dir: Dir, anchor: Option<Anchor>, below: Option<HWND>) {
     if !owns(hwnd) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return;
     }
@@ -527,19 +563,31 @@ pub(super) fn dock_move(hwnd: HWND, dir: Dir, anchor: Anchor) {
         return;
     }
     let geo = if iconic {
-        with_win(hwnd, |w, _| w.minimized_at.take()).flatten().filter(|g| g.still_here(hwnd))
-    } else if !unsafe { IsZoomed(hwnd) }.as_bool() {
-        Geometry::measure(hwnd)
+        with_win(hwnd, |w, _| w.minimized_at).flatten().filter(|g| g.still_here(hwnd))
     } else {
-        None
+        remember_minimize(hwnd)
     };
-    if allowed && let Some(geo) = geo
-        && start_genie(hwnd, geo, anchor, scale_of(hwnd), dir, unsafe { GetForegroundWindow() })
+    let foreground = unsafe { GetForegroundWindow() };
+    if allowed && let Some((geo, anchor)) = geo.zip(anchor)
+        && start_genie(hwnd, geo, anchor, below, dir, foreground)
     {
         return;
     }
-    let cmd = if iconic { SW_RESTORE } else { SW_MINIMIZE };
-    unsafe { let _ = ShowWindow(hwnd, cmd); }
+
+    // Large 4K, invalidated geometry, no Dock or DWM trouble: complete the
+    // requested movement on the owned Finder, without a second drop/fly-in
+    // after a failed cover. Never change Windows' setting for other apps.
+    let fence = allowed.then(|| TransitionFence::begin(hwnd)).flatten();
+    if iconic {
+        let maximized = with_win(hwnd, |w, _| w.minimized_maximized).unwrap_or(false);
+        let _ = motion::show_real(hwnd, foreground, maximized);
+    } else {
+        motion::minimize_real(hwnd);
+    }
+    if let Some(fence) = fence {
+        fence.wait_for_composition();
+        trace("finder dock fallback: local transition suppression applied");
+    }
 }
 
 pub fn register_class() {
@@ -615,9 +663,11 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         pacer: None,
         deferred_listing: false,
         minimized_at: None,
+        minimized_maximized: false,
         rounds: false,
         pm: Pixmap::new(1, 1).expect("1x1"),
         bgra: Vec::new(),
+        bgra_ready: false,
         generation: 0,
         current: Arc::new(AtomicU64::new(0)),
         tx,
@@ -689,7 +739,7 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         None => None,
     };
     let warped = animate_opening && geometry.zip(anchor).is_some_and(|(geo, a)| {
-        if OwnPath::new(geo.client, geo.monitor, a, scale, false).is_none()
+        if geo.cover(a, None, scale).is_none()
             || unsafe { SetTimer(Some(hwnd), T_GENIE_PENDING, 30, None) } == 0
         {
             return false;
@@ -735,10 +785,17 @@ impl Win {
     fn resize(&mut self, w: i32, h: i32, scale: f32) {
         let (w, h) = (w.max(1) as u32, h.max(1) as u32);
         if self.pm.width() != w || self.pm.height() != h {
-            if let Some(pm) = Pixmap::new(w, h) {
-                self.pm = pm;
+            let Some(len) = (w as usize).checked_mul(h as usize) else { return };
+            let Some(pm) = Pixmap::new(w, h) else { return };
+            if self.bgra.try_reserve_exact(len.saturating_sub(self.bgra.len())).is_err() {
+                trace("finder resize: could not reserve the client buffer; kept previous sizes");
+                return;
             }
-            self.bgra = vec![0; (w * h) as usize];
+            // Keep rect, pixmap and converted pixels at the same size, even
+            // if one of the allocations for a large restore failed.
+            self.pm = pm;
+            self.bgra.resize(len, 0);
+            self.bgra_ready = false;
         }
         self.b.resize(w as f32, h as f32, scale);
         self.b.dirty = true;
@@ -752,6 +809,7 @@ impl Win {
             *d = 0xFF00_0000 | (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
         }
         self.b.dirty = false;
+        self.bgra_ready = true;
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.frames.0 += 1;
         self.frames.1 += ms;
@@ -1125,9 +1183,8 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             Action::Minimize => {
-                let geo = if unsafe { IsZoomed(hwnd) }.as_bool() { None } else { Geometry::measure(hwnd) };
-                with_win(hwnd, |w, _| w.minimized_at = geo);
-                unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+                remember_minimize(hwnd);
+                motion::minimize_real(hwnd);
             }
             Action::Zoom => unsafe {
                 let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
@@ -1332,6 +1389,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_SYSCOMMAND if wp.0 as u32 & 0xfff0 == SC_MINIMIZE => {
+            if !unsafe { IsIconic(hwnd) }.as_bool() {
+                remember_minimize(hwnd);
+            }
+            None
+        }
         WM_SIZE => {
             if wp.0 != 0 {
                 stop_entrance(hwnd, false);
@@ -1346,7 +1409,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // Window resized/shown outside a Finder animation (e.g. taskbar
             // restore); remove any cover rather than fighting the OS.
             stop_genie(hwnd, !unsafe { IsWindowVisible(hwnd) }.as_bool());
-            with_win(hwnd, |w, _| w.minimized_at = None);
+            with_win(hwnd, |w, _| {
+                w.minimized_at = None;
+                w.minimized_maximized = false;
+            });
             let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
             let s = scale_of(hwnd);
             let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();

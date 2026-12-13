@@ -225,26 +225,20 @@ fn blit(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, opacity: f32) {
     );
 }
 
-fn bench(w: i32, h: i32) {
-    let win = WinRect { x: 36, y: 48, w, h };
+fn bench(w: i32, h: i32, large: bool) {
+    let win = if large { WinRect { x: 0, y: 24, w, h: h - 24 } } else { WinRect { x: 36, y: 48, w, h } };
+    let monitor = WinRect { x: 0, y: 0, w: if large { w } else { 1920 }, h: if large { h } else { 1080 } };
     let a = Anchor {
-        center: Point { x: 792, y: 1035 },
+        center: Point { x: monitor.w / 2, y: monitor.h - 45 },
         width: 58,
-        clip: 1008,
+        clip: monitor.h - 72,
     };
-    let p = OwnPath::new(
-        win,
-        WinRect {
-            x: 0,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        },
-        a,
-        1.0,
-        false,
-    )
-    .unwrap();
+    let path = if large { OwnPath::maximized(win, monitor, a, 1.0, true) } else { OwnPath::new(win, monitor, a, 1.0, false) };
+    let Some(p) = path else {
+        println!("{w}×{h}: skipped (checked path/pixel budget for this CPU)");
+        return;
+    };
+    let (w,h) = (win.w,win.h);
     let (sw, sh) = (w as usize, h as usize);
     let pixels: Vec<_> = (0..sw * sh)
         .map(|i| u32::from_le_bytes([(i % 251) as u8, (i / sw % 253) as u8, 147, 255]))
@@ -291,8 +285,12 @@ fn main() {
         .unwrap_or_else(|| "out/genie".into());
     if out == "--bench" {
         for (w, h) in [(920, 560), (1500, 820)] {
-            bench(w, h);
+            bench(w, h, false);
         }
+        return;
+    }
+    if out == "--bench-max" {
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] { bench(w, h, true); }
         return;
     }
     std::fs::create_dir_all(&out).unwrap();

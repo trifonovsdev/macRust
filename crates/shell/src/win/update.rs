@@ -562,6 +562,94 @@ mod windows_release_check {
         pause();
     }
 
+    /// Runs on the same disposable hosted runner as the real Finder smoke.
+    /// No Windows preference is changed to force an animation.
+    fn exercise_maximized_finder(hwnd: windows::Win32::Foundation::HWND, pid: u32) -> bool {
+        use super::super::{files, winops};
+        use macrust_ui::genie::Dir;
+        use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
+            LWA_ALPHA, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+            SetWindowPos, WINDOWPLACEMENT, WM_SYSCOMMAND, WNDCLASSEXW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        };
+
+        // A transparent, no-activate Dock surface *owned by this test*
+        // verifies the below-Dock carrier route without running a shell.
+        struct Dock(HWND);
+        impl Drop for Dock {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        let placement = || {
+            let mut out = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            unsafe { GetWindowPlacement(hwnd, &mut out).unwrap(); }
+            out.rcNormalPosition
+        };
+        let rect = || {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut r).unwrap(); }
+            r
+        };
+        let command = |cmd: u32| unsafe {
+            let mut actual_pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+            assert_eq!(actual_pid, pid, "never interact with unrelated window");
+            PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0)).unwrap();
+        };
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let normal = placement();
+        command(SC_MAXIMIZE);
+        wait_until(|| winops::is_maximized(hwnd).then_some(()));
+        let max = rect();
+        assert_eq!(placement(), normal, "maximizing changed the normal placement");
+        let anchor = files::sample_dock_anchor(hwnd).expect("maximized sample anchor");
+        let w = 3 * anchor.width;
+        let h = 2 * anchor.width;
+        let dock = Dock(unsafe {
+            let instance = GetModuleHandleW(PCWSTR::null()).unwrap();
+            let cls = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("macRustSurface"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&cls), 0);
+            let d = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                w!("macRustSurface"), w!("macRust dock"), WS_POPUP,
+                anchor.center.x - w / 2, anchor.clip, w, h,
+                None, None, Some(instance.into()), None,
+            ).unwrap();
+            SetLayeredWindowAttributes(d, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            SetWindowPos(d, None, 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW).unwrap();
+            d
+        });
+        let eligible = files::sample_dock_cover(hwnd, anchor, dock.0);
+        assert!(files::dock_move(hwnd, Dir::Minimize, Some(anchor), Some(dock.0)));
+        wait_until(|| winops::is_minimized(hwnd).then_some(()));
+        // Let the minimize complete to exercise a new restore, not only
+        // the faster retargeting branch.
+        std::thread::sleep(Duration::from_millis(570));
+        assert!(files::dock_move(hwnd, Dir::Restore, Some(anchor), Some(dock.0)));
+        wait_until(|| (!winops::is_minimized(hwnd)
+            && winops::is_maximized(hwnd)
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(()));
+        assert_eq!(rect(), max, "maximized Finder frame changed during its Dock round trip");
+        assert_eq!(placement(), normal, "Dock restore lost the original normal placement");
+        command(SC_RESTORE);
+        wait_until(|| (!winops::is_maximized(hwnd)).then_some(()));
+        assert_eq!(placement(), normal);
+        println!("Verified Finder maximized -> Dock minimize -> maximized -> normal, unchanged placement, nominal warp geometry eligible={eligible}.");
+        eligible
+    }
+
     fn hosted_runner() -> PathBuf {
         let env_is = |k, v: &str| std::env::var(k).is_ok_and(|s| s == v);
         assert!(env_is("GITHUB_ACTIONS", "true") && env_is("RUNNER_ENVIRONMENT", "github-hosted")
@@ -799,12 +887,15 @@ mod windows_release_check {
         let general_motion = super::super::system::animation_effects_enabled();
         let anchor = files::sample_dock_anchor(hwnd).expect("known owned Finder and sample monitor");
         // Use the real Dock IPC route only against the known disposable child.
-        assert!(files::dock_move(hwnd, Dir::Minimize, anchor));
+        assert!(files::dock_move(hwnd, Dir::Minimize, Some(anchor), None));
         wait_until(|| winops::is_minimized(hwnd).then_some(()));
-        assert!(files::dock_move(hwnd, Dir::Restore, anchor));
+        assert!(files::dock_move(hwnd, Dir::Restore, Some(anchor), None));
         wait_until(|| (!winops::is_minimized(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(()));
         assert_eq!(super::super::genie::spi_min_animate(), before, "fixture must not change Windows minimize animation");
         assert_eq!(super::super::system::animation_effects_enabled(), general_motion, "fixture must not change Windows general motion");
+        let max_eligible = exercise_maximized_finder(hwnd, finder.0.id());
+        assert_eq!(super::super::genie::spi_min_animate(), before);
+        assert_eq!(super::super::system::animation_effects_enabled(), general_motion);
         println!("Verified Dock IPC against the real Finder process, minimize/restore, unchanged Windows motion options.");
         unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
         assert!(finder.wait_for_exit().success(), "candidate Finder did not close cleanly");
@@ -812,6 +903,10 @@ mod windows_release_check {
         let diagnostics = std::fs::read_to_string(super::super::files::trace_path()).unwrap_or_default();
         assert!(diagnostics.contains("Finder first client paint"), "real Finder window never reported a successful client blit");
         if general_motion {
+            if max_eligible {
+                assert!(diagnostics.lines().any(|l| l.contains("finder genie preparation:") && l.contains("maximized=true, started=true")),
+                    "eligible maximized Finder did not start a warp");
+            }
             for name in ["view", "inspector", "quick-look", "navigation"] {
                 let prefix = format!("finder client pacing [{name}]:");
                 assert!(diagnostics.contains(&prefix), "no submitted Finder client paints for {name}");

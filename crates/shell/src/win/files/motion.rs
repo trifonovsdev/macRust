@@ -17,11 +17,12 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, RDW_FRAME,
     RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SelectObject,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindowPlacement,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    CreateWindowExW, DestroyWindow, FindWindowW, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GWL_EXSTYLE,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -33,6 +34,8 @@ pub(super) struct Geometry {
     pub monitor: WinRect,
     work_area: RECT,
     normal: RECT,
+    dpi: u32,
+    pub maximized: bool,
 }
 
 impl Geometry {
@@ -47,6 +50,10 @@ impl Geometry {
             }
         }
         let (monitor, work_area) = monitor(hwnd)?;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 || r.right <= 0 || r.bottom <= 0 {
+            return None;
+        }
         Some(Self {
             client: WinRect {
                 x: o.x,
@@ -57,12 +64,81 @@ impl Geometry {
             monitor,
             work_area,
             normal: normal_position(hwnd)?,
+            dpi,
+            maximized: unsafe { IsZoomed(hwnd) }.as_bool(),
         })
     }
 
     pub fn still_here(self, hwnd: HWND) -> bool {
         let same_position = normal_position(hwnd).is_some_and(|r| r == self.normal);
         same_position && monitor(hwnd) == Some((self.monitor, self.work_area))
+            && unsafe { GetDpiForWindow(hwnd) } == self.dpi
+    }
+
+    pub fn cover(self, anchor: Anchor, below: Option<HWND>, scale: f32) -> Option<Cover> {
+        let c = self.client;
+        let m = self.monitor;
+        let (right, bottom) = (c.x.checked_add(c.w)?, c.y.checked_add(c.h)?);
+        let (mr, mb) = (m.x.checked_add(m.w)?, m.y.checked_add(m.h)?);
+        let (left, top, r, b) = (c.x.max(m.x), c.y.max(m.y), right.min(mr), bottom.min(mb));
+        let (x0, y0) = (left.checked_sub(c.x)?, top.checked_sub(c.y)?);
+        let (w, h) = (r.checked_sub(left)?, b.checked_sub(top)?);
+        let (over_right, over_bottom) = (right.checked_sub(r)?, bottom.checked_sub(b)?);
+        // Any considerable off-monitor or cross-monitor extent is not a
+        // resize border: don't pretend that crop represents the window.
+        let trim = if self.maximized { (16.0 * scale).ceil() as i32 } else { 0 };
+        if [x0, y0, over_right, over_bottom].into_iter().any(|d| d < 0 || d > trim) {
+            return None;
+        }
+        let visible = WinRect { x: left, y: top, w, h };
+        let below = below.filter(|&h| verify_dock(h, anchor));
+        let path = if self.maximized {
+            OwnPath::maximized(visible, m, anchor, scale, below.is_some())?
+        } else {
+            OwnPath::new(visible, m, anchor, scale, false)?
+        };
+        Some(Cover {
+            path, geo: self, origin: (x0 as usize, y0 as usize),
+            below: below.filter(|_| b > anchor.clip),
+        })
+    }
+}
+
+/// A spatial hint from the same app's Dock. Placing *our* click-through
+/// surface below it does not change any attribute of the referenced window.
+fn verify_dock(hwnd: HWND, anchor: Anchor) -> bool {
+    unsafe {
+        // Check the exact surface, not an arbitrary caller-supplied HWND.
+        // On current builds this is the single macRust shell's Dock.
+        if FindWindowW(w!("macRustSurface"), w!("macRust dock")).ok() != Some(hwnd)
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
+        {
+            return false;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).is_ok()
+            && (r.left..r.right).contains(&anchor.center.x)
+            && (r.top..r.bottom).contains(&anchor.center.y)
+            && (r.top..r.bottom).contains(&anchor.clip)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Cover {
+    path: OwnPath,
+    geo: Geometry,
+    origin: (usize, usize),
+    below: Option<HWND>,
+}
+
+impl Cover {
+    pub fn snapshot(self, pixels: &[u32], radius: f32) -> Option<Snapshot> {
+        let c = self.geo.client;
+        Snapshot::from_finder_region(
+            pixels, (c.w as usize, c.h as usize), self.origin,
+            self.path.window_size(), if self.geo.maximized { 0.0 } else { radius },
+        )
     }
 }
 
@@ -200,7 +276,7 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(surface: WinRect) -> Option<Self> {
+    fn new(surface: WinRect, below: Option<HWND>) -> Option<Self> {
         // A stock window class creates a normal owned-by-this-process HWND.
         // No window procedure subclassing or remote composition is needed.
         unsafe {
@@ -225,7 +301,10 @@ impl Layer {
             .ok()?;
             // Suppress transitions of the carrier itself. A layered bitmap
             // still belongs to a regular top-level HWND as far as DWM goes.
-            if set_transition(hwnd, 1).is_err() {
+            if set_transition(hwnd, 1).is_err()
+                || below.is_some_and(|dock| SetWindowPos(hwnd, Some(dock), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_err())
+            {
                 let _ = DestroyWindow(hwnd);
                 return None;
             }
@@ -362,7 +441,7 @@ impl Drop for Layer {
 pub(super) struct Run {
     layer: Layer,
     transition: TransitionFence,
-    path: OwnPath,
+    cover: Cover,
     snap: Snapshot,
     clock: OwnClock,
     presented: f32,
@@ -380,23 +459,26 @@ pub(super) struct Run {
 
 impl Run {
     pub fn prepare(
-        path: OwnPath,
-        source: &[u32],
-        radius: f32,
+        cover: Cover,
+        mut snap: Snapshot,
         dir: Dir,
         foreground: HWND,
         transition: TransitionFence,
         interval: Duration,
     ) -> Option<Self> {
-        let (w, h) = path.window_size();
-        if source.len() != w.checked_mul(h)? {
+        let began = Instant::now();
+        snap.build_levels_owned();
+        let mut layer = Layer::new(cover.path.surface(), cover.below)?;
+        if cover.geo.maximized && began.elapsed() > Duration::from_millis(35) {
+            super::trace("finder maximized cover declined: buffer preparation exceeded 35 ms");
             return None;
         }
-        let mut snap = Snapshot::from_finder_bgra(source, w, h, radius);
-        snap.build_levels_owned();
-        let mut layer = Layer::new(path.surface())?;
         let presented = if dir == Dir::Minimize { 0.0 } else { 1.0 };
-        layer.present(&snap, path, presented)?;
+        let (raster, upload) = layer.present(&snap, cover.path, presented)?;
+        if cover.geo.maximized && raster + upload > interval {
+            super::trace("finder maximized cover declined: first upload missed its frame budget");
+            return None;
+        }
         if dir == Dir::Minimize && unsafe { DwmFlush() }.is_err() {
             return None;
         }
@@ -404,7 +486,7 @@ impl Run {
         Some(Self {
             layer,
             transition,
-            path,
+            cover,
             snap,
             clock: OwnClock::new(now, dir),
             presented,
@@ -453,11 +535,15 @@ impl Run {
             self.outcome = "foreground changed";
             return false;
         }
+        if self.cover.below.is_some_and(|h| !unsafe { IsWindowVisible(h) }.as_bool()) {
+            self.outcome = "Dock hidden";
+            return false;
+        }
         let now = Instant::now();
         let (phase, done) = self.clock.frame(now);
         let gap = now.duration_since(self.clock_sample);
         self.clock_sample = now;
-        let Some((raster, upload)) = self.layer.present(&self.snap, self.path, phase) else {
+        let Some((raster, upload)) = self.layer.present(&self.snap, self.cover.path, phase) else {
             self.outcome = "layer update failed";
             return false;
         };
@@ -478,11 +564,13 @@ impl Run {
 
     pub fn show(mut self, hwnd: HWND, paint_serial: impl Fn() -> u64) {
         // On fallback don't hang a partial warp over the normal window.
-        if !self.clean_end {
+        if !self.clean_end || !self.cover.geo.still_here(hwnd) {
             self.layer.conceal();
         }
         let before = paint_serial();
-        show_real(hwnd, self.foreground);
+        if !show_real(hwnd, self.foreground, self.cover.geo.maximized) {
+            return;
+        }
         let painted = paint_serial() != before;
         if !painted
             && unsafe { IsWindowVisible(hwnd) }.as_bool()
@@ -527,32 +615,41 @@ impl Drop for Run {
 }
 
 pub(super) fn minimize_real(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-    }
+    // Let User32 transfer foreground from the now-minimized window normally.
+    // The local transition fence, rather than a global setting, removes the
+    // duplicate visual effect when we've already put a cover on screen.
+    unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
 }
 
-pub(super) fn show_real(hwnd: HWND, allowed_foreground: HWND) {
+/// Show the real window only for the same foreground gesture. If the user
+/// has moved on, a minimized window stays parked (including maximized
+/// placement); a newly created hidden Finder is still shown without focus.
+/// No workspace coordinates are passed back to SetWindowPos.
+pub(super) fn show_real(hwnd: HWND, allowed_foreground: HWND, maximized: bool) -> bool {
     unsafe {
         let activate = GetForegroundWindow() == allowed_foreground;
-        if IsIconic(hwnd).as_bool()
-            || (!IsWindowVisible(hwnd).as_bool() && !show_without_activation(hwnd, true))
-        {
+        if IsIconic(hwnd).as_bool() {
+            if !activate {
+                super::trace("finder restore cancelled: foreground changed");
+                return false;
+            }
+            let show = if maximized { SW_MAXIMIZE } else { SW_RESTORE };
+            let _ = ShowWindow(hwnd, show);
+            if IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            if maximized && !IsZoomed(hwnd).as_bool() {
+                super::trace("finder restore: Windows did not preserve maximized state");
+            }
+        } else if !IsWindowVisible(hwnd).as_bool() && !show_without_activation(hwnd, true) {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        // The non-activating show normally restores a minimized normal window.
-        // If Windows leaves it iconic, only a still-current click may activate.
-        if activate && IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         if activate {
             let _ = SetForegroundWindow(hwnd);
         }
         let _ = RedrawWindow(
-            Some(hwnd),
-            None,
-            None,
-            RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
+            Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
         );
+        true
     }
 }
