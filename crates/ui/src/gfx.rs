@@ -75,6 +75,25 @@ pub fn squircle(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if r < 0.05 {
         return Some(PathBuilder::from_rect(Rect::from_xywh(x, y, w, h)?));
     }
+    continuous_rect(x, y, w, h, [C0, C1, C2, C3, C4, C5, C6, 0.0].map(|v| v * r))
+}
+
+/// Interpolate matching Bézier controls, not just the radius: `surface`
+/// changes from a semicircle to a squircle as soon as the height grows.
+pub(crate) fn morphing_capsule(x: f32, y: f32, w: f32, h: f32, pill: f32, r: f32, t: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // Three 30° arcs per quarter circle, matching the squircle's three cubics.
+    let circle = [1.0, 0.824_463_37, 0.652_019_2, 0.5, 0.133_974_6, 0.347_980_8, 0.221_742_92, 0.046_206_27];
+    let limit = w.min(h) * 0.5;
+    let pill = pill.clamp(0.0, limit);
+    let r = r.clamp(0.0, limit / C0);
+    let c = [C0, C1, C2, C3, C4, C5, C6, 0.0];
+    continuous_rect(x, y, w, h, std::array::from_fn(|i| circle[i] * pill * (1.0 - t) + c[i] * r * t))
+}
+
+fn continuous_rect(x: f32, y: f32, w: f32, h: f32, [a0, a1, a2, a3, a4, a5, a6, a7]: [f32; 8]) -> Option<Path> {
     // Each corner: vertex, direction of travel on the incoming edge, on the outgoing edge.
     let corners = [
         ((x + w, y), (1.0, 0.0), (0.0, 1.0)),
@@ -84,18 +103,18 @@ pub fn squircle(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     ];
     let pt = |c: usize, a: f32, b: f32| -> (f32, f32) {
         let ((vx, vy), (ix, iy), (ox, oy)) = corners[c];
-        (vx - ix * a * r + ox * b * r, vy - iy * a * r + oy * b * r)
+        (vx - ix * a + ox * b, vy - iy * a + oy * b)
     };
     let mut pb = PathBuilder::new();
-    let (sx, sy) = pt(3, 0.0, C0);
+    let (sx, sy) = pt(3, 0.0, a0);
     pb.move_to(sx, sy);
     for c in 0..4 {
-        let p = pt(c, C0, 0.0);
+        let p = pt(c, a0, 0.0);
         pb.line_to(p.0, p.1);
         for [a, b, d] in [
-            [(C1, 0.0), (C2, 0.0), (C3, C4)],
-            [(C5, C6), (C6, C5), (C4, C3)],
-            [(0.0, C2), (0.0, C1), (0.0, C0)],
+            [(a1, 0.0), (a2, a7), (a3, a4)],
+            [(a5, a6), (a6, a5), (a4, a3)],
+            [(a7, a2), (0.0, a1), (0.0, a0)],
         ] {
             let (p1, p2, p3) = (pt(c, a.0, a.1), pt(c, b.0, b.1), pt(c, d.0, d.1));
             pb.cubic_to(p1.0, p1.1, p2.0, p2.1, p3.0, p3.1);
