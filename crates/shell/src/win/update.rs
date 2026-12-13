@@ -465,3 +465,121 @@ const FETCH: net::Fetch = net::Fetch {
 fn http_get(url: &logic::Url, max: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
     net::get(&FETCH, url, max, sink)
 }
+
+#[cfg(test)]
+mod windows_release_check {
+    use super::*;
+    use std::process::{Child, Command, ExitStatus};
+    use std::time::Instant;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible, WM_CLOSE};
+    use windows::core::{HSTRING, w};
+
+    struct Process(Child);
+
+    impl Process {
+        fn wait_for_exit(&mut self) -> ExitStatus {
+            wait_until(|| self.0.try_wait().expect("test process status"))
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // Only a process we created in the disposable CI directory.
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn wait_until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(result) = probe() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for release smoke");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the release binary and safe fixture on a disposable Windows CI runner"]
+    fn windows_release_candidate() {
+        let env_is = |k, v: &str| std::env::var(k).is_ok_and(|s| s == v);
+        assert!(env_is("GITHUB_ACTIONS", "true") && env_is("RUNNER_ENVIRONMENT", "github-hosted")
+            && env_is("RUNNER_OS", "Windows") && env_is("RUNNER_ARCH", "X64"),
+            "release smoke is for a fresh standard GitHub-hosted Windows x64 runner only");
+        let runner = std::fs::canonicalize(std::env::var_os("RUNNER_TEMP").expect("runner temp")).unwrap();
+        let from_runner = |name| {
+            let path = std::fs::canonicalize(std::env::var_os(name).expect("release test input")).unwrap();
+            assert!(path.starts_with(&runner));
+            path
+        };
+        let candidate = from_runner("MACRUST_CI_CANDIDATE");
+        let fixture = from_runner("MACRUST_CI_FIXTURE");
+        let candidate_version = current_version();
+        let legacy_version = Version::parse("0.8.1").unwrap();
+        assert!(candidate_version > legacy_version);
+        assert_eq!(candidate.file_name().unwrap(), logic::EXE_ASSET);
+        let checksum = logic::parse_sha256_file(&std::fs::read_to_string(sidecar(&candidate)).unwrap()).unwrap();
+        assert_eq!(sha256_file(&candidate).unwrap(), checksum);
+        let release = format!(r#"[{{"tag_name":"v{candidate_version}","draft":false,"prerelease":true,"assets":[
+            {{"name":"macrust.exe","browser_download_url":"https://github.com/trifonovsdev/macRust/releases/download/v{candidate_version}/macrust.exe"}},
+            {{"name":"macrust.exe.sha256","browser_download_url":"https://github.com/trifonovsdev/macRust/releases/download/v{candidate_version}/macrust.exe.sha256"}}
+        ]}}]"#);
+        assert_eq!(logic::select_release(&release).unwrap().unwrap().version, candidate_version);
+
+        let dir = runner.join(format!("macrust-upgrade-smoke-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fresh, disposable test directory");
+        let installed = dir.join(logic::EXE_ASSET);
+        let backup = dir.join("macrust.old.exe");
+        std::fs::copy(&fixture, &installed).unwrap();
+        let fixture_checksum = sha256_file(&fixture).unwrap();
+        let ready = Ready { path: dir.join(logic::update_file_name(&candidate_version)), version: candidate_version };
+        let stage = |sha: &str| {
+            std::fs::copy(&candidate, &ready.path).unwrap();
+            std::fs::write(sidecar(&ready.path), format!("{sha}  macrust.exe\r\n")).unwrap();
+        };
+        let mut old = Process(Command::new(&installed).arg("--hold-test-image").spawn().unwrap());
+        wait_until(|| dir.join("old-running").is_file().then_some(()));
+
+        // Exercise the existing Windows file replacement and CNG checksum,
+        // while the test executable actually has its old image open.
+        stage(&"0".repeat(64));
+        assert!(swap(&installed, &ready).is_err());
+        assert_eq!(sha256_file(&installed).unwrap(), fixture_checksum);
+        assert!(!backup.exists() && !dir.join("macrust.new.exe").exists());
+        stage(&checksum);
+        swap(&installed, &ready).expect("real Windows file swap under running process");
+        assert_eq!(sha256_file(&installed).unwrap(), checksum);
+        assert_eq!(sha256_file(&backup).unwrap(), fixture_checksum);
+        assert!(old.0.try_wait().unwrap().is_none());
+        std::fs::write(dir.join("release-old"), b"stop").unwrap();
+        assert!(old.wait_for_exit().success());
+        // Drive the existing relaunch helper against the harmless fixture;
+        // never run a desktop-replacement shell in this CI smoke script.
+        assert!(spawn_new(&backup, "0.8.1"));
+        wait_until(|| std::fs::read_to_string(dir.join("relaunched")).ok().filter(|s| s == "0.8.1"));
+        println!("Verified Windows SHA-256, rejected mismatched payload, renamed running image, and relaunched fixture.");
+
+        let fixture_folder = dir.join("Finder release smoke");
+        std::fs::create_dir(&fixture_folder).unwrap();
+        std::fs::write(fixture_folder.join("example.txt"), b"synthetic Finder entry\n").unwrap();
+        let mut finder = Process(Command::new(&installed)
+            .arg("--files").arg("--from-dock").arg("sample").arg(&fixture_folder).spawn().unwrap());
+        let title = HSTRING::from("Finder release smoke");
+        let hwnd = wait_until(|| {
+            assert!(finder.0.try_wait().unwrap().is_none(), "candidate Finder exited before opening");
+            let hwnd = unsafe { FindWindowW(w!("macRust.Files"), &title).ok()? };
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+            (pid == finder.0.id() && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(hwnd)
+        });
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+        assert!(finder.wait_for_exit().success(), "candidate Finder did not close cleanly");
+        assert_eq!(sha256_file(&candidate).unwrap(), checksum);
+        println!("The exact staged EXE opened a visible Finder HWND at its new path and closed normally: {checksum}");
+    }
+}

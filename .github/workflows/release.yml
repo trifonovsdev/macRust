@@ -11,15 +11,36 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
+      - name: Leave preverified assets intact
+        id: assets
+        shell: pwsh
+        run: |
+          $release = (Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json).release
+          $exe = @($release.assets | Where-Object name -eq 'macrust.exe')
+          $sha = @($release.assets | Where-Object name -eq 'macrust.exe.sha256')
+          if ($exe.Count -eq 1 -and $sha.Count -eq 1 -and
+              $exe[0].state -eq 'uploaded' -and $sha[0].state -eq 'uploaded') {
+            'build_required=false' >> $env:GITHUB_OUTPUT
+            Write-Host 'Complete pre-staged pair: nothing will be rebuilt or overwritten.'
+          } elseif ($exe.Count -eq 0 -and $sha.Count -eq 0) {
+            'build_required=true' >> $env:GITHUB_OUTPUT
+          } else {
+            throw 'Incomplete update asset pair. Attach the verified missing asset manually.'
+          }
       - uses: actions/checkout@v4
+        if: steps.assets.outputs.build_required == 'true'
       - name: Install the pinned toolchain (rust-toolchain.toml)
+        if: steps.assets.outputs.build_required == 'true'
         run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo build -p macrust --release
+      - if: steps.assets.outputs.build_required == 'true'
+        run: cargo build --locked -p macrust --release
       - name: Attach macrust.exe to the release
+        if: steps.assets.outputs.build_required == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           $hash = (Get-FileHash target/release/macrust.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  macrust.exe" | Out-File -Encoding ascii macrust.exe.sha256
-          gh release upload "${{ github.event.release.tag_name }}" target/release/macrust.exe macrust.exe.sha256 --clobber
+          gh release upload "$env:RELEASE_TAG" target/release/macrust.exe macrust.exe.sha256

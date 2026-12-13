@@ -1,0 +1,65 @@
+name: macRust 0.8.2 release check
+
+on:
+  push:
+    branches: [release-check/macrust-0.8.2]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 build, upgrade swap and Finder startup
+    runs-on: windows-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo build --locked -p macrust --release
+      - name: Assemble the exact binaries for review
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'macrust').version
+          if ($version -ne '0.8.2') { throw "Unexpected compiled version: $version" }
+          $dir = Join-Path $env:RUNNER_TEMP 'macrust-release'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item -LiteralPath target/release/macrust.exe -Destination $dir
+          $exe = Join-Path $dir 'macrust.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  macrust.exe" | Set-Content -Encoding ascii -LiteralPath (Join-Path $dir 'macrust.exe.sha256')
+          $fixture = Join-Path $env:RUNNER_TEMP 'macrust-upgrade-fixture.exe'
+          rustc --edition 2024 -o $fixture scripts/windows-update-fixture.rs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows fixture did not compile' }
+          "MACRUST_CI_CANDIDATE=$exe" >> $env:GITHUB_ENV
+          "MACRUST_CI_FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Test Windows swap, relaunch helper and exact candidate startup
+        run: cargo test --locked -p macrust windows_release_candidate -- --ignored --nocapture
+      - name: Record tested asset identity
+        shell: pwsh
+        run: |
+          $exe = $env:MACRUST_CI_CANDIDATE
+          $expected = ((Get-Content -LiteralPath "$exe.sha256") -split ' ')[0]
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'The tested asset has changed'
+          }
+          @{
+            version = '0.8.2'
+            sha256 = $expected
+            commit = $env:GITHUB_SHA
+            run = $env:GITHUB_RUN_ID
+            native_finder_start_stop = $true
+            live_file_swap_and_fixture_relaunch = $true
+          } | ConvertTo-Json | Set-Content -Encoding ascii -LiteralPath (Join-Path (Split-Path $exe) 'verification.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macrust-v0.8.2-verified-windows-x64
+          path: ${{ runner.temp }}/macrust-release
+          if-no-files-found: error
+          retention-days: 7
