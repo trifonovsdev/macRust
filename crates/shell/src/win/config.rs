@@ -170,7 +170,7 @@ pub fn save_settings(s: &Settings) {
         "# macRust settings. Restart macRust after editing.\nversion = {}\n\
          icon_size = {}\nmagnified_size = {}\nmagnification = {}\nhide_taskbar = {}\nreserve_dock_space = {}\n\
          # auto | light | dark\nappearance = {}\ntray_icons = {}\nbanners = {}\nauto_update = {}\n\
-         # one brief launch hop; animate new Finder windows\nanimate_opening = {}\nwindow_opening = {}\n\
+         # one brief launch hop; animate Finder's own windows\nanimate_opening = {}\nwindow_opening = {}\n\
          # minimize windows using: scale | genie\nminimize_effect = {}\n\
          # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n",
         SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,

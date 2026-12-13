@@ -289,7 +289,7 @@ pub fn animation_effects_enabled() -> bool {
     }
 }
 
-pub fn open_from(target: &str, args: &str, origin: Option<macrust_ui::launch::Point>) {
+pub fn open_from(target: &str, args: &str, origin: Option<macrust_ui::launch::Anchor>) {
     let (target, args) = (target.to_string(), args.to_string());
     std::thread::spawn(move || {
         // Folders (and Explorer itself) open in our file manager unless the

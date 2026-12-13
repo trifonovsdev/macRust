@@ -5,6 +5,7 @@
 
 mod dragdrop;
 mod fsenum;
+mod motion;
 mod shellops;
 mod window;
 
@@ -24,7 +25,8 @@ use macrust_ui::strings::Strings;
 use macrust_ui::text::Text;
 use macrust_ui::theme::Theme;
 use macrust_ui::Ctx;
-use macrust_ui::launch::Point;
+use macrust_ui::genie::Dir;
+use macrust_ui::launch::Anchor;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,7 +35,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, GetWindowThreadProcessId,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW,
     HWND_MESSAGE, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, RegisterClassExW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COPYDATA, WNDCLASSEXW,
 };
@@ -53,9 +55,12 @@ pub const APP_NAME: &str = "Finder";
 const HOST_CLASS: PCWSTR = w!("macRust.FilesHost");
 /// WM_COPYDATA tag of an "open a window" request.
 const OPEN_TAG: usize = 0x4D46_0001;
+const MOVE_TAG: usize = 0x4D46_0002;
 
 const WM_APP_ICON: u32 = WM_APP + 1;
 const WM_APP_DRIVES: u32 = WM_APP + 2;
+const WM_APP_OPEN: u32 = WM_APP + 3;
+const WM_APP_MOVE: u32 = WM_APP + 4;
 
 // ---------------------------------------------------------------------------
 // Diagnostics: counts and timings only, never names or paths.
@@ -303,31 +308,79 @@ fn load_fonts(text: &mut Text) {
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
+            if lp.0 == 0 {
+                return LRESULT(0);
+            }
             let cds = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
-            if cds.dwData != OPEN_TAG || cds.lpData.is_null()
-                || cds.cbData == 0 || cds.cbData > (160 << 10) || cds.cbData % 2 != 0
+            let max = match cds.dwData {
+                OPEN_TAG => 160 << 10,
+                MOVE_TAG => 256,
+                _ => return LRESULT(0),
+            };
+            if cds.lpData.is_null() || cds.cbData == 0 || cds.cbData > max || !cds.cbData.is_multiple_of(2)
             {
                 return LRESULT(0);
             }
             let units = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2) };
             let text = String::from_utf16_lossy(units);
             let mut parts = text.split('\0');
+            if cds.dwData == MOVE_TAG {
+                let Some((id, dir, anchor)) = parts.next().and_then(|p| {
+                    let id = p.parse::<isize>().ok()?;
+                    let dir = match parts.next()? {
+                        "min" => Dir::Minimize,
+                        "show" => Dir::Restore,
+                        _ => return None,
+                    };
+                    let anchor = Anchor::parse(parts.next()?)?;
+                    (parts.next().is_none() && anchor.width != 0).then_some((id, dir, anchor))
+                }) else { return LRESULT(0) };
+                // Never act on a handle outside this process's Finder map.
+                let target = super::util::hwnd_from_isize(id);
+                if !window::owns(target) {
+                    return LRESULT(0);
+                }
+                let accepted = MOVES.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if p.len() >= 16 { return false }
+                    p.push((target, dir, anchor));
+                    true
+                });
+                if !accepted {
+                    return LRESULT(0);
+                }
+                unsafe {
+                    let result = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_APP_MOVE, WPARAM(0), LPARAM(0));
+                    if result.is_err() {
+                        MOVES.with(|p| p.borrow_mut().pop());
+                        return LRESULT(0);
+                    }
+                }
+                return LRESULT(1);
+            }
             let path = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
             let select = parts.next().filter(|p| !p.is_empty()).map(str::to_string);
-            let origin = parts.next().and_then(Point::parse);
+            let origin = parts.next().and_then(Origin::parse);
             trace("open request from another process");
             // Opening may show a window (and so send messages back to us):
             // do it after this SendMessage has returned.
             PENDING.with(|p| p.borrow_mut().push(OpenRequest { path, select, origin }));
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_APP + 3, WPARAM(0), LPARAM(0));
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_APP_OPEN, WPARAM(0), LPARAM(0));
             }
             LRESULT(1)
         }
-        m if m == WM_APP + 3 => {
+        WM_APP_OPEN => {
             let pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
             for OpenRequest { path, select, origin } in pending {
                 window::open_at(path, select, origin);
+            }
+            LRESULT(0)
+        }
+        WM_APP_MOVE => {
+            let pending = MOVES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            for (target, dir, anchor) in pending {
+                window::dock_move(target, dir, anchor);
             }
             LRESULT(0)
         }
@@ -362,11 +415,31 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 struct OpenRequest {
     path: Option<String>,
     select: Option<String>,
-    origin: Option<Point>,
+    origin: Option<Origin>,
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Dock(Anchor),
+    Sample,
+}
+
+impl Origin {
+    fn parse(s: &str) -> Option<Self> {
+        if s == "sample" { Some(Self::Sample) } else { Anchor::parse(s).map(Self::Dock) }
+    }
+
+    fn arg(self) -> String {
+        match self {
+            Self::Dock(a) => a.arg(),
+            Self::Sample => "sample".into(),
+        }
+    }
 }
 
 thread_local! {
     static PENDING: RefCell<Vec<OpenRequest>> = const { RefCell::new(Vec::new()) };
+    static MOVES: RefCell<Vec<(HWND, Dir, Anchor)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn find_host() -> Option<HWND> {
@@ -374,18 +447,22 @@ fn find_host() -> Option<HWND> {
 }
 
 /// Asks the running file manager to open a window. False when none runs.
-fn forward(path: Option<&str>, select: Option<&str>, origin: Option<Point>) -> bool {
+fn forward(path: Option<&str>, select: Option<&str>, origin: Option<Origin>) -> bool {
     let Some(host) = find_host() else { return false };
-    let origin = origin.map(Point::arg).unwrap_or_default();
-    let payload: Vec<u16> = format!("{}\0{}\0{origin}", path.unwrap_or(""), select.unwrap_or("")).encode_utf16().collect();
-    let cds = COPYDATASTRUCT { dwData: OPEN_TAG, cbData: (payload.len() * 2) as u32, lpData: payload.as_ptr() as *mut _ };
+    let origin = origin.map(Origin::arg).unwrap_or_default();
+    let payload = format!("{}\0{}\0{origin}", path.unwrap_or(""), select.unwrap_or(""));
+    send(host, OPEN_TAG, &payload, 3000, true)
+}
+
+fn send(host: HWND, tag: usize, text: &str, timeout: u32, activate: bool) -> bool {
+    let payload: Vec<u16> = text.encode_utf16().collect();
+    let cds = COPYDATASTRUCT { dwData: tag, cbData: (payload.len() * 2) as u32, lpData: payload.as_ptr() as *mut _ };
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(host, Some(&mut pid));
-        // The new window may take the foreground: we are allowed to, it is not.
-        let _ = AllowSetForegroundWindow(pid);
+        if activate {
+            let _ = AllowSetForegroundWindow(super::tracker::window_pid(host));
+        }
         let mut result = 0usize;
-        let r = SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut result));
+        let r = SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, timeout, Some(&mut result));
         r.0 != 0 && result == 1
     }
 }
@@ -403,7 +480,7 @@ fn parse_args(args: &[String]) -> OpenRequest {
                 i += 1;
             }
             "--from-dock" => {
-                r.origin = args.get(i + 1).and_then(|a| Point::parse(a));
+                r.origin = args.get(i + 1).and_then(|a| Origin::parse(a));
                 i += 1;
             }
             a if !a.starts_with("--") && r.path.is_none() => r.path = Some(a.trim_matches('"').to_string()),
@@ -529,8 +606,8 @@ pub fn enabled() -> bool {
 
 /// Opens a file manager window: in the running process, else a new one.
 /// False when neither worked, so the caller can fall back to Explorer.
-pub fn open_window(path: Option<&str>, select: Option<&str>, origin: Option<Point>) -> bool {
-    if forward(path, select, origin) {
+pub fn open_window(path: Option<&str>, select: Option<&str>, origin: Option<Anchor>) -> bool {
+    if forward(path, select, origin.map(Origin::Dock)) {
         return true;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -555,6 +632,28 @@ pub fn open_window(path: Option<&str>, select: Option<&str>, origin: Option<Poin
             false
         }
     }
+}
+
+fn owned_host(target: HWND) -> Option<HWND> {
+    if super::tracker::class_name(target) != "macRust.Files" {
+        return None;
+    }
+    let host = find_host()?;
+    let pid = super::tracker::window_pid(target);
+    (pid != 0 && pid == super::tracker::window_pid(host)).then_some(host)
+}
+
+pub fn owns_window(target: HWND) -> bool {
+    owned_host(target).is_some()
+}
+
+/// A direct Dock action for one of our own windows, not a command to an
+/// arbitrary HWND. The Finder checks the target in its local window map again.
+pub fn dock_move(target: HWND, dir: Dir, anchor: Anchor) -> bool {
+    let Some(host) = owned_host(target) else { return false };
+    let verb = if dir == Dir::Minimize { "min" } else { "show" };
+    let payload = format!("{}\0{verb}\0{}", super::util::hwnd_to_isize(target), anchor.arg());
+    send(host, MOVE_TAG, &payload, 60, dir == Dir::Restore)
 }
 
 /// What the shell would hand to Explorer, as (folder, item to select) when

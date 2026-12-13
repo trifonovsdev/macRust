@@ -10,14 +10,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use macrust_ui::files::format::Civil;
 use macrust_ui::files::layout::View;
 use macrust_ui::files::model::{self, Column};
 use macrust_ui::files::view::{Load, vk};
 use macrust_ui::files::{Action, Browser, Hit};
+use macrust_ui::genie::{Dir, OwnPath};
 use macrust_ui::gfx::Image;
+use macrust_ui::launch::{Anchor, Frame as EntryFrame, Path as EntryPath, Point as DockOrigin};
 use macrust_ui::tiny_skia::Pixmap;
 use macrust_ui::Mods;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
@@ -44,18 +46,17 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::Shell::{FOLDERID_Profile, SHStrDupW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS,
+    GetForegroundWindow, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS,
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use macrust_ui::launch::{Frame as EntryFrame, Path as EntryPath, Point as DockOrigin};
 use windows::Win32::Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, UpdateWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW,
@@ -65,8 +66,9 @@ use super::super::system;
 use super::super::util::{hwnd_from_isize, hwnd_to_isize, known_folder};
 use super::dragdrop::DropTarget;
 use super::fsenum::{self, Batch, Watcher};
+use super::motion::{self, Geometry};
 use super::shellops::{self, Extra, Pick};
-use super::{APP_NAME, AUMID, Shared, trace, with_shared};
+use super::{APP_NAME, AUMID, Origin, Shared, trace, with_shared};
 
 const CLASS: PCWSTR = w!("macRust.Files");
 const WM_APP_ENUM: u32 = WM_APP + 10;
@@ -77,6 +79,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
 const T_REFRESH: usize = 2;
 const T_ENTRANCE: usize = 3;
+const T_GENIE: usize = 4;
+const FIRST_LISTING_BUDGET: Duration = Duration::from_millis(55);
 /// A folder that keeps changing (a download in progress) is re-listed at
 /// most this often.
 const REFRESH_MIN_MS: u128 = 1000;
@@ -85,6 +89,10 @@ struct Win {
     hwnd: HWND,
     b: Browser,
     entrance: Option<Entrance>,
+    awaiting_genie: Option<PendingOpen>,
+    genie: Option<motion::Run>,
+    minimized_at: Option<Geometry>,
+    rounds: bool,
     pm: Pixmap,
     bgra: Vec<u32>,
     generation: u64,
@@ -112,6 +120,10 @@ thread_local! {
 
 fn get(hwnd: HWND) -> Option<Rc<RefCell<Win>>> {
     WINDOWS.with(|m| m.borrow().get(&hwnd_to_isize(hwnd)).cloned())
+}
+
+pub(super) fn owns(hwnd: HWND) -> bool {
+    get(hwnd).is_some()
 }
 
 fn all() -> Vec<Rc<RefCell<Win>>> {
@@ -214,6 +226,13 @@ struct Entrance {
     last: EntryFrame,
 }
 
+struct PendingOpen {
+    geo: Geometry,
+    anchor: Anchor,
+    foreground: HWND,
+    started: Instant,
+}
+
 fn transitions(hwnd: HWND, disabled: bool) {
     let v = i32::from(disabled);
     unsafe {
@@ -293,6 +312,131 @@ fn advance_entrance(hwnd: HWND) {
     }
 }
 
+fn stop_genie(hwnd: HWND, handoff: bool) {
+    let Some((run, awaiting)) = get(hwnd).and_then(|w| {
+        let mut w = w.try_borrow_mut().ok()?;
+        Some((w.genie.take(), w.awaiting_genie.take()))
+    }) else { return };
+    if run.is_some() || awaiting.is_some() {
+        unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+        if handoff {
+            if let Some(run) = run.filter(|r| r.dir() == Dir::Restore) {
+                run.show(hwnd);
+            } else if let Some(a) = awaiting {
+                motion::show_real(hwnd, a.foreground);
+            }
+        }
+    }
+}
+
+/// A local folder usually supplies its first batch before the warp starts.
+/// Never hold the first frame hostage to a slow disk, cloud or network path.
+fn release_pending_genie(hwnd: HWND) -> bool {
+    let Some((awaiting, ready)) = with_win(hwnd, |w, _| {
+        let Some(a) = &w.awaiting_genie else { return (false, None) };
+        let ready = w.b.load != Load::Loading || !w.b.list.is_empty() || a.started.elapsed() >= FIRST_LISTING_BUDGET;
+        (true, if ready { w.awaiting_genie.take() } else { None })
+    }) else { return false };
+    if let Some(a) = ready {
+        let ok = system::animation_effects_enabled() && a.geo.still_here(hwnd)
+            && unsafe { GetForegroundWindow() } == a.foreground
+            && start_genie(hwnd, a.geo, a.anchor, scale_of(hwnd), Dir::Restore, a.foreground);
+        if !ok {
+            unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+            motion::show_real(hwnd, a.foreground);
+        }
+    }
+    awaiting
+}
+
+fn advance_genie(hwnd: HWND) {
+    if release_pending_genie(hwnd) {
+        return;
+    }
+    let alive = with_win(hwnd, |w, _| w.genie.as_mut().is_some_and(motion::Run::advance));
+    if alive == Some(false) {
+        stop_genie(hwnd, true);
+    }
+}
+
+fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreground: HWND) -> bool {
+    let Some(path) = OwnPath::new(geo.client, geo.monitor, a, scale, false) else { return false };
+    let run = with_win(hwnd, |w, sh| {
+        if w.b.dirty {
+            w.render(sh);
+        }
+        let shape_matches = w.pm.width() as i32 == geo.client.w && w.pm.height() as i32 == geo.client.h;
+        if !shape_matches {
+            return None;
+        }
+        let radius = if w.rounds { 8.0 * scale } else { 0.0 };
+        motion::Run::prepare(path, &w.bgra, geo.client, radius, dir, foreground)
+    }).flatten();
+    let Some(run) = run else { return false };
+    if unsafe { SetTimer(Some(hwnd), T_GENIE, 10, None) } == 0 {
+        return false;
+    }
+    if let Some(w) = get(hwnd) {
+        let mut w = w.borrow_mut();
+        w.genie = Some(run);
+        w.minimized_at = (dir == Dir::Minimize).then_some(geo);
+    } else {
+        unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+        return false;
+    }
+    if dir == Dir::Minimize {
+        motion::minimize_real(hwnd);
+        if !unsafe { IsIconic(hwnd) }.as_bool() {
+            stop_genie(hwnd, false);
+            return false;
+        }
+        with_win(hwnd, |w, _| {
+            if let Some(r) = &mut w.genie {
+                r.minimized();
+            }
+        });
+    }
+    true
+}
+
+/// The single-window Finder route invoked by the Dock, while we control the
+/// before/after presentation. Native title-bar and Windows taskbar actions do
+/// not start an overlay after the fact.
+pub(super) fn dock_move(hwnd: HWND, dir: Dir, anchor: Anchor) {
+    if !owns(hwnd) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return;
+    }
+    let allowed = system::animation_effects_enabled() && super::config::load_settings().window_opening;
+    if allowed && with_win(hwnd, |w, _| {
+        w.genie.as_mut().is_some_and(|r| {
+            r.retarget(dir);
+            true
+        })
+    }) == Some(true) {
+        return;
+    }
+    stop_genie(hwnd, false);
+    stop_entrance(hwnd, true);
+    let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+    if iconic != (dir == Dir::Restore) {
+        return;
+    }
+    let geo = if iconic {
+        with_win(hwnd, |w, _| w.minimized_at.take()).flatten().filter(|g| g.still_here(hwnd))
+    } else if !unsafe { IsZoomed(hwnd) }.as_bool() {
+        Geometry::measure(hwnd)
+    } else {
+        None
+    };
+    if allowed && let Some(geo) = geo
+        && start_genie(hwnd, geo, anchor, scale_of(hwnd), dir, unsafe { GetForegroundWindow() })
+    {
+        return;
+    }
+    let cmd = if iconic { SW_RESTORE } else { SW_MINIMIZE };
+    unsafe { let _ = ShowWindow(hwnd, cmd); }
+}
+
 pub fn register_class() {
     let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
     let wc = WNDCLASSEXW {
@@ -314,7 +458,7 @@ pub fn open(path: Option<String>, select: Option<String>) {
     open_at(path, select, None);
 }
 
-pub fn open_at(path: Option<String>, select: Option<String>, origin: Option<DockOrigin>) {
+pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Option<Origin>) {
     let path = path.or_else(|| known_folder(&FOLDERID_Profile).map(|p| p.display().to_string())).unwrap_or_else(|| "C:\\".into());
     let Some((opts, strings, art, sections, roots, kinds, dark)) =
         with_shared(|s| (s.opts, s.strings, s.art.clone(), s.sections.clone(), s.roots.clone(), s.kinds.clone(), s.ctx.theme.dark))
@@ -361,6 +505,10 @@ pub fn open_at(path: Option<String>, select: Option<String>, origin: Option<Dock
         hwnd,
         b,
         entrance: None,
+        awaiting_genie: None,
+        genie: None,
+        minimized_at: None,
+        rounds: false,
         pm: Pixmap::new(1, 1).expect("1x1"),
         bgra: Vec::new(),
         generation: 0,
@@ -381,9 +529,10 @@ pub fn open_at(path: Option<String>, select: Option<String>, origin: Option<Dock
         frames: (0, 0.0, 0.0),
     };
     WINDOWS.with(|m| m.borrow_mut().insert(hwnd_to_isize(hwnd), Rc::new(RefCell::new(win))));
+    let corner = DWMWCP_ROUND;
+    let rounds = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4).is_ok() };
+    with_win(hwnd, |w, _| w.rounds = rounds);
     unsafe {
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
         set_dark(hwnd, dark);
         // The frame changes now that our NCCALCSIZE answers; size in points.
         let _ = SetWindowPos(
@@ -420,8 +569,29 @@ pub fn open_at(path: Option<String>, select: Option<String>, origin: Option<Dock
     }
     // The initial contents are ready to paint before we show even an opaque
     // window. The folder worker need not finish for the entrance to run.
-    if animations && super::config::load_settings().window_opening
-        && let Some(e) = Entrance::prepare(hwnd, scale, origin)
+    let animate_opening = animations && super::config::load_settings().window_opening;
+    let geometry = Geometry::measure(hwnd);
+    let anchor = match origin {
+        Some(Origin::Dock(a)) => Some(a),
+        Some(Origin::Sample) => geometry.map(|g| motion::sample_anchor(g.monitor, scale)),
+        None => None,
+    };
+    let warped = animate_opening && geometry.zip(anchor).is_some_and(|(geo, a)| {
+        if OwnPath::new(geo.client, geo.monitor, a, scale, false).is_none()
+            || unsafe { SetTimer(Some(hwnd), T_GENIE, 10, None) } == 0
+        {
+            return false;
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        let started = Instant::now();
+        let ok = with_win(hwnd, |w, _| w.awaiting_genie = Some(PendingOpen { geo, anchor: a, foreground, started })).is_some();
+        if !ok {
+            unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+        }
+        ok
+    });
+    if !warped && animate_opening
+        && let Some(e) = Entrance::prepare(hwnd, scale, anchor.map(|a| a.center))
     {
         with_win(hwnd, |w, _| w.entrance = Some(e));
         unsafe {
@@ -433,10 +603,12 @@ pub fn open_at(path: Option<String>, select: Option<String>, origin: Option<Dock
         if !ready || unsafe { SetTimer(Some(hwnd), T_ENTRANCE, 10, None) } == 0 {
             stop_entrance(hwnd, true);
         }
-    } else {
+    } else if !warped {
         unsafe { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
     }
-    unsafe { let _ = SetForegroundWindow(hwnd); }
+    if !warped {
+        unsafe { let _ = SetForegroundWindow(hwnd); }
+    }
     perform(hwnd, actions);
     trace(format!("window: opened, {} open", WINDOWS.with(|m| m.borrow().len())));
 }
@@ -779,9 +951,11 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
             Action::Close => unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            Action::Minimize => unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            },
+            Action::Minimize => {
+                let geo = if unsafe { IsZoomed(hwnd) }.as_bool() { None } else { Geometry::measure(hwnd) };
+                with_win(hwnd, |w, _| w.minimized_at = geo);
+                unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+            }
             Action::Zoom => unsafe {
                 let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
             },
@@ -959,10 +1133,18 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_ENTERSIZEMOVE => {
             stop_entrance(hwnd, false);
+            stop_genie(hwnd, true);
+            None
+        }
+        WM_DISPLAYCHANGE => {
+            stop_genie(hwnd, true);
+            with_win(hwnd, |w, _| w.minimized_at = None);
             None
         }
         WM_DPICHANGED => {
             stop_entrance(hwnd, false);
+            stop_genie(hwnd, true);
+            with_win(hwnd, |w, _| w.minimized_at = None);
             let r = unsafe { &*(lp.0 as *const RECT) };
             unsafe {
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -973,6 +1155,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if wp.0 != 0 {
                 stop_entrance(hwnd, false);
             }
+            if wp.0 == 1 { // SIZE_MINIMIZED: retain the normal window's pixels and layout.
+                return Some(LRESULT(0));
+            }
+            // Window resized/shown outside a Finder animation (e.g. taskbar
+            // restore); remove any cover rather than fighting the OS.
+            stop_genie(hwnd, !unsafe { IsWindowVisible(hwnd) }.as_bool());
+            with_win(hwnd, |w, _| w.minimized_at = None);
             let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
             let s = scale_of(hwnd);
             let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
@@ -1007,6 +1196,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TIMER => {
             match wp.0 {
                 T_ENTRANCE => advance_entrance(hwnd),
+                T_GENIE => advance_genie(hwnd),
                 T_ANIM => {
                     with_win(hwnd, |w, _| {
                         let dt = w.last_tick.elapsed().as_secs_f32();
@@ -1031,6 +1221,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         m if m == WM_APP_ENUM => {
             with_win(hwnd, |w, sh| w.batches(sh));
             finish(hwnd);
+            release_pending_genie(hwnd);
             Some(LRESULT(0))
         }
         m if m == WM_APP_CHANGED => {
@@ -1187,6 +1378,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let reduce = !system::animation_effects_enabled();
             if reduce {
                 stop_entrance(hwnd, true);
+                stop_genie(hwnd, true);
             }
             with_win(hwnd, |w, _| w.b.set_reduce_motion(reduce));
             finish(hwnd);
@@ -1214,6 +1406,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let _ = RevokeDragDrop(hwnd);
                 let _ = KillTimer(Some(hwnd), T_ANIM);
                 let _ = KillTimer(Some(hwnd), T_REFRESH);
+                let _ = KillTimer(Some(hwnd), T_GENIE);
             }
             if let Some(w) = get(hwnd)
                 && let Ok(mut w) = w.try_borrow_mut()
@@ -1234,6 +1427,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_CLOSE => {
             // DestroyWindow removes all timers as well as the alpha surface.
+            stop_genie(hwnd, false);
             with_win(hwnd, |w, _| w.entrance = None);
             unsafe {
                 let _ = DestroyWindow(hwnd);

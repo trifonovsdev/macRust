@@ -945,14 +945,26 @@ impl App {
         self.launch_target(key, &src.parse_name());
     }
 
+    fn dock_anchor(&self, key: &str) -> Option<macrust_ui::launch::Anchor> {
+        if self.fullscreen {
+            return None;
+        }
+        let (x, y, w, h) = self.dock.icon_rect(key)?;
+        Some(macrust_ui::launch::Anchor {
+            center: macrust_ui::launch::Point {
+                x: (x + w * 0.5).round() as i32,
+                y: (y + h * 0.5).round() as i32,
+            },
+            width: w.round() as i32,
+            clip: self.dock.bar_top().round() as i32,
+        })
+    }
+
     fn launch_target(&mut self, key: &str, target: &str) {
         if !self.launch_batch.start(Instant::now(), key) {
             return;
         }
-        let origin = self.dock.icon_rect(key).map(|(x, y, w, h)| macrust_ui::launch::Point {
-            x: (x + w * 0.5).round() as i32,
-            y: (y + h * 0.5).round() as i32,
-        });
+        let origin = self.dock_anchor(key);
         if self.settings.launch_bounce && system::animation_effects_enabled() {
             self.dock.bounce(key);
             self.dock_s.dirty = true;
@@ -984,6 +996,25 @@ impl App {
                     (Some(app), _) => {
                         let shown: Vec<HWND> = app.windows.iter().copied().filter(|&w| !winops::is_minimized(w)).collect();
                         let front = self.fg_app().is_some_and(|f| f.key == app.key);
+                        // One window we own can cover its own client before
+                        // minimizing/restoring. The generic capture/thumbnail
+                        // path must not run for the same operation as well.
+                        if let &[h] = app.windows.as_slice()
+                            && (shown.is_empty() || front)
+                            && super::files::owns_window(h)
+                        {
+                            use macrust_ui::genie::Dir;
+                            let restore = shown.is_empty();
+                            let dir = if restore { Dir::Restore } else { Dir::Minimize };
+                            if !self.dock_anchor(key).is_some_and(|a| super::files::dock_move(h, dir, a)) {
+                                if restore {
+                                    winops::activate(h);
+                                } else {
+                                    winops::minimize(h);
+                                }
+                            }
+                            return;
+                        }
                         if shown.is_empty() {
                             self.genie_restore(key, &app.windows);
                         } else if front {
@@ -1082,6 +1113,9 @@ impl App {
     /// A window started (`start`) or stopped being minimized, by any means;
     /// `tick` is the event's GetTickCount.
     fn minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
+        if super::files::owns_window(h) {
+            return;
+        }
         if self.use_scale {
             self.scale_minimize_event(h, start, tick);
             return;
@@ -1246,7 +1280,7 @@ impl App {
             GA_ROOT, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WindowFromPoint,
         };
         let h = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        if h.is_invalid() || tracker::window_pid(h) == self.own_pid || self.dock_key_of(h).is_none() {
+        if h.is_invalid() || tracker::window_pid(h) == self.own_pid || super::files::owns_window(h) || self.dock_key_of(h).is_none() {
             return None;
         }
         let lp = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize);
@@ -1330,8 +1364,11 @@ impl App {
         let h = unsafe { (*info).hwnd };
         let Some(key) = self.dock_key_of(h) else { return LRESULT(0) };
         let iconic = winops::is_minimized(h);
+        let finder = super::files::owns_window(h);
         trace(format!("genie: Windows asks for the minimize rect of a {} window", if iconic { "minimized" } else { "shown" }));
-        if self.use_scale {
+        // Finder's own Dock command handles its transition; we still answer
+        // the rectangle below for any ordinary native taskbar command.
+        if !finder && self.use_scale {
             if !iconic && self.scale.session() && !self.scale.busy(h) && !self.fullscreen {
                 let since = Instant::now();
                 let armed = self.scale.armed() == Some(h)
@@ -1341,7 +1378,7 @@ impl App {
                 }
                 minbutton::set_armed(None);
             }
-        } else if !iconic && self.genie.session() && !self.genie.busy(h) && !self.fullscreen {
+        } else if !finder && !iconic && self.genie.session() && !self.genie.busy(h) && !self.fullscreen {
             let since = Instant::now();
             let armed = self.genie.armed() == Some(h)
                 || self.genie_item(&key, h, None).is_some_and(|it| self.genie.arm(it, (self.screen.w, self.screen.h)));

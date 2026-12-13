@@ -10,6 +10,9 @@
 //! bytes in any channel order (pixels are only resampled and blended).
 
 use std::f32::consts::PI;
+use std::time::{Duration, Instant};
+
+use crate::{WinRect, launch::Anchor};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -135,6 +138,111 @@ pub fn span(p: &Path, f: &Frame, y: f32) -> (f32, f32) {
 /// Whether any of the window is still above the Dock bar.
 pub fn visible(p: &Path, f: &Frame) -> bool {
     f.top < p.clip
+}
+
+/// The Finder's shorter, reversible Genie. It shares the measured strip
+/// renderer, but uses one curve for both directions and starts *at* the Dock
+/// lip (no travel hidden below it). The system/window-capture path is unchanged.
+#[derive(Clone, Copy)]
+pub struct OwnPath {
+    path: Path,
+    surface: WinRect,
+}
+
+impl OwnPath {
+    /// No split across displays, clipped final frames or huge allocations.
+    /// The caller falls back to the native transition if this refuses a path.
+    pub fn new(win: WinRect, monitor: WinRect, dock: Anchor, scale: f32, reduce_motion: bool) -> Option<Self> {
+        let (mx, my, mw, mh) = (monitor.x as i64, monitor.y as i64, monitor.w as i64, monitor.h as i64);
+        let (x, y, w, h) = (win.x as i64, win.y as i64, win.w as i64, win.h as i64);
+        let (ax, ay, width, clip) = (dock.center.x as i64, dock.center.y as i64, dock.width as i64, dock.clip as i64);
+        let (right, bottom) = (mx + mw, my + mh);
+        let dock_zone = (180.0 * scale) as i64;
+        let half = (width + 1) / 2;
+        if reduce_motion || !(0.75..=4.0).contains(&scale) || !(8..=512).contains(&width)
+            || !(1..=8192).contains(&mw) || !(1..=8192).contains(&mh)
+            || [mx, my, right, bottom].into_iter().any(|c| c.abs() > (1 << 20))
+            || w < 64 || h < 64 || w * h > 2_600_000
+            || x < mx || x + w > right || y < my || y + h > clip || clip > bottom
+            || ax - width / 2 < mx || ax + half > right
+            || !(bottom - dock_zone..bottom).contains(&ay) || clip < bottom - dock_zone
+            || (ay - clip).abs() > (100.0 * scale) as i64
+        {
+            return None;
+        }
+        let margin = (SHADOW_REACH * scale).ceil() as i64;
+        let left = (x.min(ax - half) - margin).max(mx);
+        let right = ((x + w).max(ax + half) + margin).min(right);
+        let top = (y - margin).max(my);
+        if (right - left) * (clip - top) > 4_500_000 {
+            return None;
+        }
+        let surface = WinRect { x: left.try_into().ok()?, y: top.try_into().ok()?, w: (right - left) as i32, h: (clip - top) as i32 };
+        let path = Path {
+            win: Rect { x: win.x as f32, y: win.y as f32, w: win.w as f32, h: win.h as f32 },
+            icon: Rect { x: ax as f32 - width as f32 * 0.5, y: ay as f32 - width as f32 * 0.5, w: width as f32, h: width as f32 },
+            clip: dock.clip as f32,
+            screen_h: bottom as f32,
+            dock_visible: true,
+            scale,
+        };
+        Some(Self { path, surface })
+    }
+
+    pub fn surface(self) -> WinRect {
+        self.surface
+    }
+
+    pub fn frame(self, phase: f32) -> Frame {
+        let p = phase.clamp(0.0, 1.0);
+        Frame {
+            k: smooth(p / 0.50),
+            top: lerp(self.path.win.y, self.path.clip, smooth((p - 0.09) / 0.91)),
+            neck: self.path.icon.w * lerp(0.46, 0.93, smooth((p - 0.28) / 0.72)),
+            y1: self.path.clip - 12.0 * self.path.scale,
+        }
+    }
+
+    /// At phase 0 the interior is pixel-identical to the window. At phase 1
+    /// not even a shadow pixel leaks across the Dock lip.
+    pub fn draw(self, src: &Snapshot, phase: f32, dst: &mut Dst) -> Bounds {
+        let f = self.frame(phase);
+        if !visible(&self.path, &f) { return Bounds::default() }
+        draw_inner(src, &self.path, &f, dst, true)
+    }
+}
+
+pub const OWN_DURATION: Duration = Duration::from_millis(350);
+
+/// A monotonic, time-based playhead. Reversing from the last *presented*
+/// phase preserves geometry even when the renderer missed one or more ticks.
+pub struct OwnClock {
+    since: Instant,
+    start: f32,
+    dir: Dir,
+}
+
+impl OwnClock {
+    pub fn new(now: Instant, dir: Dir) -> Self {
+        let start = if dir == Dir::Restore { 1.0 } else { 0.0 };
+        Self { since: now, start, dir }
+    }
+
+    pub fn retarget(&mut self, now: Instant, presented: f32, dir: Dir) {
+        if self.dir != dir {
+            *self = Self { since: now, start: presented.clamp(0.0, 1.0), dir };
+        }
+    }
+
+    pub fn dir(&self) -> Dir {
+        self.dir
+    }
+
+    pub fn frame(&self, now: Instant) -> (f32, bool) {
+        let u = now.saturating_duration_since(self.since).as_secs_f32() / OWN_DURATION.as_secs_f32();
+        let p = (if self.dir == Dir::Minimize { self.start + u } else { self.start - u }).clamp(0.0, 1.0);
+        (p, if self.dir == Dir::Minimize { p >= 1.0 } else { p <= 0.0 })
+    }
 }
 
 /// A captured window with horizontal mip levels (each half the width of the
@@ -360,6 +468,10 @@ fn darken(px: &mut [u8], a: u8) {
 /// returns the pixels it touched. Rows at and below `p.clip` are left out.
 /// Large windows are drawn in row bands on up to four threads.
 pub fn draw(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst) -> Bounds {
+    draw_inner(src, p, f, dst, false)
+}
+
+fn draw_inner(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst, round_shadow: bool) -> Bounds {
     if src.w == 0 || src.h == 0 || p.win.w < 1.0 || p.win.h < 1.0 {
         return Bounds::default();
     }
@@ -374,6 +486,7 @@ pub fn draw(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst) -> Bounds {
         p,
         f,
         shadow: lut.0.iter().any(|&a| a > 0),
+        round_shadow,
         lut,
         reach,
         bottom,
@@ -388,7 +501,8 @@ pub fn draw(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst) -> Bounds {
     }
     let rows = &mut dst.px[y0 as usize * dst.w * 4..y1 as usize * dst.w * 4];
     let area = (y1 - y0) as f32 * (tr - tl).max(p.win.w * f.k.max(0.3));
-    let threads = if area > 250_000.0 { workers() } else { 1 };
+    let thread_area = if round_shadow { 700_000.0 } else { 250_000.0 };
+    let threads = if area > thread_area { workers() } else { 1 };
     if threads <= 1 {
         return pass.rows(rows, y0);
     }
@@ -416,6 +530,7 @@ struct Pass<'a> {
     f: &'a Frame,
     lut: ShadowLut,
     shadow: bool,
+    round_shadow: bool,
     reach: f32,
     bottom: f32,
     dst_x: i32,
@@ -434,17 +549,32 @@ impl Pass<'_> {
         for (k, row) in buf.chunks_exact_mut(self.dst_w * 4).enumerate() {
             let yy = first + k as i32;
             let yc = (yy + self.dst_y) as f32 + 0.5;
-            let (xl, xr) = span(p, f, yc);
+            let sample_y = if self.round_shadow { yc.clamp(f.top, self.bottom) } else { yc };
+            let (xl, xr) = span(p, f, sample_y);
             let (xl, xr) = (xl - ox, xr - ox);
             if yc < f.top || yc >= self.bottom {
                 // Above or below the window: its shadow only.
-                let a = self.lut.at(if yc < f.top { (f.top - yc) / SHADOW_TOP } else { yc - self.bottom });
+                let d = if yc < f.top { (f.top - yc) / SHADOW_TOP } else { yc - self.bottom };
+                let a = self.lut.at(d);
                 if a > 0 {
                     let (x0, x1) = ((xl.floor() as i32).max(0), (xr.ceil() as i32).min(dw));
                     for x in x0..x1 {
                         darken(&mut row[x as usize * 4..x as usize * 4 + 4], a);
                     }
                     out.add(x0, x1, yy);
+                    if self.round_shadow {
+                        // Continue the same shadow around the top corners;
+                        // a rectangular cutoff creates a dark horizontal seam.
+                        let reach = (self.reach * self.reach - d * d).max(0.0).sqrt();
+                        let left = ((xl - reach).floor() as i32).max(0);
+                        let right = ((xr + reach).ceil() as i32).min(dw);
+                        for x in (left..x0.min(dw)).chain(x1.max(0)..right) {
+                            let xc = x as f32 + 0.5;
+                            let dx = (xl - xc).max(xc - xr).max(0.0);
+                            darken(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at((dx * dx + d * d).sqrt()));
+                        }
+                        out.add(left, right, yy);
+                    }
                 }
                 continue;
             }
@@ -604,6 +734,96 @@ pub fn round_corners(px: &mut [u8], w: usize, h: usize, r: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::Point;
+
+    fn owned() -> (WinRect, WinRect, Anchor) {
+        (
+            WinRect { x: -1700, y: -140, w: 940, h: 620 },
+            WinRect { x: -1920, y: -260, w: 1920, h: 1080 },
+            Anchor { center: Point { x: -480, y: 780 }, width: 64, clip: 752 },
+        )
+    }
+
+    #[test]
+    fn own_genie_refuses_clipped_cross_monitor_and_motion_disabled_runs() {
+        let (win, monitor, a) = owned();
+        for scale in [1.0, 1.25, 2.0] {
+            let p = OwnPath::new(win, monitor, a, scale, false).unwrap();
+            let r = p.surface();
+            assert!(r.x <= win.x && r.x + r.w >= a.center.x && r.y <= win.y);
+            assert_eq!(r.y + r.h, a.clip);
+            assert!(OwnPath::new(win, monitor, a, scale, true).is_none());
+        }
+        assert!(OwnPath::new(WinRect { x: -400, ..win }, monitor, a, 1.0, false).is_none());
+        assert!(OwnPath::new(WinRect { y: 400, ..win }, monitor, a, 1.0, false).is_none());
+        assert!(OwnPath::new(win, monitor, Anchor { center: Point { x: 50, ..a.center }, ..a }, 1.0, false).is_none());
+        assert!(OwnPath::new(win, monitor, Anchor { width: 0, ..a }, 1.0, false).is_none());
+        assert!(OwnPath::new(win, monitor, a, f32::NAN, false).is_none());
+    }
+
+    #[test]
+    fn own_genie_keeps_actual_start_and_pulls_its_neck_to_the_dock() {
+        let (win, monitor, a) = owned();
+        let p = OwnPath::new(win, monitor, a, 1.25, false).unwrap();
+        let mut last_y = win.y as f32;
+        for i in 0..=180 {
+            let f = p.frame(i as f32 / 180.0);
+            assert!(f.top >= last_y && f.top <= a.clip as f32);
+            let (l, r) = span(&p.path, &f, (f.top + 300.0).min(a.clip as f32));
+            assert!(r > l);
+            last_y = f.top;
+        }
+        assert_eq!(span(&p.path, &p.frame(0.0), 330.0), (win.x as f32, (win.x + win.w) as f32));
+        let f = p.frame(0.70);
+        let (left, right) = span(&p.path, &f, a.clip as f32 - 1.0);
+        assert!((right - left) < win.w as f32 * 0.1);
+        assert!(((left + right) * 0.5 - a.center.x as f32).abs() < 0.01);
+        assert!(!visible(&p.path, &p.frame(1.0)));
+    }
+
+    #[test]
+    fn own_genie_handoff_matches_the_opaque_interior_and_clears_old_pixels() {
+        let (win, monitor, a) = owned();
+        let p = OwnPath::new(win, monitor, a, 1.0, false).unwrap();
+        let r = p.surface();
+        let sw = win.w as usize;
+        let sh = win.h as usize;
+        let pixels: Vec<_> = (0..sw * sh).flat_map(|i| [(i % 251) as u8, (i / sw % 253) as u8, 93, 255]).collect();
+        let src = Snapshot::new(pixels, sw, sh);
+        let (w, h) = (r.w as usize, r.h as usize);
+        let mut px = vec![0; w * h * 4];
+        let mut dst = Dst { px: &mut px, w, h, x: r.x, y: r.y };
+        let first = p.draw(&src, 0.0, &mut dst);
+        let (dx, dy) = ((win.x - r.x) as usize, (win.y - r.y) as usize);
+        for y in 0..sh {
+            let i = ((dy + y) * w + dx) * 4;
+            assert_eq!(&dst.px[i..i + sw * 4], &src.pixels()[y * sw * 4..(y + 1) * sw * 4]);
+        }
+        clear(&mut dst, first);
+        let last = p.draw(&src, 1.0, &mut dst);
+        assert!(last.is_empty() && dst.px.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn own_genie_clock_reverses_the_same_frames_without_a_jump() {
+        let now = Instant::now();
+        let forward = OwnClock::new(now, Dir::Minimize);
+        let backward = OwnClock::new(now, Dir::Restore);
+        for dt in [0, 10, 30, 90, 173, 289, 350] {
+            let p = forward.frame(now + Duration::from_millis(dt)).0;
+            let q = backward.frame(now + OWN_DURATION - Duration::from_millis(dt)).0;
+            assert!((p - q).abs() <= f32::EPSILON);
+        }
+        let displayed = forward.frame(now + Duration::from_millis(93)).0;
+        let late = now + Duration::from_millis(121);
+        let mut reversing = forward;
+        reversing.retarget(late, displayed, Dir::Restore);
+        assert_eq!(reversing.frame(late), (displayed, false));
+        reversing.retarget(late, 0.7, Dir::Restore); // duplicate commands don't reset a run
+        assert_eq!(reversing.frame(late), (displayed, false));
+        assert_eq!(reversing.frame(late + OWN_DURATION * 2), (0.0, true));
+        assert_eq!(backward.frame(now), (1.0, false));
+    }
 
     #[test]
     fn composite_puts_the_layer_over_the_image_with_its_alpha() {
