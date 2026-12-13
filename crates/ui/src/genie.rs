@@ -273,31 +273,48 @@ impl Snapshot {
     /// Builds the half-width levels (rows in bands on up to four threads).
     /// Until then a squeezed row samples the full resolution and aliases.
     pub fn build_levels(&mut self) {
+        self.build_levels_with(workers());
+    }
+
+    /// Build on the UI thread for the bounded-size Finder transition. No
+    /// thread creation at each mip level on the latency-sensitive show path.
+    pub fn build_levels_owned(&mut self) {
+        self.build_levels_with(1);
+    }
+
+    fn build_levels_with(&mut self, threads: usize) {
         let h = self.h;
         while let Some((pw, prev)) = self.levels.last()
             && *pw >= 16
         {
             let (pw, nw) = (*pw, pw.div_ceil(2));
             let mut next = vec![0u8; nw * h * 4];
-            let band = h.div_ceil(workers()).max(1);
-            std::thread::scope(|sc| {
-                for (i, chunk) in next.chunks_mut(band * nw * 4).enumerate() {
-                    let prev = &prev[i * band * pw * 4..];
-                    sc.spawn(move || {
-                        for (y, d) in chunk.chunks_exact_mut(nw * 4).enumerate() {
-                            let s = &prev[y * pw * 4..(y + 1) * pw * 4];
-                            let px =
-                                |i: usize| u32::from_le_bytes([s[i * 4], s[i * 4 + 1], s[i * 4 + 2], s[i * 4 + 3]]);
-                            for (x, o) in d.chunks_exact_mut(4).enumerate() {
-                                let (a, b) = (px(2 * x), px((2 * x + 1).min(pw - 1)));
-                                // Per-byte average without carries between channels.
-                                let m = (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1);
-                                o.copy_from_slice(&m.to_le_bytes());
-                            }
+            let downsample = |s: &[u8], d: &mut [u8]| {
+                for (s, d) in s.chunks_exact(pw * 4).zip(d.chunks_exact_mut(nw * 4)) {
+                    for (pair, pixel) in s.chunks(8).zip(d.chunks_exact_mut(4)) {
+                        if pair.len() == 8 {
+                            let a = u32::from_le_bytes(pair[..4].try_into().unwrap());
+                            let b = u32::from_le_bytes(pair[4..].try_into().unwrap());
+                            // Per-byte average without carries between channels.
+                            let m = (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1);
+                            pixel.copy_from_slice(&m.to_le_bytes());
+                        } else {
+                            pixel.copy_from_slice(pair);
                         }
-                    });
+                    }
                 }
-            });
+            };
+            if threads == 1 {
+                downsample(prev, &mut next);
+            } else {
+                let band = h.div_ceil(threads).max(1);
+                std::thread::scope(|sc| {
+                    for (i, chunk) in next.chunks_mut(band * nw * 4).enumerate() {
+                        let prev = &prev[i * band * pw * 4..];
+                        sc.spawn(move || downsample(prev, chunk));
+                    }
+                });
+            }
             self.levels.push((nw, next));
         }
     }
@@ -501,8 +518,9 @@ fn draw_inner(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst, round_shadow: 
     }
     let rows = &mut dst.px[y0 as usize * dst.w * 4..y1 as usize * dst.w * 4];
     let area = (y1 - y0) as f32 * (tr - tl).max(p.win.w * f.k.max(0.3));
-    let thread_area = if round_shadow { 700_000.0 } else { 250_000.0 };
-    let threads = if area > thread_area { workers() } else { 1 };
+    // The small bounded Finder animation draws on the caller. Spawning
+    // workers per frame adds scheduler jitter in exchange for throughput.
+    let threads = if !round_shadow && area > 250_000.0 { workers() } else { 1 };
     if threads <= 1 {
         return pass.rows(rows, y0);
     }
@@ -823,6 +841,18 @@ mod tests {
         assert_eq!(reversing.frame(late), (displayed, false));
         assert_eq!(reversing.frame(late + OWN_DURATION * 2), (0.0, true));
         assert_eq!(backward.frame(now), (1.0, false));
+    }
+
+    #[test]
+    fn bounded_genie_mip_prep_matches_parallel_prep_including_odd_edges() {
+        let (w, h) = (405usize, 119usize);
+        let px: Vec<u8> = (0..w * h * 4).map(|i| (i * 13 % 251) as u8).collect();
+        let mut serial = Snapshot::new(px.clone(), w, h);
+        let mut parallel = Snapshot::new(px, w, h);
+        serial.build_levels_owned();
+        parallel.build_levels_with(4);
+        assert_eq!(serial.levels, parallel.levels);
+        assert_eq!(&serial.levels[1].1[(w.div_ceil(2) - 1) * 4..w.div_ceil(2) * 4], &serial.pixels()[(w - 1) * 4..w * 4]);
     }
 
     #[test]
