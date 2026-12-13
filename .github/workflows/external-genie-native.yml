@@ -29,7 +29,7 @@ jobs:
               $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
             throw 'The DWM fixture requires disposable GitHub-hosted Windows x64.'
           }
-          $candidate = '1f919ec23850f25d459ad90eac341162d764639a'
+          $candidate = 'c2af452f1dfa584fdd6700ea98267d3aa0fef991'
           $head = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Wrong checkout SHA.' }
           $parent = (git rev-parse 'HEAD^').Trim()
