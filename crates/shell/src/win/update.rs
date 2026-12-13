@@ -713,6 +713,7 @@ mod windows_release_check {
         let hash = match old_text.as_str() {
             "0.8.2" => "b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5",
             "0.8.3-test.2" => "af404e76d00328c4b4a416a09263910909202be669b78805ee52a66252a15bfa",
+            "0.8.3-test.3" => "3b353cd0743b6961ab708ec879e5a2f0e1f0486e40e1af72673f2f5195524bb5",
             _ => panic!("unexpected source release: {old_text}"),
         };
         let old = Version::parse(&old_text).unwrap();
@@ -796,7 +797,7 @@ mod windows_release_check {
         assert_eq!(sha256_file(&installed).unwrap(), checksum);
         assert_eq!(taskbar(), taskbar_before, "shell must not hide this test VM's taskbar");
         println!("Official {old_text} performed its actual startup update and relaunched {version}; visible menu bar and Dock belong to the exact installed candidate.");
-        if old_text == "0.8.3-test.2" {
+        if matches!(old_text.as_str(), "0.8.3-test.2" | "0.8.3-test.3") {
             super::release_search::exercise_search(pid);
             println!("The relaunched candidate handled the Search hotkey, query, repeated toggles, Escape, and focus.");
         }
