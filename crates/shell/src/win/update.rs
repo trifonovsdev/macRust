@@ -473,7 +473,7 @@ mod release_search;
 #[cfg(test)]
 mod windows_release_check {
     use super::*;
-    use std::process::{Child, Command, ExitStatus};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::time::Instant;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsWindowVisible, WM_CLOSE};
@@ -497,6 +497,7 @@ mod windows_release_check {
         }
     }
 
+    #[track_caller]
     fn wait_until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -701,7 +702,9 @@ mod windows_release_check {
         unsafe { GetCursorPos(&mut before).unwrap(); }
         let visible = || unsafe { IsWindowVisible(dock) }.as_bool();
         let launch = |variant, title| {
-            let process = Process(Command::new(fixture).arg(variant).spawn().unwrap());
+            let process = Process(Command::new(fixture).arg(variant)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+            println!("Synthetic media fixture spawned: {variant}");
             let known = wait_until(|| unsafe { FindWindowW(w!("Qt683QWindowOwnDCIcon"), title).ok() }
                 .filter(|&x| pid_of(x) == process.0.id()));
             // The test may touch only its own synthetic process, never
@@ -709,6 +712,7 @@ mod windows_release_check {
             let _ = unsafe { SetForegroundWindow(known) };
             wait_until(|| (unsafe { GetForegroundWindow() } == known).then_some(()));
             wait_until(|| (!visible()).then_some(()));
+            println!("Synthetic fixture has foreground and ordinary fullscreen suppression: {variant}");
             (process, known)
         };
         let move_pointer = |fg, x, y| {
@@ -734,6 +738,7 @@ mod windows_release_check {
             unsafe { GetWindowRect(dock, &mut r).unwrap(); }
             (r.top > 32 && r.bottom <= h - 240).then_some(r)
         });
+        println!("The Dock surface became visible and lifted: {dock_rect:?}");
         let hit = |x, y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
         let dock_point = (dock_rect.left + (dock_rect.right - dock_rect.left) / 2, dock_rect.bottom - 20);
         move_pointer(fg, dock_point.0, dock_point.1);
@@ -829,7 +834,10 @@ mod windows_release_check {
         // does. Its legitimate startup updater uses our verified test
         // payload and restarts the just-installed candidate. No alternate
         // update server, interception or change to verification rules.
-        let mut legacy = Process(Command::new(&installed).spawn().unwrap());
+        // A relaunched GUI process may inherit these handles. In the failure
+        // path it must not keep the Actions log pipe open after a failed test.
+        let mut legacy = Process(Command::new(&installed)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let prior_pid = legacy.0.id();
         wait_until(|| {
             if sha256_file(&installed).is_ok_and(|s| s == checksum) {
