@@ -685,6 +685,78 @@ mod windows_release_check {
         path
     }
 
+    fn exercise_media_edge(fixture: &Path, dock: HWND, shell_pid: u32) {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+            SM_CXSCREEN, SM_CYSCREEN, SetCursorPos, SetForegroundWindow, WindowFromPoint,
+        };
+
+        assert_eq!(fixture.file_name().unwrap(), "Telegram.exe");
+        let pid_of = super::super::tracker::window_pid;
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        assert!(w >= 800 && h >= 600);
+        assert_eq!(pid_of(dock), shell_pid);
+        let mut before = POINT::default();
+        unsafe { GetCursorPos(&mut before).unwrap(); }
+        let visible = || unsafe { IsWindowVisible(dock) }.as_bool();
+        let launch = |variant, title| {
+            let process = Process(Command::new(fixture).arg(variant).spawn().unwrap());
+            let known = wait_until(|| unsafe { FindWindowW(w!("Qt683QWindowOwnDCIcon"), title).ok() }
+                .filter(|&x| pid_of(x) == process.0.id()));
+            // The test may touch only its own synthetic process, never
+            // unrelated foreground windows, and only on a fresh CI desktop.
+            let _ = unsafe { SetForegroundWindow(known) };
+            wait_until(|| (unsafe { GetForegroundWindow() } == known).then_some(()));
+            wait_until(|| (!visible()).then_some(()));
+            (process, known)
+        };
+        let move_pointer = |fg, x, y| {
+            assert_eq!(unsafe { GetForegroundWindow() }, fg, "lost fixture foreground");
+            unsafe { SetCursorPos(x, y).unwrap(); }
+        };
+        let end = |mut process: Process, fg| {
+            assert_eq!(pid_of(fg), process.0.id());
+            unsafe { PostMessageW(Some(fg), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap(); }
+            assert!(process.wait_for_exit().success());
+            wait_until(|| visible().then_some(()));
+        };
+
+        let (process, fg) = launch("viewer", w!("Media viewer"));
+        move_pointer(fg, w / 2, h / 2);
+        // No reveal in ordinary playback/control movement.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!visible());
+        move_pointer(fg, w / 2, h - 1);
+        let dock_rect = wait_until(|| {
+            if !visible() { return None; }
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(dock, &mut r).unwrap(); }
+            (r.top > 32 && r.bottom <= h - 240).then_some(r)
+        });
+        let hit = |x, y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        let dock_point = (dock_rect.left + (dock_rect.right - dock_rect.left) / 2, dock_rect.bottom - 20);
+        move_pointer(fg, dock_point.0, dock_point.1);
+        wait_until(|| (hit(dock_point.0, dock_point.1) == dock).then_some(()));
+        assert_eq!(hit(w / 2, h - 65), fg, "lifted Dock blocks the lower controller band");
+        assert_eq!(unsafe { GetForegroundWindow() }, fg);
+        move_pointer(fg, 5, h / 2);
+        wait_until(|| (!visible()).then_some(()));
+        end(process, fg);
+
+        let (process, fg) = launch("plain", w!("Other fullscreen fixture"));
+        move_pointer(fg, w / 2, h / 2);
+        std::thread::sleep(Duration::from_millis(160));
+        move_pointer(fg, w / 2, h - 1);
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(!visible(), "real fullscreen must not gain the Telegram affordance");
+        }
+        move_pointer(fg, before.x, before.y);
+        end(process, fg);
+        println!("Synthetic hosted media-edge interaction: hidden at rest, deliberately revealed above controls without focus loss, closed on leave, other fullscreen unchanged.");
+    }
+
     #[test]
     #[ignore = "a pinned public macRust binary starting and updating on a disposable GitHub-hosted Windows VM"]
     fn windows_legacy_entry_point() {
@@ -714,6 +786,7 @@ mod windows_release_check {
             "0.8.2" => "b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5",
             "0.8.3-test.2" => "af404e76d00328c4b4a416a09263910909202be669b78805ee52a66252a15bfa",
             "0.8.3-test.3" => "3b353cd0743b6961ab708ec879e5a2f0e1f0486e40e1af72673f2f5195524bb5",
+            "0.8.3-test.4" => "54d9b1574811e8d61e99c8bdb591cca6cfc7e0ebe8c3cf86c34b17d1e0d953f6",
             _ => panic!("unexpected source release: {old_text}"),
         };
         let old = Version::parse(&old_text).unwrap();
@@ -797,9 +870,14 @@ mod windows_release_check {
         assert_eq!(sha256_file(&installed).unwrap(), checksum);
         assert_eq!(taskbar(), taskbar_before, "shell must not hide this test VM's taskbar");
         println!("Official {old_text} performed its actual startup update and relaunched {version}; visible menu bar and Dock belong to the exact installed candidate.");
-        if matches!(old_text.as_str(), "0.8.3-test.2" | "0.8.3-test.3") {
+        if matches!(old_text.as_str(), "0.8.3-test.2" | "0.8.3-test.3" | "0.8.3-test.4") {
             super::release_search::exercise_search(pid);
             println!("The relaunched candidate handled the Search hotkey, query, repeated toggles, Escape, and focus.");
+        }
+        if old_text == "0.8.3-test.4" {
+            let fixture = from_runner(&runner, "MACRUST_CI_MEDIA_EDGE_FIXTURE");
+            let dock = visible(w!("macRust dock")).expect("candidate Dock visible before the media fixture");
+            exercise_media_edge(&fixture, dock, pid);
         }
 
         let click = |hwnd: HWND, x: i32, y: i32| {

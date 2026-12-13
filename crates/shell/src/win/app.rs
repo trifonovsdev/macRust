@@ -34,7 +34,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHEmptyRecycleBinW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_PARENT, GA_ROOTOWNER, GetAncestor,
-    GetDesktopWindow, GetForegroundWindow, HHOOK,
+    GetCursorPos, GetDesktopWindow, GetForegroundWindow, HHOOK,
     KBDLLHOOKSTRUCT, KillTimer, MA_NOACTIVATEANDEAT, MSLLHOOKSTRUCT, OBJID_WINDOW, PostMessageW, PostQuitMessage, SetForegroundWindow,
     SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
@@ -58,7 +58,7 @@ use super::update;
 use super::workarea;
 use super::util::{known_folder, log, trace};
 use super::winops;
-use crate::fullscreen_logic;
+use crate::{fullscreen_logic, media_dock_logic};
 
 /// Not re-exported by WindowsAndMessaging in this crate version.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -103,6 +103,7 @@ const TIMER_BACKDROP: usize = 7;
 /// One-shot: checks the work area once Explorer has applied the app bars.
 const TIMER_WORKAREA: usize = 8;
 const TIMER_FULLSCREEN: usize = 9;
+const TIMER_MEDIA_DOCK: usize = 10;
 /// Live glass refresh: 30 Hz is smooth enough for what moves behind glass.
 const BACKDROP_MS: u32 = 33;
 const HOTKEY_SEARCH: i32 = 1;
@@ -254,6 +255,10 @@ pub struct App {
     fullscreen_confirm: fullscreen_logic::Confirm<winops::WindowIdentity>,
     fullscreen_timer: bool,
     fullscreen_resample_until: Option<Instant>,
+    media_viewer: Option<winops::WindowIdentity>,
+    media_reveal: media_dock_logic::Reveal,
+    media_dock_rect: Option<WinRect>,
+    media_dock_timer: bool,
     taskbar_hidden: bool,
     taskbar_msg: u32,
     own_pid: u32,
@@ -574,6 +579,10 @@ impl App {
             fullscreen_confirm: fullscreen_logic::Confirm::default(),
             fullscreen_timer: false,
             fullscreen_resample_until: None,
+            media_viewer: None,
+            media_reveal: media_dock_logic::Reveal::default(),
+            media_dock_rect: None,
+            media_dock_timer: false,
             taskbar_hidden: false,
             taskbar_msg,
             own_pid: unsafe { GetCurrentProcessId() },
@@ -2118,21 +2127,22 @@ impl App {
     }
 
     fn render(&mut self) {
-        if !self.fullscreen {
-            if self.bar_s.dirty {
-                let t = Instant::now();
-                self.bar_s.prepare(self.bar.window_rect());
-                self.bar.draw(&mut self.bar_s.pm, &self.ctx);
-                self.bar_s.present();
-                self.stat("menu bar", t);
-            }
-            if self.dock_s.dirty {
-                let t = Instant::now();
-                self.dock_s.prepare(self.dock.window_rect());
-                self.dock.draw(&mut self.dock_s.pm, &self.ctx);
-                self.dock_s.present();
-                self.stat("dock", t);
-            }
+        if !self.fullscreen && self.bar_s.dirty {
+            let t = Instant::now();
+            self.bar_s.prepare(self.bar.window_rect());
+            self.bar.draw(&mut self.bar_s.pm, &self.ctx);
+            self.bar_s.present();
+            self.stat("menu bar", t);
+        }
+        let dock_rect = if self.fullscreen { self.media_dock_rect } else { Some(self.dock.window_rect()) };
+        if let Some(rect) = dock_rect
+            && self.dock_s.dirty
+        {
+            let t = Instant::now();
+            self.dock_s.prepare(rect);
+            self.dock.draw(&mut self.dock_s.pm, &self.ctx);
+            self.dock_s.present();
+            self.stat("dock", t);
         }
         if self.spot_s.dirty && self.spot.shown() {
             let t = Instant::now();
@@ -2159,10 +2169,15 @@ impl App {
             // Foreground/app-bar notifications can lead DWM's new geometry.
             self.fullscreen_resample_until = Some(now + std::time::Duration::from_millis(240));
         }
-        let cover = winops::foreground_fullscreen(self.own_pid, self.dock.window_rect(), self.fullscreen);
-        if let Some(hide) = self.fullscreen_confirm.observe(self.fullscreen, cover, now) {
+        let observation = winops::foreground_fullscreen(self.own_pid, self.dock.window_rect(), self.fullscreen);
+        if self.media_viewer != observation.media_viewer {
+            self.reset_media_dock();
+            self.media_viewer = observation.media_viewer;
+        }
+        if let Some(hide) = self.fullscreen_confirm.observe(self.fullscreen, observation.cover, now) {
             self.set_fullscreen(hide);
         }
+        self.sync_media_dock_timer();
         // Run the short timer only around a notification or pending change.
         let pending = self.fullscreen_confirm.pending()
             || self.fullscreen_resample_until.is_some_and(|until| now < until);
@@ -2184,8 +2199,70 @@ impl App {
             self.bar_s.hide();
             self.dock_s.hide();
         } else {
+            self.reset_media_dock();
             self.bar_s.dirty = true;
             self.dock_s.dirty = true;
+        }
+    }
+
+    fn media_dock_placement(&self) -> Option<media_dock_logic::Placement> {
+        media_dock_logic::Placement::new(
+            WinRect { x: 0, y: 0, w: self.screen.w, h: self.screen.h },
+            self.dock.window_rect(),
+            self.screen.scale,
+        )
+    }
+
+    fn sync_media_dock_timer(&mut self) {
+        let eligible = self.fullscreen && self.media_viewer.is_some() && self.media_dock_placement().is_some();
+        if eligible && !self.media_dock_timer {
+            self.media_dock_timer = unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_MEDIA_DOCK, 40, None) } != 0;
+        } else if !eligible && self.media_dock_timer {
+            let _ = unsafe { KillTimer(Some(self.bar_s.hwnd), TIMER_MEDIA_DOCK) };
+            self.media_dock_timer = false;
+            self.reset_media_dock();
+        }
+    }
+
+    fn clear_media_dock_surface(&mut self) {
+        if self.media_dock_rect.take().is_some() {
+            self.dock.mouse_leave();
+            self.dock_s.left();
+            self.dock_s.hide();
+            self.dock_s.dirty = true;
+            trace("media Dock: dismissed");
+        }
+    }
+
+    fn reset_media_dock(&mut self) {
+        self.media_reveal.reset();
+        self.clear_media_dock_surface();
+    }
+
+    fn sample_media_dock(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        if !self.fullscreen || self.media_viewer != Some((fg.0 as isize, tracker::window_pid(fg))) {
+            self.media_viewer = None;
+            self.reset_media_dock();
+            self.sync_media_dock_timer();
+            return;
+        }
+        let Some(placement) = self.media_dock_placement() else {
+            self.sync_media_dock_timer();
+            return;
+        };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            self.reset_media_dock();
+            return;
+        }
+        let state = self.media_reveal.sample(placement.zone(pt.x, pt.y), Instant::now());
+        if state == Some(false) {
+            self.clear_media_dock_surface();
+        } else if self.media_reveal.shown() && self.media_dock_rect != Some(placement.dock) {
+            self.media_dock_rect = Some(placement.dock);
+            self.dock_s.dirty = true;
+            trace("media Dock: deliberately revealed");
         }
     }
 
@@ -2317,9 +2394,13 @@ impl App {
                 self.bar.right_click(x);
             }
             WM_RBUTTONUP if is_dock => {
-                let (x, y) = lparam_point(lp);
-                self.dock.right_click(x, y);
-                self.dock_s.dirty = true;
+                // In the media reveal, don't open a larger popup outside the
+                // deliberately clear Dock strip.
+                if !self.fullscreen {
+                    let (x, y) = lparam_point(lp);
+                    self.dock.right_click(x, y);
+                    self.dock_s.dirty = true;
+                }
             }
             WM_RBUTTONUP if is_menu => {
                 let (x, y) = lparam_point(lp);
@@ -2420,6 +2501,7 @@ impl App {
                     }
                 }
                 TIMER_FULLSCREEN if is_bar => self.observe_fullscreen(false),
+                TIMER_MEDIA_DOCK if is_bar => self.sample_media_dock(),
                 TIMER_CARET => self.spot_s.dirty = self.spot.shown(),
                 TIMER_BANNER => self.banner_timer(),
                 TIMER_BACKDROP => self.backdrop_tick(),
@@ -2512,6 +2594,7 @@ impl App {
                 }
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED if is_bar => {
+                self.reset_media_dock();
                 self.configure(true);
                 self.observe_fullscreen(true);
             }
