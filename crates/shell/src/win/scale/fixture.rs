@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmIsCompositionEnabled, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetStockObject, HBRUSH,
-    PAINTSTRUCT, SRCCOPY, SelectObject,
+    BLACK_BRUSH, BeginPaint, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect,
+    GetStockObject, HBRUSH, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -32,6 +32,19 @@ use windows::core::{HSTRING, PCWSTR, w};
 use super::*;
 
 const CLASS: PCWSTR = w!("macRust.DwmStripFixture");
+// Defined COLORREF values, not a sampled or inferred reference. Distinct in
+// both axes, so a first-frame offset/crop cannot pass as a good deformation.
+const PALETTE: [u32; 9] = [
+    0x001e_23ec,
+    0x003d_da27,
+    0x00ef_4025,
+    0x0042_d3f1,
+    0x00e4_d637,
+    0x00d1_38e7,
+    0x00ea_eaea,
+    0x0073_6f6b,
+    0x0021_85f3,
+];
 const CHILD: &str = "win::scale::fixture::native_synthetic_source_process";
 
 fn hosted() {
@@ -135,13 +148,19 @@ fn layered_probe(points: &[POINT; 9], allowed: impl Fn(POINT) -> bool) -> Option
     }
 }
 
-fn describe_pixels(reference: [u32; 9], seen: Option<[u32; 9]>) -> &'static str {
-    match seen {
-        Some(samples) if dock_warp::matching_samples(reference, samples) => "match",
-        Some(samples) if !dock_warp::informative_samples(&samples) => "flat",
-        Some(_) => "different",
-        None => "unavailable",
-    }
+fn describe_pixels(reference: [u32; 9], seen: Option<[u32; 9]>) -> String {
+    let Some(samples) = seen else {
+        return "unavailable".into();
+    };
+    let kind = if dock_warp::matching_samples(reference, samples) {
+        "match"
+    } else if !dock_warp::informative_samples(&samples) {
+        "flat"
+    } else {
+        "different"
+    };
+    let measured = samples.map(|c| format!("{c:06x}"));
+    format!("{kind} {measured:?}")
 }
 
 unsafe extern "system" fn paint(h: HWND, m: u32, x: WPARAM, y: LPARAM) -> LRESULT {
@@ -152,19 +171,18 @@ unsafe extern "system" fn paint(h: HWND, m: u32, x: WPARAM, y: LPARAM) -> LRESUL
             let dc = BeginPaint(h, &mut ps);
             let mut r = RECT::default();
             if GetClientRect(h, &mut r).is_ok() {
-                let height = r.bottom;
-                for (i, c) in [0x00aa_3222, 0x0022_c96a, 0x006a_2290]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let i = i as i32;
-                    let row = RECT {
-                        top: i * height / 3,
-                        bottom: (i + 1) * height / 3,
-                        ..r
+                let (width, height) = (r.right, r.bottom);
+                for (i, c) in PALETTE.into_iter().enumerate() {
+                    let col = (i % 3) as i32;
+                    let row = (i / 3) as i32;
+                    let tile = RECT {
+                        left: col * width / 3,
+                        right: (col + 1) * width / 3,
+                        top: row * height / 3,
+                        bottom: (row + 1) * height / 3,
                     };
                     let brush = CreateSolidBrush(COLORREF(c));
-                    FillRect(dc, &row, brush);
+                    FillRect(dc, &tile, brush);
                     let _ = DeleteObject(brush.into());
                 }
             }
@@ -379,40 +397,66 @@ fn native_dwm_strip_pixels_survive_minimize() {
         "Desktop {}x{}, source {}x{} at {},{}; global animation flags {:?}; plain fixture allowed by production guard: {allowed_by_production}",
         screen.w, screen.h, r.w, r.h, r.x, r.y, before
     );
-    let mid = |x, y| POINT {
-        x: r.x + x * r.w / 6,
-        y: r.y + y * r.h / 6,
-    };
-    let samples = [
-        mid(1, 1),
-        mid(3, 1),
-        mid(5, 1),
-        mid(1, 3),
-        mid(3, 3),
-        mid(5, 3),
-        mid(1, 5),
-        mid(3, 5),
-        mid(5, 5),
-    ];
-    let known = wait("three distinct painted source bands", || {
-        Signature::read(&samples, Some(hwnd)).filter(|c| {
-            dock_warp::colour_distance(c[1], c[4]) > 50
-                && dock_warp::colour_distance(c[4], c[7]) > 50
-        })
+    let mut origin = POINT::default();
+    let mut client = RECT::default();
+    let mut affinity = u32::MAX;
+    unsafe {
+        GetClientRect(hwnd, &mut client).unwrap();
+        assert!(
+            ClientToScreen(hwnd, &mut origin).as_bool(),
+            "Couldn't locate the synthetic client"
+        );
+        let protection = GetWindowDisplayAffinity(hwnd, &mut affinity).map(|_| affinity);
+        println!("Plain synthetic source's DisplayAffinity: {protection:?}");
+    }
+    assert!(client.right >= 100 && client.bottom >= 100);
+    let known = PALETTE;
+    let samples = std::array::from_fn(|i| POINT {
+        x: origin.x + ((i % 3) as i32 * 2 + 1) * client.right / 6,
+        y: origin.y + ((i / 3) as i32 * 2 + 1) * client.bottom / 6,
+    });
+    let from_source = |p| unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) } == hwnd;
+    println!(
+        "Known synthetic palette at client origin {},{}: {:?}",
+        origin.x,
+        origin.y,
+        known.map(|c| format!("{c:06x}"))
+    );
+    println!(
+        "Original calibrated GDI source: GetPixel {}; CAPTUREBLT {}",
+        describe_pixels(known, Signature::read_where(&samples, from_source)),
+        describe_pixels(known, layered_probe(&samples, from_source))
+    );
+    wait("literal 9-colour GDI baseline on the real screen", || {
+        Signature::read_where(&samples, from_source)
+            .filter(|&seen| dock_warp::matching_samples(known, seen))
     });
     println!(
-        "CAPTUREBLT source comparison: {}",
-        describe_pixels(
-            known,
-            layered_probe(&samples, |p| unsafe {
-                GetAncestor(WindowFromPoint(p), GA_ROOT)
-            } == hwnd)
-        )
+        "Calibrated source after paint: GetPixel {}; CAPTUREBLT {}",
+        describe_pixels(known, Signature::read_where(&samples, from_source)),
+        describe_pixels(known, layered_probe(&samples, from_source))
     );
     let dx = r.w + 50;
     assert!(r.x + dx + r.w < screen.w);
     let left = r.x + dx - 10;
     let backing = Backing::new(left, screen.w - left, screen.h);
+    let mapped = samples.map(|p| POINT {
+        x: p.x + dx,
+        y: p.y,
+    });
+    let owned_background = |p| unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) } == backing.0;
+    println!(
+        "Known zero-colour backing (before thumbnails): GetPixel {}; CAPTUREBLT {}",
+        describe_pixels([0; 9], Signature::read_where(&mapped, owned_background)),
+        describe_pixels([0; 9], layered_probe(&mapped, owned_background))
+    );
+    wait("visible black backing without thumbnails", || {
+        Signature::read_where(&mapped, owned_background).filter(|colours| {
+            colours
+                .iter()
+                .all(|&c| dock_warp::colour_distance(c, 0) <= 24)
+        })
+    });
     let mut stage = Overlay::new(screen.w, screen.h, 16).unwrap();
     let primary = Thumb(unsafe { DwmRegisterThumbnail(stage.hwnd, hwnd) }.unwrap());
     let dims = unsafe { DwmQueryThumbnailSourceSize(primary.0) }.unwrap();
@@ -424,10 +468,6 @@ fn native_dwm_strip_pixels_survive_minimize() {
     };
     let crop = scale::crop((dims.cx, dims.cy), (r.w, r.h), Some(borders));
     assert!(crop.measured);
-    let mapped = samples.map(|p| POINT {
-        x: p.x + dx,
-        y: p.y,
-    });
     // Same live source and actual desktop, with one thumbnail on the plain
     // backing as a readout control. This is diagnostic only.
     {
