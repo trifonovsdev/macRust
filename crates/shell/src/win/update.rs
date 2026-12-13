@@ -508,6 +508,23 @@ mod windows_release_check {
         }
     }
 
+    fn wait_for_stable<T: PartialEq>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut previous = None;
+        let mut since = Instant::now();
+        while Instant::now() < deadline {
+            let current = probe();
+            if current != previous {
+                previous = current;
+                since = Instant::now();
+            } else if previous.is_some() && since.elapsed() >= Duration::from_millis(325) {
+                return previous;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+
     /// The caller already checked that this is a fresh CI runner. Send
     /// documented UI messages to the fixture we spawned, never to the
     /// actual shell, a desktop overlay or any unrelated process.
@@ -678,7 +695,8 @@ mod windows_release_check {
         };
         use windows::Win32::UI::HiDpi::GetDpiForWindow;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+            GetClientRect, GetForegroundWindow, GetWindowRect, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+            SendMessageTimeoutW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
         };
         use windows::core::PWSTR;
 
@@ -792,17 +810,62 @@ mod windows_release_check {
                 PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pt).unwrap();
             }
         };
+        let find = |title| unsafe { FindWindowW(w!("macRustSurface"), title).ok() }
+            .filter(|&hwnd| pid_of(hwnd) == pid);
+        let search = find(w!("macRust search")).expect("candidate Search HWND");
+        let popup = find(w!("macRust menu")).expect("candidate menu HWND");
+        let shown = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+        let latest_log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+        let state = || {
+            let fg = unsafe { GetForegroundWindow() };
+            // A ping to this verified fixture only, with a bounded wait. A
+            // responsive shell with a lost menu is distinct from a hung Quit.
+            let responsive = pid_of(bar) == pid && unsafe {
+                SendMessageTimeoutW(bar, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, 350, None).0 != 0
+            };
+            let mut exit_code = u32::MAX;
+            let _ = unsafe { GetExitCodeProcess(h.0, &mut exit_code) };
+            let log = latest_log();
+            let stopped = log.rsplit_once(updated.as_str())
+                .is_some_and(|(_, section)| section.lines().any(|line| line.ends_with(" stopped")));
+            format!("pid={pid}, foreground={fg:?} owner={}, bar_visible={}, menu_visible={}, Search_visible={}, bar_responsive={responsive}, exit_code={exit_code}, this_run_stopped={stopped}",
+                pid_of(fg), shown(bar), shown(popup), shown(search))
+        };
+
+        // ShowWindow can make Search invisible before the asynchronous
+        // foreground notification reaches the shell. Do not start the next
+        // gesture until the Search HWND is closed and foreground is stable.
+        let foreground = wait_for_stable(|| {
+            let fg = unsafe { GetForegroundWindow() };
+            (!shown(search) && !shown(popup) && fg != search && shown(bar)).then_some(fg)
+        }).unwrap_or_else(|| panic!("Search-to-menu fixture did not settle: {}", state()));
+
         let mut r = RECT::default();
         unsafe { GetClientRect(bar, &mut r).unwrap(); }
         let scale = (unsafe { GetDpiForWindow(bar) }.max(96) as f32) / 96.0;
         click(bar, (10.0 * scale).round() as i32, r.bottom / 2);
-        let menu = wait_until(|| visible(w!("macRust menu")).filter(|w| pid_of(*w) == pid));
-        unsafe { GetClientRect(menu, &mut r).unwrap(); }
-        // "Quit macRust" is the last visible row of this menu. Use its
-        // normal handling instead of sending a system-wide shutdown.
+        // A popup can still be WS_VISIBLE while fading out and no longer
+        // accepting clicks. Require an unchanged, visible menu for longer
+        // than its fade, at the same foreground and on the owned HWND.
+        let (_, client) = wait_for_stable(|| {
+            if pid_of(popup) != pid || !shown(popup) || unsafe { GetForegroundWindow() } != foreground {
+                return None;
+            }
+            let mut frame = RECT::default();
+            let mut client = RECT::default();
+            unsafe { GetWindowRect(popup, &mut frame).ok()?; GetClientRect(popup, &mut client).ok()?; }
+            (client.right > 0 && client.bottom > 0).then_some((frame, client))
+        }).unwrap_or_else(|| panic!("logo menu did not stay ready for Quit: {}", state()));
+
+        // Last row center: 34pt shadow margin, 5pt padding, 11pt half row.
+        let scale = (unsafe { GetDpiForWindow(popup) }.max(96) as f32) / 96.0;
         let delta = (macrust_ui::menu::MARGIN_BOTTOM + 16.0) * scale;
-        click(menu, r.right / 2, r.bottom - delta.round() as i32);
-        assert_eq!(unsafe { WaitForSingleObject(h.0, 15_000) }, WAIT_OBJECT_0, "shell did not quit through its own menu");
+        let (x, y) = (client.right / 2, client.bottom - delta.round() as i32);
+        assert!(y > 0 && y < client.bottom);
+        println!("Clicking the actual Quit menu row on the settled popup at ({x}, {y}), dpi-scale={scale}: {}", state());
+        click(popup, x, y);
+        let exited = unsafe { WaitForSingleObject(h.0, 15_000) };
+        assert_eq!(exited, WAIT_OBJECT_0, "shell did not quit through its own menu: {}", state());
         let mut code = u32::MAX;
         unsafe { GetExitCodeProcess(h.0, &mut code).unwrap(); }
         assert_eq!(code, 0);
@@ -811,7 +874,8 @@ mod windows_release_check {
         assert_eq!(std::fs::read(&settings_path).unwrap(), opts, "existing macRust preferences changed");
         assert!(!ready.exists() && !sidecar(&ready).exists());
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
-        assert!(std::fs::read_to_string(log_path).unwrap().lines().any(|l| l.ends_with(" stopped")));
+        assert!(latest_log().rsplit_once(updated.as_str())
+            .is_some_and(|(_, section)| section.lines().any(|line| line.ends_with(" stopped"))));
         println!("Quit through macRust's real menu. Taskbar visibility, Windows motion options and macRust settings unchanged.");
         // The workflow exercises the second upgrade on the same disposable
         // runner. Remove only the byte-checked settings file created here.
