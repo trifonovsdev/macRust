@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_PARENT, GA_ROOTOWNER, GetAncestor,
     GetDesktopWindow, GetForegroundWindow, HHOOK,
-    KBDLLHOOKSTRUCT, KillTimer, MSLLHOOKSTRUCT, OBJID_WINDOW, PostMessageW, PostQuitMessage, SetForegroundWindow,
+    KBDLLHOOKSTRUCT, KillTimer, MA_NOACTIVATEANDEAT, MSLLHOOKSTRUCT, OBJID_WINDOW, PostMessageW, PostQuitMessage, SetForegroundWindow,
     SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -1748,8 +1748,16 @@ impl App {
     fn show_search(&mut self) {
         self.close_menu(false);
         self.spot.set_reduce_motion(!system::animation_effects_enabled());
+        let resuming = self.spot.shown();
         self.spot.show();
-        self.spot_clock = Instant::now();
+        // A reversal keeps the live selection and scroll. For a fresh open
+        // resolve the saved query before the first (possibly instant) frame.
+        if !resuming {
+            let query = self.spot.query();
+            if !query.is_empty() {
+                self.on_query(query);
+            }
+        }
         self.spot_s.dirty = true;
         self.render();
         self.spot_s.raise();
@@ -1760,16 +1768,32 @@ impl App {
             let _ = SetFocus(Some(self.spot_s.hwnd));
             SetTimer(Some(self.spot_s.hwnd), TIMER_CARET, 265, None);
         }
-        if !self.spot.query().is_empty() {
-            self.on_query(self.spot.query());
-        }
+        // Neither first allocation, focus acquisition nor catalog work is
+        // elapsed animation time.
+        self.spot_clock = Instant::now();
     }
 
     fn hide_search(&mut self) {
+        if !self.spot.is_visible() {
+            return;
+        }
         self.spot.hide();
+        self.spot_clock = Instant::now();
         self.spot_s.dirty = true;
         unsafe {
             let _ = KillTimer(Some(self.spot_s.hwnd), TIMER_CARET);
+        }
+    }
+
+    fn pump_search_events(&mut self) {
+        for e in std::mem::take(&mut self.spot.events) {
+            match e {
+                SpotEvent::Query(q) => self.on_query(q),
+                SpotEvent::Run(i) if self.spot.is_visible() => self.run_row(i, false),
+                SpotEvent::Reveal(i) if self.spot.is_visible() => self.run_row(i, true),
+                SpotEvent::Close => self.hide_search(),
+                _ => {}
+            }
         }
     }
 
@@ -2008,14 +2032,7 @@ impl App {
                 }
             }
         }
-        for e in std::mem::take(&mut self.spot.events) {
-            match e {
-                SpotEvent::Query(q) => self.on_query(q),
-                SpotEvent::Run(i) => self.run_row(i, false),
-                SpotEvent::Reveal(i) => self.run_row(i, true),
-                SpotEvent::Close => self.hide_search(),
-            }
-        }
+        self.pump_search_events();
         let picks: Vec<MenuEvent> = self.menu.as_mut().map(|m| std::mem::take(&mut m.events)).unwrap_or_default();
         for MenuEvent::Pick(tag) in picks {
             let owner = self.menu_owner.clone();
@@ -2042,12 +2059,12 @@ impl App {
         }
         if self.spot.shown() {
             let caret = self.spot.caret_visible();
-            // Capped: showing the panel (focus, the first query) can stall a
-            // frame, and an uncapped step jumped the opening forward.
-            let sdt = (now - self.spot_clock).as_secs_f32().min(1.0 / 30.0);
+            // A missed frame must not teleport the reveal. Once settled the
+            // caret is driven by a 265 ms timer, so count its full interval.
+            let elapsed = now.saturating_duration_since(self.spot_clock).as_secs_f32();
             self.spot_clock = now;
             let moving = self.spot.animating();
-            self.spot.update(sdt);
+            self.spot.update(if moving { elapsed.min(1.0 / 30.0) } else { elapsed });
             if moving || caret != self.spot.caret_visible() {
                 self.spot_s.dirty = true;
             }
@@ -2150,6 +2167,15 @@ impl App {
         let is_dock = hwnd == self.dock_s.hwnd;
         let is_spot = hwnd == self.spot_s.hwnd;
         let is_menu = hwnd == self.menu_s.hwnd;
+        // The layered window is still visible during dismissal. It must not
+        // steal focus back or consume a second activation from queued input.
+        if is_spot && !self.spot.is_visible() {
+            match msg {
+                WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATEANDEAT as isize)),
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR => return Some(LRESULT(0)),
+                _ => {}
+            }
+        }
         if self.x.owns(hwnd) && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
             let (x, y) = lparam_point(lp);
             if self.panel_mouse(hwnd, msg, x, y).is_some() {
@@ -2233,9 +2259,13 @@ impl App {
                     self.dock.mouse_down(x, y);
                     self.dock_s.dirty = true;
                 } else if is_spot {
+                    if !self.spot.events.is_empty() {
+                        self.pump_search_events();
+                    }
                     if !self.spot.mouse_down(x, y, &self.ctx) {
                         self.hide_search();
                     }
+                    self.pump_search_events();
                     self.spot_s.dirty = true;
                 }
             }
@@ -2299,7 +2329,12 @@ impl App {
                         }
                     }
                 } else if let Some(k) = key {
+                    // WM_CHAR, Enter/Esc and Alt+Space may share a single
+                    // animation drain. Commit edits before selecting; commit
+                    // dismissal before a later hotkey reverses it.
+                    self.pump_search_events();
                     self.spot.key(k, mods);
+                    self.pump_search_events();
                 }
                 self.spot_s.dirty = true;
                 if msg == WM_SYSKEYDOWN {
@@ -2479,6 +2514,7 @@ impl App {
             || self.bar_s.dirty
             || self.dock_s.dirty
             || self.menu_s.dirty
+            || self.spot_s.shown != self.spot.shown()
             || (self.spot_s.dirty && self.spot.shown())
             || self.x.dirty()
     }
