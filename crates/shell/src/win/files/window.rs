@@ -23,7 +23,7 @@ use macrust_ui::launch::{Anchor, Frame as EntryFrame, Path as EntryPath, Point a
 use macrust_ui::tiny_skia::Pixmap;
 use macrust_ui::Mods;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, DIB_RGB_COLORS, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
     SetDIBitsToDevice,
@@ -59,14 +59,15 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use windows::Win32::Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, UpdateWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW,
     WM_ENTERSIZEMOVE, WS_EX_LAYERED,
 };
 use super::super::system;
 use super::super::util::{hwnd_from_isize, hwnd_to_isize, known_folder};
 use super::dragdrop::DropTarget;
 use super::fsenum::{self, Batch, Watcher};
-use super::motion::{self, Geometry};
+use super::motion::{self, Geometry, TransitionFence};
+use super::pacer::{self, Pacer};
 use super::shellops::{self, Extra, Pick};
 use super::{APP_NAME, AUMID, Origin, Shared, trace, with_shared};
 
@@ -79,7 +80,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
 const T_REFRESH: usize = 2;
 const T_ENTRANCE: usize = 3;
-const T_GENIE: usize = 4;
+const T_GENIE_PENDING: usize = 4;
+const T_GENIE_WATCHDOG: usize = 5;
+const GENIE_WATCHDOG_MS: u32 = 520;
 const FIRST_LISTING_BUDGET: Duration = Duration::from_millis(55);
 /// A folder that keeps changing (a download in progress) is re-listed at
 /// most this often.
@@ -91,6 +94,8 @@ struct Win {
     entrance: Option<Entrance>,
     awaiting_genie: Option<PendingOpen>,
     genie: Option<motion::Run>,
+    pacer: Option<Pacer>,
+    deferred_listing: bool,
     minimized_at: Option<Geometry>,
     rounds: bool,
     pm: Pixmap,
@@ -112,6 +117,8 @@ struct Win {
     drop_target: Option<IDropTarget>,
     title: String,
     frames: (u32, f64, f64),
+    /// Increases only after GDI successfully writes the real window.
+    painted: u64,
 }
 
 thread_local! {
@@ -147,7 +154,7 @@ fn point(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xffff) as u16 as i16 as i32, ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32)
 }
 
-fn scale_of(hwnd: HWND) -> f32 {
+pub(super) fn scale_of(hwnd: HWND) -> f32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
 }
@@ -220,6 +227,7 @@ fn set_dark(hwnd: HWND, dark: bool) {
 
 /// Transient alpha redirection on this process's actual Finder window.
 struct Entrance {
+    transition: TransitionFence,
     ex_style: isize,
     path: EntryPath,
     first_paint: Option<Instant>,
@@ -231,13 +239,6 @@ struct PendingOpen {
     anchor: Anchor,
     foreground: HWND,
     started: Instant,
-}
-
-fn transitions(hwnd: HWND, disabled: bool) {
-    let v = i32::from(disabled);
-    unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&v as *const i32).cast(), size_of::<i32>() as u32);
-    }
 }
 
 fn opacity(hwnd: HWND, alpha: u8) -> bool {
@@ -252,6 +253,7 @@ fn move_entrance(hwnd: HWND, at: DockOrigin) -> bool {
 
 impl Entrance {
     fn prepare(hwnd: HWND, scale: f32, origin: Option<DockOrigin>) -> Option<Self> {
+        let transition = TransitionFence::begin(hwnd)?;
         let mut r = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut r).ok()? };
         let rect = macrust_ui::WinRect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top };
@@ -266,9 +268,7 @@ impl Entrance {
             let _ = move_entrance(hwnd, path.frame(None, true).origin);
             return None;
         }
-        // Suppress a second system show transition on this HWND only.
-        transitions(hwnd, true);
-        Some(Self { ex_style, path, first_paint: None, last })
+        Some(Self { transition, ex_style, path, first_paint: None, last })
     }
 
     fn teardown(self, hwnd: HWND, reset_pos: bool) {
@@ -284,7 +284,7 @@ impl Entrance {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
         }
-        transitions(hwnd, false);
+        self.transition.wait_for_composition();
     }
 }
 
@@ -313,47 +313,56 @@ fn advance_entrance(hwnd: HWND) {
 }
 
 fn stop_genie(hwnd: HWND, handoff: bool) {
-    let Some((run, awaiting)) = get(hwnd).and_then(|w| {
+    let Some((run, awaiting, pacer, deferred)) = get(hwnd).and_then(|w| {
         let mut w = w.try_borrow_mut().ok()?;
-        Some((w.genie.take(), w.awaiting_genie.take()))
+        Some((w.genie.take(), w.awaiting_genie.take(), w.pacer.take(), std::mem::take(&mut w.deferred_listing)))
     }) else { return };
-    if run.is_some() || awaiting.is_some() {
-        unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+    let had_pacer = pacer.is_some();
+    drop(pacer);
+    if run.is_some() || awaiting.is_some() || had_pacer {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), T_GENIE_PENDING);
+            let _ = KillTimer(Some(hwnd), T_GENIE_WATCHDOG);
+        }
         if handoff {
             if let Some(run) = run.filter(|r| r.dir() == Dir::Restore) {
-                run.show(hwnd);
+                run.show(hwnd, || get(hwnd).and_then(|w| w.try_borrow().ok().map(|w| w.painted)).unwrap_or_default());
             } else if let Some(a) = awaiting {
                 motion::show_real(hwnd, a.foreground);
             }
         }
     }
+    if deferred {
+        // Sorting and adding the remainder of a large directory should not
+        // block the animation queue, nor change the layout during handoff.
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_ENUM, WPARAM(0), LPARAM(0)); }
+    }
 }
 
 /// A local folder usually supplies its first batch before the warp starts.
 /// Never hold the first frame hostage to a slow disk, cloud or network path.
-fn release_pending_genie(hwnd: HWND) -> bool {
-    let Some((awaiting, ready)) = with_win(hwnd, |w, _| {
-        let Some(a) = &w.awaiting_genie else { return (false, None) };
+fn release_pending_genie(hwnd: HWND) {
+    let Some(Some(a)) = with_win(hwnd, |w, _| {
+        let a = w.awaiting_genie.as_ref()?;
         let ready = w.b.load != Load::Loading || !w.b.list.is_empty() || a.started.elapsed() >= FIRST_LISTING_BUDGET;
-        (true, if ready { w.awaiting_genie.take() } else { None })
-    }) else { return false };
-    if let Some(a) = ready {
-        let ok = system::animation_effects_enabled() && a.geo.still_here(hwnd)
-            && unsafe { GetForegroundWindow() } == a.foreground
-            && start_genie(hwnd, a.geo, a.anchor, scale_of(hwnd), Dir::Restore, a.foreground);
-        if !ok {
-            unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
-            motion::show_real(hwnd, a.foreground);
-        }
+        if ready { w.awaiting_genie.take() } else { None }
+    }) else { return };
+    unsafe { let _ = KillTimer(Some(hwnd), T_GENIE_PENDING); }
+    let ok = system::animation_effects_enabled() && a.geo.still_here(hwnd)
+        && unsafe { GetForegroundWindow() } == a.foreground
+        && start_genie(hwnd, a.geo, a.anchor, scale_of(hwnd), Dir::Restore, a.foreground);
+    if !ok {
+        motion::show_real(hwnd, a.foreground);
     }
-    awaiting
 }
 
-fn advance_genie(hwnd: HWND) {
-    if release_pending_genie(hwnd) {
-        return;
-    }
-    let alive = with_win(hwnd, |w, _| w.genie.as_mut().is_some_and(motion::Run::advance));
+fn advance_genie(hwnd: HWND, id: usize, failed: bool) {
+    let alive = with_win(hwnd, |w, _| {
+        let p = w.pacer.as_ref().filter(|p| p.id == id)?;
+        let alive = !failed && w.genie.as_mut().is_some_and(motion::Run::advance);
+        p.consumed();
+        Some(alive)
+    }).flatten();
     if alive == Some(false) {
         stop_genie(hwnd, true);
     }
@@ -361,6 +370,9 @@ fn advance_genie(hwnd: HWND) {
 
 fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreground: HWND) -> bool {
     let Some(path) = OwnPath::new(geo.client, geo.monitor, a, scale, false) else { return false };
+    let Some(transition) = TransitionFence::begin(hwnd) else { return false };
+    let timing = pacer::Timing::read();
+    let interval = timing.every;
     let run = with_win(hwnd, |w, sh| {
         if w.b.dirty {
             w.render(sh);
@@ -370,18 +382,20 @@ fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreg
             return None;
         }
         let radius = if w.rounds { 8.0 * scale } else { 0.0 };
-        motion::Run::prepare(path, &w.bgra, geo.client, radius, dir, foreground)
+        motion::Run::prepare(path, &w.bgra, radius, dir, foreground, transition, interval)
     }).flatten();
     let Some(run) = run else { return false };
-    if unsafe { SetTimer(Some(hwnd), T_GENIE, 10, None) } == 0 {
+    let Some(pacer) = Pacer::start(hwnd, timing) else { return false };
+    if unsafe { SetTimer(Some(hwnd), T_GENIE_WATCHDOG, GENIE_WATCHDOG_MS, None) } == 0 {
         return false;
     }
     if let Some(w) = get(hwnd) {
         let mut w = w.borrow_mut();
         w.genie = Some(run);
+        w.pacer = Some(pacer);
         w.minimized_at = (dir == Dir::Minimize).then_some(geo);
     } else {
-        unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+        unsafe { let _ = KillTimer(Some(hwnd), T_GENIE_WATCHDOG); }
         return false;
     }
     if dir == Dir::Minimize {
@@ -407,12 +421,10 @@ pub(super) fn dock_move(hwnd: HWND, dir: Dir, anchor: Anchor) {
         return;
     }
     let allowed = system::animation_effects_enabled() && super::config::load_settings().window_opening;
-    if allowed && with_win(hwnd, |w, _| {
-        w.genie.as_mut().is_some_and(|r| {
-            r.retarget(dir);
-            true
-        })
-    }) == Some(true) {
+    if allowed && let Some(changed) = with_win(hwnd, |w, _| w.genie.as_mut().map(|r| r.retarget(dir))).flatten() {
+        if changed {
+            unsafe { let _ = SetTimer(Some(hwnd), T_GENIE_WATCHDOG, GENIE_WATCHDOG_MS, None); }
+        }
         return;
     }
     stop_genie(hwnd, false);
@@ -507,6 +519,8 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         entrance: None,
         awaiting_genie: None,
         genie: None,
+        pacer: None,
+        deferred_listing: false,
         minimized_at: None,
         rounds: false,
         pm: Pixmap::new(1, 1).expect("1x1"),
@@ -527,6 +541,7 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         drop_target: None,
         title: String::new(),
         frames: (0, 0.0, 0.0),
+        painted: 0,
     };
     WINDOWS.with(|m| m.borrow_mut().insert(hwnd_to_isize(hwnd), Rc::new(RefCell::new(win))));
     let corner = DWMWCP_ROUND;
@@ -578,7 +593,7 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
     };
     let warped = animate_opening && geometry.zip(anchor).is_some_and(|(geo, a)| {
         if OwnPath::new(geo.client, geo.monitor, a, scale, false).is_none()
-            || unsafe { SetTimer(Some(hwnd), T_GENIE, 10, None) } == 0
+            || unsafe { SetTimer(Some(hwnd), T_GENIE_PENDING, 30, None) } == 0
         {
             return false;
         }
@@ -586,7 +601,7 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         let started = Instant::now();
         let ok = with_win(hwnd, |w, _| w.awaiting_genie = Some(PendingOpen { geo, anchor: a, foreground, started })).is_some();
         if !ok {
-            unsafe { let _ = KillTimer(Some(hwnd), T_GENIE); }
+            unsafe { let _ = KillTimer(Some(hwnd), T_GENIE_PENDING); }
         }
         ok
     });
@@ -594,14 +609,17 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         && let Some(e) = Entrance::prepare(hwnd, scale, anchor.map(|a| a.center))
     {
         with_win(hwnd, |w, _| w.entrance = Some(e));
+        let shown = motion::show_without_activation(hwnd, true);
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(hwnd), None, false);
             let _ = UpdateWindow(hwnd);
         }
         let ready = with_win(hwnd, |w, _| w.entrance.as_ref().is_some_and(|e| e.first_paint.is_some())).unwrap_or(false);
-        if !ready || unsafe { SetTimer(Some(hwnd), T_ENTRANCE, 10, None) } == 0 {
+        if !shown || !ready || unsafe { SetTimer(Some(hwnd), T_ENTRANCE, 10, None) } == 0 {
             stop_entrance(hwnd, true);
+            if !shown {
+                unsafe { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
+            }
         }
     } else if !warped {
         unsafe { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
@@ -666,8 +684,12 @@ impl Win {
             let painted = SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32,
                 self.bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
             let _ = EndPaint(self.hwnd, &ps);
-            if painted != 0 && let Some(e) = self.entrance.as_mut() {
-                e.first_paint.get_or_insert_with(Instant::now);
+            if painted != 0 {
+                self.painted = self.painted.wrapping_add(1);
+                if self.painted == 1 { trace("Finder first client paint"); }
+                if let Some(e) = self.entrance.as_mut() {
+                    e.first_paint.get_or_insert_with(Instant::now);
+                }
             }
         }
     }
@@ -1196,14 +1218,21 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TIMER => {
             match wp.0 {
                 T_ENTRANCE => advance_entrance(hwnd),
-                T_GENIE => advance_genie(hwnd),
+                T_GENIE_PENDING => release_pending_genie(hwnd),
+                T_GENIE_WATCHDOG => stop_genie(hwnd, true),
                 T_ANIM => {
-                    with_win(hwnd, |w, _| {
+                    if with_win(hwnd, |w, _| {
                         let dt = w.last_tick.elapsed().as_secs_f32();
                         w.last_tick = Instant::now();
-                        w.b.tick(dt);
-                    });
-                    finish(hwnd);
+                        if w.genie.is_some() {
+                            false
+                        } else {
+                            w.b.tick(dt);
+                            true
+                        }
+                    }) == Some(true) {
+                        finish(hwnd);
+                    }
                 }
                 T_REFRESH => {
                     unsafe {
@@ -1218,10 +1247,22 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        pacer::MESSAGE => {
+            advance_genie(hwnd, wp.0, lp.0 != 0);
+            Some(LRESULT(0))
+        }
         m if m == WM_APP_ENUM => {
-            with_win(hwnd, |w, sh| w.batches(sh));
-            finish(hwnd);
-            release_pending_genie(hwnd);
+            if with_win(hwnd, |w, sh| {
+                if w.genie.is_some() {
+                    w.deferred_listing = true;
+                    return false;
+                }
+                w.batches(sh);
+                true
+            }) == Some(true) {
+                finish(hwnd);
+                release_pending_genie(hwnd);
+            }
             Some(LRESULT(0))
         }
         m if m == WM_APP_CHANGED => {
@@ -1406,7 +1447,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let _ = RevokeDragDrop(hwnd);
                 let _ = KillTimer(Some(hwnd), T_ANIM);
                 let _ = KillTimer(Some(hwnd), T_REFRESH);
-                let _ = KillTimer(Some(hwnd), T_GENIE);
+                let _ = KillTimer(Some(hwnd), T_GENIE_PENDING);
+                let _ = KillTimer(Some(hwnd), T_GENIE_WATCHDOG);
             }
             if let Some(w) = get(hwnd)
                 && let Ok(mut w) = w.try_borrow_mut()

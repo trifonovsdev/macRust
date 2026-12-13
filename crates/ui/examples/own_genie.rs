@@ -247,10 +247,10 @@ fn bench(w: i32, h: i32) {
     .unwrap();
     let (sw, sh) = (w as usize, h as usize);
     let pixels: Vec<_> = (0..sw * sh)
-        .flat_map(|i| [(i % 251) as u8, (i / sw % 253) as u8, 147, 255])
+        .map(|i| u32::from_le_bytes([(i % 251) as u8, (i / sw % 253) as u8, 147, 255]))
         .collect();
     let t = Instant::now();
-    let mut source = Snapshot::new(pixels, sw, sh);
+    let mut source = Snapshot::from_finder_bgra(&pixels, sw, sh, 8.0);
     source.build_levels_owned();
     let prep = t.elapsed().as_secs_f64() * 1000.0;
     let r = p.surface();
@@ -266,8 +266,7 @@ fn bench(w: i32, h: i32) {
     let mut times = Vec::with_capacity(21 * 10);
     for i in 0..21 * 11 {
         let t = Instant::now();
-        genie::clear(&mut dst, bounds);
-        bounds = p.draw(&source, (i % 21) as f32 / 21.0, &mut dst);
+        bounds = p.draw_layer(&source, (i % 21) as f32 / 21.0, &mut dst, bounds);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         if i >= 21 {
             times.push(ms);
@@ -276,7 +275,7 @@ fn bench(w: i32, h: i32) {
     }
     times.sort_by(f64::total_cmp);
     println!(
-        "{}×{}: mip prep {prep:.2} ms; raster+clear p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms ({} frames)",
+        "{}×{}: snapshot + mip prep {prep:.2} ms; raster+clear p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms ({} frames)",
         w,
         h,
         times[times.len() / 2],

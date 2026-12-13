@@ -53,9 +53,10 @@
 //! measured again whenever the source is the shown window. Where DWM puts
 //! the extra pixels is not documented; the trace logs both sizes and crops.
 //!
-//! Windows' own minimize animation (SPI_SETANIMATION) is off for the whole
-//! session, as with the Genie (`genie::suppress`), and nothing here turns it
-//! back on.
+//! Automatic title-bar interception is not enabled. Explicit Dock actions
+//! can use this thumbnail only when native minimize/restore animation is
+//! already off and client animation is allowed. It never changes either
+//! global setting or the other program's DWM attributes.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -65,9 +66,10 @@ use std::time::{Duration, Instant};
 use macrust_ui::scale::{self, Crop, Dir, Pacing, Path, Rect};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TIMING_INFO, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TIMING_INFO, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
     DwmFlush, DwmGetCompositionTimingInfo, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties,
+    DwmSetWindowAttribute, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, RDW_ERASE, RDW_ERASENOW, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -77,10 +79,11 @@ use windows::Win32::System::Threading::{
     SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowRect, IsWindow, IsWindowVisible, LWA_ALPHA,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA,
     LWA_COLORKEY, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -89,8 +92,7 @@ use super::genie;
 use super::util::{hwnd_from_isize, hwnd_to_isize, log, trace};
 use super::winops;
 
-/// Posted by the scale thread to the UI thread's window: WPARAM is a window
-/// to activate (its restore has played).
+/// Only a wake-up; the UI thread drains its own validated restore queue.
 pub const WM_APP_SCALE: u32 = WM_APP + 19;
 
 /// More windows than this at once (Win+M) minimize without it.
@@ -112,6 +114,24 @@ const ARM_WAIT: Duration = Duration::from_millis(100);
 const FIRE_WAIT: Duration = Duration::from_millis(50);
 /// winnt.h TIMER_ALL_ACCESS.
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+pub(super) fn dock_animation_allowed() -> bool {
+    macrust_ui::launch::dock_thumbnail_allowed(super::system::animation_effects_enabled(), genie::spi_min_animate())
+}
+
+/// The smoke test supplies a known window of its own separate Finder child.
+/// Register it while hidden; no source attribute, visibility or pixels are
+/// touched. A runner that cannot supply a thumbnail is a native fallback.
+#[cfg(test)]
+pub(super) fn probe_thumbnail(source: HWND) -> Result<(i32, i32), String> {
+    let stage = Overlay::new(64, 64, 0)?;
+    let thumb = unsafe { DwmRegisterThumbnail(stage.hwnd, source) }
+        .map(Thumb)
+        .map_err(|e| hr(&e))?;
+    unsafe { DwmQueryThumbnailSourceSize(thumb.0) }
+        .map(|s| (s.cx, s.cy))
+        .map_err(|e| hr(&e))
+}
 
 fn hr(e: &windows::core::Error) -> String {
     format!("{:#010x}", e.code().0)
@@ -194,6 +214,11 @@ impl Overlay {
                 None,
             )
             .map_err(|e| format!("CreateWindowEx failed ({})", hr(&e)))?;
+            let disable = 1i32;
+            if let Err(e) = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&disable as *const i32).cast(), 4) {
+                let _ = DestroyWindow(hwnd);
+                return Err(format!("overlay DWM transition policy unavailable ({})", hr(&e)));
+            }
             if let Err(e) = SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY | LWA_ALPHA) {
                 let _ = DestroyWindow(hwnd);
                 return Err(format!("SetLayeredWindowAttributes failed ({})", hr(&e)));
@@ -205,17 +230,23 @@ impl Overlay {
     /// Shows the window right below the Dock with its surface erased to the
     /// key: it is shown fully transparent (alpha 0) until then, so an
     /// unpainted surface never reaches the screen.
-    fn show(&mut self, below: HWND) {
+    fn show(&mut self, below: HWND) -> bool {
         if self.shown {
-            return;
+            return true;
         }
-        unsafe {
-            let _ = SetLayeredWindowAttributes(self.hwnd, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
-            let _ = SetWindowPos(self.hwnd, Some(below), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW | RDW_UPDATENOW);
-            let _ = SetLayeredWindowAttributes(self.hwnd, KEY, 255, LWA_COLORKEY | LWA_ALPHA);
+        let shown = unsafe {
+            SetLayeredWindowAttributes(self.hwnd, KEY, 0, LWA_COLORKEY | LWA_ALPHA).is_ok()
+                && SetWindowPos(self.hwnd, Some(below), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+                && RedrawWindow(Some(self.hwnd), None, None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW | RDW_UPDATENOW).as_bool()
+                && SetLayeredWindowAttributes(self.hwnd, KEY, 255, LWA_COLORKEY | LWA_ALPHA).is_ok()
+        };
+        if !shown {
+            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
         }
-        self.shown = true;
+        self.shown = shown;
+        shown
     }
 
     fn hide(&mut self) {
@@ -353,12 +384,59 @@ impl Clock {
 // ---------------------------------------------------------------------------
 // Runs (scale thread)
 
+/// Revalidate a tracked window before using a queued item or handoff, even
+/// if the original app quit while the compositor thread was working.
+#[derive(Clone, Copy)]
+struct Target {
+    raw: isize,
+    pid: u32,
+    tid: u32,
+}
+
+impl Target {
+    fn new(hwnd: HWND) -> Option<Self> {
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (pid != 0 && tid != 0).then_some(Self { raw: hwnd_to_isize(hwnd), pid, tid })
+    }
+
+    fn current(self) -> Option<HWND> {
+        let hwnd = hwnd_from_isize(self.raw);
+        let t = Self::new(hwnd)?;
+        (t.pid == self.pid && t.tid == self.tid && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(hwnd)
+    }
+
+    fn minimize(self) {
+        if let Some(h) = self.current().filter(|&h| !winops::is_minimized(h)) {
+            winops::minimize(h);
+        }
+    }
+
+    fn restore(self, activate_from: Option<isize>) {
+        if let Some(h) = self.current().filter(|&h| winops::is_minimized(h)) {
+            unsafe {
+                let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                if activate_from.is_some_and(|f| hwnd_to_isize(GetForegroundWindow()) == f) {
+                    let _ = SetForegroundWindow(h);
+                }
+            }
+        }
+    }
+}
+
 /// One window to animate.
 pub struct Item {
-    pub hwnd: HWND,
-    pub path: Path,
+    hwnd: HWND,
+    target: Target,
+    path: Path,
     /// Its invisible resize borders (left, top, right, bottom), when known.
-    pub borders: Option<(i32, i32, i32, i32)>,
+    borders: Option<(i32, i32, i32, i32)>,
+}
+
+impl Item {
+    pub fn new(hwnd: HWND, path: Path, borders: Option<(i32, i32, i32, i32)>) -> Option<Self> {
+        Some(Self { hwnd, target: Target::new(hwnd)?, path, borders })
+    }
 }
 
 /// A registered thumbnail; unregistered when dropped.
@@ -385,6 +463,7 @@ fn live_layout(h: HWND) -> Option<((i32, i32), Crop)> {
 
 struct Run {
     hwnd: HWND,
+    target: Target,
     thumb: Thumb,
     dir: Dir,
     path: Path,
@@ -399,8 +478,8 @@ struct Run {
     waiting: Option<Instant>,
     /// What started it, for the trace.
     via: &'static str,
-    /// Restore: bring the window to the front when it is back.
-    activate: bool,
+    /// Restore: honor activation only if the click's foreground is unchanged.
+    activate_from: Option<isize>,
     /// Restore: when the window was restored under the last frame.
     shown_at: Option<Instant>,
     /// Restore: the last frame's rect, before it moved onto the window.
@@ -521,7 +600,7 @@ enum Cmd {
     Fire { h: HWND, via: &'static str, since: Instant, reply: SyncSender<bool> },
     Disarm,
     Minimize { items: Vec<Item>, already: bool, via: &'static str, since: Instant },
-    Restore { it: Item, activate: bool, since: Instant },
+    Restore { it: Item, activate_from: Option<isize>, since: Instant },
     RestoredElsewhere(HWND),
     Shutdown,
 }
@@ -544,6 +623,7 @@ struct Shared {
     /// Windows the UI thread has sent a minimize or restore for that the
     /// scale thread has not taken yet.
     pending: Vec<isize>,
+    bring_forward: Vec<(Target, isize)>,
     armed: Option<isize>,
     overlay: bool,
 }
@@ -585,11 +665,24 @@ impl Host {
         s.overlay = self.overlay.is_some();
     }
 
-    /// Brings a restored window to the front on the UI thread.
-    fn activate(&self, h: HWND) {
-        if unsafe { PostMessageW(Some(self.notify), WM_APP_SCALE, WPARAM(hwnd_to_isize(h) as usize), LPARAM(0)) }.is_err() {
-            winops::activate(h);
+    /// Restore on the UI thread for a foreground gesture. A later click or
+    /// focus switch cannot be overridden by the animation's completion.
+    fn request_restore(&self, target: Target, activate_from: Option<isize>) {
+        let Some(from) = activate_from else { target.restore(None); return };
+        let mut s = lock(&self.shared);
+        if s.bring_forward.len() < MAX_RUNS
+            && unsafe { PostMessageW(Some(self.notify), WM_APP_SCALE, WPARAM(0), LPARAM(0)) }.is_ok()
+        {
+            s.bring_forward.push((target, from));
+        } else {
+            drop(s);
+            target.restore(None);
         }
+    }
+
+    fn show_stage(&mut self) -> bool {
+        self.overlay.as_mut().is_some_and(|o| o.show(self.dock))
+            && unsafe { DwmFlush() }.is_ok()
     }
 
     fn room(&self) -> usize {
@@ -617,7 +710,7 @@ impl Host {
         let latency = ms(m.sent);
         match m.cmd {
             Cmd::Prepare => {
-                if !self.overlay.as_ref().is_some_and(|o| o.shown) {
+                if dock_animation_allowed() && !self.overlay.as_ref().is_some_and(|o| o.shown) {
                     self.ensure_overlay(m.screen, m.top);
                 }
             }
@@ -634,17 +727,20 @@ impl Host {
             Cmd::Disarm => self.armed = None,
             Cmd::Minimize { items, already, via, since } => {
                 self.taken.extend(items.iter().map(|it| hwnd_to_isize(it.hwnd)));
-                self.minimize(items, already, m.screen, m.top, via, since, latency);
+                if !already && dock_animation_allowed() {
+                    self.minimize(items, already, m.screen, m.top, via, since, latency);
+                } else if !already {
+                    for it in items { it.target.minimize() }
+                }
             }
-            Cmd::Restore { it, activate, since } => {
-                let h = it.hwnd;
-                self.taken.push(hwnd_to_isize(h));
-                if !self.restore(it, activate, m.screen, m.top, since, latency) {
-                    if activate {
-                        self.activate(h);
-                    } else {
-                        winops::restore(h);
-                    }
+            Cmd::Restore { it, activate_from, since } => {
+                let target = it.target;
+                self.taken.push(target.raw);
+                if target.current().is_some_and(winops::is_minimized)
+                    && (!dock_animation_allowed()
+                        || !self.restore(it, activate_from, m.screen, m.top, since, latency))
+                {
+                    self.request_restore(target, activate_from);
                 }
             }
             Cmd::RestoredElsewhere(h) => {
@@ -663,7 +759,8 @@ impl Host {
     /// Registers the thumbnail of `it` and places it at the start of `dir`.
     fn start(&mut self, it: Item, dir: Dir, via: &'static str, visible: bool, latency_ms: f32) -> Result<Run, String> {
         let ov = self.overlay.as_ref().ok_or("no overlay")?;
-        let thumb = unsafe { DwmRegisterThumbnail(ov.hwnd, it.hwnd) }
+        let hwnd = it.target.current().ok_or("window changed before the thumbnail")?;
+        let thumb = unsafe { DwmRegisterThumbnail(ov.hwnd, hwnd) }
             .map(Thumb)
             .map_err(|e| format!("DwmRegisterThumbnail failed ({})", hr(&e)))?;
         let s = unsafe { DwmQueryThumbnailSourceSize(thumb.0) }
@@ -685,7 +782,8 @@ impl Host {
             _ => scale::crop(src, frame, it.borders),
         };
         let mut run = Run {
-            hwnd: it.hwnd,
+            hwnd,
+            target: it.target,
             thumb,
             dir,
             path: it.path,
@@ -695,7 +793,7 @@ impl Host {
             pace: None,
             waiting: None,
             via,
-            activate: false,
+            activate_from: None,
             shown_at: None,
             last_frame: None,
             seen: 0,
@@ -759,8 +857,9 @@ impl Host {
         let ok = self.ensure_overlay(screen, top);
         for it in items {
             let h = it.hwnd;
+            let target = it.target;
             if !ok || started.len() >= self.room() {
-                plain.push(h);
+                plain.push(target);
                 continue;
             }
             self.runs.retain(|r| r.hwnd != h);
@@ -768,38 +867,33 @@ impl Host {
                 Ok(r) => started.push(r),
                 Err(e) => {
                     trace(format!("scale minimize via {via}: {e}, minimized without the effect"));
-                    plain.push(h);
+                    plain.push(target);
                 }
             }
         }
-        if !started.is_empty() {
-            if let Some(ov) = &mut self.overlay {
-                ov.show(self.dock);
-            }
-            // The window goes only after a composition with its thumbnail on top.
-            unsafe {
-                let _ = DwmFlush();
-            }
-            for mut r in started {
+        // Only move the real window after the compositor accepted the cover.
+        if !started.is_empty() && !self.show_stage() {
+            trace("scale: compositor could not present the first cover, using normal minimize");
+            plain.extend(started.drain(..).map(|r| r.target));
+        }
+        for mut r in started {
+                if r.target.current().is_none() { continue; }
                 Self::first_frame_trace(&r, "minimize", since);
                 if already {
                     self.begin_now(&mut r);
                 } else {
-                    winops::minimize(r.hwnd);
+                    r.target.minimize();
                     r.waiting = Some(Instant::now());
                 }
                 self.runs.push(r);
-            }
         }
         if !already {
-            for h in plain {
-                winops::minimize(h);
-            }
+            for target in plain { target.minimize(); }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn restore(&mut self, it: Item, activate: bool, screen: (i32, i32), top: i32, since: Instant, latency: f32) -> bool {
+    fn restore(&mut self, it: Item, activate_from: Option<isize>, screen: (i32, i32), top: i32, since: Instant, latency: f32) -> bool {
         self.armed = None;
         if self.room() == 0 || !self.ensure_overlay(screen, top) {
             return false;
@@ -813,12 +907,10 @@ impl Host {
                 return false;
             }
         };
-        run.activate = activate;
-        if let Some(ov) = &mut self.overlay {
-            ov.show(self.dock);
-        }
-        unsafe {
-            let _ = DwmFlush();
+        run.activate_from = activate_from;
+        if !self.show_stage() {
+            trace("scale: compositor could not start the cover, using normal restore");
+            return false;
         }
         Self::first_frame_trace(&run, "restore", since);
         self.begin_now(&mut run);
@@ -858,9 +950,8 @@ impl Host {
             }
         }
         run.place(ov, 0.0);
-        ov.show(self.dock);
-        unsafe {
-            let _ = DwmFlush();
+        if run.failed || !ov.show(self.dock) || unsafe { DwmFlush() }.is_err() {
+            return false;
         }
         Self::first_frame_trace(&run, "minimize", since);
         if winops::is_minimized(h) {
@@ -886,11 +977,7 @@ impl Host {
         let Some(ov) = &self.overlay else {
             for r in std::mem::take(&mut self.runs) {
                 if r.dir == Dir::Restore {
-                    if r.activate {
-                        self.activate(r.hwnd);
-                    } else {
-                        winops::restore(r.hwnd);
-                    }
+                    self.request_restore(r.target, r.activate_from);
                 }
             }
             return;
@@ -898,8 +985,21 @@ impl Host {
         let mut gone = Vec::new();
         let mut activate = Vec::new();
         for (i, r) in self.runs.iter_mut().enumerate() {
-            if !unsafe { IsWindow(Some(r.hwnd)) }.as_bool() {
+            if r.target.current().is_none() {
                 trace(format!("scale: window closed during its {:?}", r.dir));
+                gone.push(i);
+                continue;
+            }
+            if r.dir == Dir::Restore && r.shown_at.is_none() && !winops::is_minimized(r.hwnd) {
+                // Alt+Tab or the application restored it in the meantime:
+                // remove the overlay instead of animating an already visible window.
+                gone.push(i);
+                continue;
+            }
+            if r.failed {
+                if r.dir == Dir::Restore && r.shown_at.is_none() {
+                    activate.push((r.target, r.activate_from));
+                }
                 gone.push(i);
                 continue;
             }
@@ -982,11 +1082,7 @@ impl Host {
                     pace.shown += 1;
                     r.place(ov, 0.0);
                     r.last_frame = Some(ov.dest(r.path.win));
-                    if r.activate {
-                        activate.push(r.hwnd);
-                    } else {
-                        winops::restore(r.hwnd);
-                    }
+                    activate.push((r.target, r.activate_from));
                     r.shown_at = Some(Instant::now());
                     trace(format!("scale restore: last frame at {:.0} ms, window restore sent", t * 1000.0));
                     continue;
@@ -999,8 +1095,8 @@ impl Host {
             // Dropping the run unregisters its thumbnail.
             self.runs.remove(i);
         }
-        for h in activate {
-            self.activate(h);
+        for (target, from) in activate {
+            self.request_restore(target, from);
         }
     }
 
@@ -1068,9 +1164,10 @@ struct Link {
 }
 
 pub struct Scale {
-    /// The user has Windows' minimize animation on.
+    /// The renderer thread is available; Windows' motion policy is checked
+    /// again for each Dock action.
     pub enabled: bool,
-    /// Windows' animation is off for the session (we play every minimize).
+    /// Older hook route: false so this version never installs it.
     session: bool,
     top: i32,
     link: Option<Link>,
@@ -1081,7 +1178,7 @@ impl Scale {
     /// `active`: Scale is the chosen effect; otherwise this stays idle.
     /// `notify`: the UI thread's window, for `WM_APP_SCALE`.
     pub fn new(dock: HWND, notify: HWND, active: bool) -> Scale {
-        let mut enabled = active && genie::spi_min_animate().unwrap_or(false);
+        let mut enabled = active;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let link = if enabled {
             match Self::spawn(dock, notify, shared.clone()) {
@@ -1095,14 +1192,13 @@ impl Scale {
         } else {
             None
         };
-        let session = enabled && genie::suppress();
+        let session = false;
         if active {
             log(format!(
                 "minimize effect: scale, {}",
-                match (enabled, session) {
-                    (false, _) => "off (Windows minimize animation is off, or no thread)",
-                    (true, true) => "on, Windows animation off for the session",
-                    (true, false) => "on for the Dock only (Windows animation could not be turned off)",
+                match enabled {
+                    false => "off (no thread)",
+                    true => "Dock only if native minimize effects are already off",
                 }
             ));
         }
@@ -1151,9 +1247,9 @@ impl Scale {
     /// One line for the report.
     pub fn describe(&self) -> String {
         format!(
-            "scale (DWM thumbnails, own thread): {}, Windows animation off for the session {}, thread {}, overlay {}",
-            if self.enabled { "on" } else { "off" },
-            self.session,
+            "scale (DWM thumbnails, own thread): {}, eligible for explicit Dock action {}, thread {}, overlay {}",
+            if self.enabled { "renderer available" } else { "disabled" },
+            dock_animation_allowed(),
             if self.alive().is_some() { "running" } else { "not running" },
             if lock(&self.shared).overlay { "ready" } else { "not created" }
         )
@@ -1208,14 +1304,13 @@ impl Scale {
         if items.is_empty() {
             return;
         }
-        let hs: Vec<isize> = items.iter().map(|i| hwnd_to_isize(i.hwnd)).collect();
+        let targets: Vec<Target> = items.iter().map(|i| i.target).collect();
+        let hs: Vec<isize> = targets.iter().map(|t| t.raw).collect();
         lock(&self.shared).pending.extend(&hs);
         if !self.send(Cmd::Minimize { items, already, via, since }, screen) {
             lock(&self.shared).pending.retain(|p| !hs.contains(p));
             if !already {
-                for h in hs {
-                    winops::minimize(hwnd_from_isize(h));
-                }
+                for target in targets { target.minimize(); }
             }
         }
     }
@@ -1227,7 +1322,8 @@ impl Scale {
     pub fn restore(&mut self, it: Item, activate: bool, screen: (i32, i32), since: Instant) -> bool {
         let h = hwnd_to_isize(it.hwnd);
         lock(&self.shared).pending.push(h);
-        if self.send(Cmd::Restore { it, activate, since }, screen) {
+        let activate_from = activate.then(|| hwnd_to_isize(unsafe { GetForegroundWindow() }));
+        if self.send(Cmd::Restore { it, activate_from, since }, screen) {
             return true;
         }
         lock(&self.shared).pending.retain(|&p| p != h);
@@ -1289,10 +1385,8 @@ impl Scale {
     }
 
     /// `WM_APP_SCALE` on the UI thread: a restore has played.
-    pub fn on_message(&self, wp: WPARAM) {
-        let h = hwnd_from_isize(wp.0 as isize);
-        if unsafe { IsWindow(Some(h)) }.as_bool() {
-            winops::activate(h);
-        }
+    pub fn on_message(&self) {
+        let requests = std::mem::take(&mut lock(&self.shared).bring_forward);
+        for (target, from) in requests { target.restore(Some(from)); }
     }
 }

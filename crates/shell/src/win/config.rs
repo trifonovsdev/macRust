@@ -53,7 +53,7 @@ pub struct Settings {
     /// Optional brief launch confirmation in the Dock.
     pub launch_bounce: bool,
     pub window_opening: bool,
-    /// "scale" or "genie" ("Minimise windows using").
+    /// Legacy setting token, retained so an older build can still read it.
     pub minimize_effect: String,
     /// Folders open in macRust's own file manager; false hands them to
     /// Windows Explorer.
@@ -171,7 +171,7 @@ pub fn save_settings(s: &Settings) {
          icon_size = {}\nmagnified_size = {}\nmagnification = {}\nhide_taskbar = {}\nreserve_dock_space = {}\n\
          # auto | light | dark\nappearance = {}\ntray_icons = {}\nbanners = {}\nauto_update = {}\n\
          # one brief launch hop; animate Finder's own windows\nanimate_opening = {}\nwindow_opening = {}\n\
-         # minimize windows using: scale | genie\nminimize_effect = {}\n\
+         # legacy minimize_effect token; Dock uses adaptive per-window motion\nminimize_effect = {}\n\
          # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n",
         SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
         s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" }

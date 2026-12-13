@@ -162,7 +162,10 @@ impl OwnPath {
         if reduce_motion || !(0.75..=4.0).contains(&scale) || !(8..=512).contains(&width)
             || !(1..=8192).contains(&mw) || !(1..=8192).contains(&mh)
             || [mx, my, right, bottom].into_iter().any(|c| c.abs() > (1 << 20))
-            || w < 64 || h < 64 || w * h > 2_600_000
+            // This is a CPU warp and per-pixel layered upload. Keep it in
+            // the range where it can meet a presentation deadline rather
+            // than trying to animate a maximized 4K or high-DPI window.
+            || w < 64 || h < 64 || w * h > 1_260_000
             || x < mx || x + w > right || y < my || y + h > clip || clip > bottom
             || ax - width / 2 < mx || ax + half > right
             || !(bottom - dock_zone..bottom).contains(&ay) || clip < bottom - dock_zone
@@ -174,7 +177,7 @@ impl OwnPath {
         let left = (x.min(ax - half) - margin).max(mx);
         let right = ((x + w).max(ax + half) + margin).min(right);
         let top = (y - margin).max(my);
-        if (right - left) * (clip - top) > 4_500_000 {
+        if (right - left) * (clip - top) > 2_400_000 {
             return None;
         }
         let surface = WinRect { x: left.try_into().ok()?, y: top.try_into().ok()?, w: (right - left) as i32, h: (clip - top) as i32 };
@@ -193,6 +196,10 @@ impl OwnPath {
         self.surface
     }
 
+    pub fn window_size(self) -> (usize, usize) {
+        (self.path.win.w as usize, self.path.win.h as usize)
+    }
+
     pub fn frame(self, phase: f32) -> Frame {
         let p = phase.clamp(0.0, 1.0);
         Frame {
@@ -208,11 +215,48 @@ impl OwnPath {
     pub fn draw(self, src: &Snapshot, phase: f32, dst: &mut Dst) -> Bounds {
         let f = self.frame(phase);
         if !visible(&self.path, &f) { return Bounds::default() }
-        draw_inner(src, &self.path, &f, dst, true)
+        draw_inner::<false>(src, &self.path, &f, dst, true)
+    }
+
+    /// Renders the next frame in a transparent overlay. The buffer must
+    /// start at zero on its first use, then `previous` is exactly the last
+    /// result. No other writer may draw into this buffer. Every write is
+    /// either a shadow, a window pixel or edge coverage, never both.
+    pub fn draw_layer(self, src: &Snapshot, phase: f32, dst: &mut Dst, previous: Bounds) -> Bounds {
+        clear(dst, previous);
+        let f = self.frame(phase);
+        if !visible(&self.path, &f) { return Bounds::default() }
+        draw_inner::<true>(src, &self.path, &f, dst, true)
     }
 }
 
 pub const OWN_DURATION: Duration = Duration::from_millis(350);
+
+/// Use a whole number of compositor refreshes per raster, at most 75 updates
+/// per second. E.g. 120 Hz → 60 and 144 Hz → 72, not alternating vblanks.
+pub fn own_frame_interval(hz: f64) -> Duration {
+    let hz = if (24.0..=360.0).contains(&hz) { hz } else { 60.0 };
+    Duration::from_secs_f64((hz / 75.0).ceil() / hz)
+}
+
+/// A missed frame can be a one-off scheduler delay. Repeated pressure means
+/// show the real window now rather than playing the remainder in slow bursts.
+pub struct OwnBudget {
+    interval: Duration,
+    pressure: u8,
+}
+
+impl OwnBudget {
+    pub fn new(interval: Duration) -> Self {
+        Self { interval, pressure: 0 }
+    }
+
+    pub fn observe(&mut self, gap: Duration, work: Duration) -> bool {
+        let late = gap > self.interval.mul_f32(2.25) || work > self.interval.mul_f32(0.90);
+        self.pressure = if late { self.pressure.saturating_add(1) } else { self.pressure.saturating_sub(1) };
+        self.pressure < 2
+    }
+}
 
 /// A monotonic, time-based playhead. Reversing from the last *presented*
 /// phase preserves geometry even when the renderer missed one or more ticks.
@@ -264,6 +308,25 @@ impl Snapshot {
         assert_eq!(px.len(), w * h * 4, "snapshot size");
         let opaque = px.chunks_exact(w.max(1) * 4).map(|r| r.chunks_exact(4).all(|p| p[3] == 255)).collect();
         Snapshot { w, h, levels: vec![(w, px)], opaque }
+    }
+
+    /// Finder's client pixels never carry transparency until we cut their
+    /// corners. Pack the BGRA and classify the few affected rows without a
+    /// second full-size alpha scan on the click-to-first-frame path.
+    pub fn from_finder_bgra(pixels: &[u32], w: usize, h: usize, radius: f32) -> Self {
+        assert_eq!(pixels.len(), w * h, "Finder snapshot size");
+        let mut px: Vec<_> = pixels.iter().flat_map(|&p| (p | 0xff00_0000).to_le_bytes()).collect();
+        round_corners(&mut px, w, h, radius);
+        let ri = radius.ceil() as usize;
+        let mut opaque = vec![true; h];
+        if radius > 0.0 && ri.saturating_mul(2) <= w.min(h) {
+            for y in (0..ri).chain(h - ri..h) {
+                let row = &px[y * w * 4..(y + 1) * w * 4];
+                opaque[y] = row[..ri * 4].chunks_exact(4)
+                    .chain(row[(w - ri) * 4..].chunks_exact(4)).all(|c| c[3] == 255);
+            }
+        }
+        Self { w, h, levels: vec![(w, px)], opaque }
     }
 
     pub fn has_levels(&self) -> bool {
@@ -470,7 +533,11 @@ impl ShadowLut {
 
 /// Darkens a premultiplied pixel by `a`/255 of black.
 #[inline]
-fn darken(px: &mut [u8], a: u8) {
+fn darken<const CLEAR: bool>(px: &mut [u8], a: u8) {
+    if CLEAR {
+        px.copy_from_slice(&[0, 0, 0, a]);
+        return;
+    }
     if a == 0 {
         return;
     }
@@ -485,10 +552,10 @@ fn darken(px: &mut [u8], a: u8) {
 /// returns the pixels it touched. Rows at and below `p.clip` are left out.
 /// Large windows are drawn in row bands on up to four threads.
 pub fn draw(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst) -> Bounds {
-    draw_inner(src, p, f, dst, false)
+    draw_inner::<false>(src, p, f, dst, false)
 }
 
-fn draw_inner(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst, round_shadow: bool) -> Bounds {
+fn draw_inner<const CLEAR: bool>(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst, round_shadow: bool) -> Bounds {
     if src.w == 0 || src.h == 0 || p.win.w < 1.0 || p.win.h < 1.0 {
         return Bounds::default();
     }
@@ -522,7 +589,7 @@ fn draw_inner(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst, round_shadow: 
     // workers per frame adds scheduler jitter in exchange for throughput.
     let threads = if !round_shadow && area > 250_000.0 { workers() } else { 1 };
     if threads <= 1 {
-        return pass.rows(rows, y0);
+        return pass.rows::<CLEAR>(rows, y0);
     }
     let band = ((y1 - y0) as usize).div_ceil(threads);
     std::thread::scope(|sc| {
@@ -530,7 +597,7 @@ fn draw_inner(src: &Snapshot, p: &Path, f: &Frame, dst: &mut Dst, round_shadow: 
         let jobs: Vec<_> = rows
             .chunks_mut(band * dst.w * 4)
             .enumerate()
-            .map(|(i, chunk)| sc.spawn(move || pass.rows(chunk, y0 + (i * band) as i32)))
+            .map(|(i, chunk)| sc.spawn(move || pass.rows::<CLEAR>(chunk, y0 + (i * band) as i32)))
             .collect();
         jobs.into_iter().fold(Bounds::default(), |b, j| b.union(j.join().unwrap_or_default()))
     })
@@ -558,7 +625,7 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     /// Draws the rows in `buf`, which starts at buffer row `first`.
-    fn rows(&self, buf: &mut [u8], first: i32) -> Bounds {
+    fn rows<const CLEAR: bool>(&self, buf: &mut [u8], first: i32) -> Bounds {
         let (p, f, src) = (self.p, self.f, self.src);
         let mut out = Bounds::default();
         let ox = self.dst_x as f32;
@@ -577,7 +644,7 @@ impl Pass<'_> {
                 if a > 0 {
                     let (x0, x1) = ((xl.floor() as i32).max(0), (xr.ceil() as i32).min(dw));
                     for x in x0..x1 {
-                        darken(&mut row[x as usize * 4..x as usize * 4 + 4], a);
+                        darken::<CLEAR>(&mut row[x as usize * 4..x as usize * 4 + 4], a);
                     }
                     out.add(x0, x1, yy);
                     if self.round_shadow {
@@ -589,7 +656,7 @@ impl Pass<'_> {
                         for x in (left..x0.min(dw)).chain(x1.max(0)..right) {
                             let xc = x as f32 + 0.5;
                             let dx = (xl - xc).max(xc - xr).max(0.0);
-                            darken(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at((dx * dx + d * d).sqrt()));
+                            darken::<CLEAR>(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at((dx * dx + d * d).sqrt()));
                         }
                         out.add(left, right, yy);
                     }
@@ -599,19 +666,19 @@ impl Pass<'_> {
             if self.shadow {
                 let (a0, a1) = (((xl - self.reach).floor() as i32).max(0), (xl.floor() as i32).min(dw));
                 for x in a0..a1 {
-                    darken(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at(xl - (x as f32 + 0.5)));
+                    darken::<CLEAR>(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at(xl - (x as f32 + 0.5)));
                 }
                 out.add(a0, a1, yy);
                 let (b0, b1) = ((xr.ceil() as i32).max(0), ((xr + self.reach).ceil() as i32).min(dw));
                 for x in b0..b1 {
-                    darken(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at(x as f32 + 0.5 - xr));
+                    darken::<CLEAR>(&mut row[x as usize * 4..x as usize * 4 + 4], self.lut.at(x as f32 + 0.5 - xr));
                 }
                 out.add(b0, b1, yy);
             }
             let sr = (((yc - f.top) * src_step_y) as usize).min(src.h - 1);
             let (x0, x1) = ((xl.floor() as i32).max(0), (xr.ceil() as i32).min(dw));
             out.add(x0, x1, yy);
-            resample_row(src, sr, xl, xr, row, x0, x1);
+            resample_row::<CLEAR>(src, sr, xl, xr, row, x0, x1);
         }
         out
     }
@@ -619,7 +686,7 @@ impl Pass<'_> {
 
 /// Stretches source row `sr` onto [l, r) of a destination row: linear taps
 /// on the mip level that is at most 2x squeezed, anti-aliased edges.
-fn resample_row(src: &Snapshot, sr: usize, l: f32, r: f32, row: &mut [u8], x0: i32, x1: i32) {
+fn resample_row<const CLEAR: bool>(src: &Snapshot, sr: usize, l: f32, r: f32, row: &mut [u8], x0: i32, x1: i32) {
     let width = r - l;
     if width <= 0.0 || x1 <= x0 {
         return;
@@ -637,11 +704,11 @@ fn resample_row(src: &Snapshot, sr: usize, l: f32, r: f32, row: &mut [u8], x0: i
             return;
         }
         let (s, d) = (&line[(a - off) * 4..(b - off) * 4], &mut row[a * 4..b * 4]);
-        if opaque {
+        if opaque || CLEAR {
             d.copy_from_slice(s);
         } else {
             for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-                over(d, s, 256);
+                over::<CLEAR>(d, s, 256);
             }
         }
         return;
@@ -666,7 +733,7 @@ fn resample_row(src: &Snapshot, sr: usize, l: f32, r: f32, row: &mut [u8], x0: i
         let xf = x as f32;
         let cov = (xf + 1.0).min(r) - xf.max(l);
         if cov > 0.0 {
-            over(&mut row[x as usize * 4..x as usize * 4 + 4], &tap(start(x)), (cov.min(1.0) * 256.0) as u32);
+            over::<CLEAR>(&mut row[x as usize * 4..x as usize * 4 + 4], &tap(start(x)), (cov.min(1.0) * 256.0) as u32);
         }
     }
     if i1 <= i0 {
@@ -687,10 +754,10 @@ fn resample_row(src: &Snapshot, sr: usize, l: f32, r: f32, row: &mut [u8], x0: i
     let (fast, tail) = rest.split_at_mut((f1 - f0) as usize * 4);
     let slow = |d: &mut [u8], u: i64| {
         let c = tap(u);
-        if c[3] == 255 {
+        if CLEAR || c[3] == 255 {
             d.copy_from_slice(&c);
         } else {
-            over(d, &c, 256);
+            over::<CLEAR>(d, &c, 256);
         }
     };
     for (k, d) in head.chunks_exact_mut(4).enumerate() {
@@ -717,7 +784,13 @@ fn resample_row(src: &Snapshot, sr: usize, l: f32, r: f32, row: &mut [u8], x0: i
 
 /// Source-over of a premultiplied pixel with coverage `cov`/256.
 #[inline]
-fn over(d: &mut [u8], c: &[u8], cov: u32) {
+fn over<const CLEAR: bool>(d: &mut [u8], c: &[u8], cov: u32) {
+    if CLEAR {
+        for (d, &c) in d.iter_mut().zip(c) {
+            *d = ((u32::from(c) * cov) >> 8) as u8;
+        }
+        return;
+    }
     let ca = (c[3] as u32 * cov) >> 8;
     let keep = 255 - ca;
     for k in 0..4 {
@@ -729,7 +802,7 @@ fn over(d: &mut [u8], c: &[u8], cov: u32) {
 /// the capture of a rounded window holds the desktop in its corners.
 pub fn round_corners(px: &mut [u8], w: usize, h: usize, r: f32) {
     let ri = r.ceil() as usize;
-    if r <= 0.0 || ri * 2 > w || ri * 2 > h {
+    if r <= 0.0 || !r.is_finite() || ri.saturating_mul(2) > w.min(h) {
         return;
     }
     for y in 0..ri {
@@ -823,6 +896,38 @@ mod tests {
     }
 
     #[test]
+    fn fast_owned_snapshot_and_overlay_match_the_reference_byte_for_byte() {
+        let (_, monitor, a) = owned();
+        let path = OwnPath::new(
+            WinRect { x: -720, y: 500, w: 151, h: 117 }, monitor, a, 1.25, false
+        ).unwrap();
+        let (w, h) = path.window_size();
+        let source: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | ((i as u32 * 173) % 0x00ff_ffff)).collect();
+        let mut reference: Vec<_> = source.iter().flat_map(|p| p.to_le_bytes()).collect();
+        round_corners(&mut reference, w, h, 12.5);
+        let mut reference = Snapshot::new(reference, w, h);
+        reference.build_levels_owned();
+        let mut fast = Snapshot::from_finder_bgra(&source, w, h, 12.5);
+        fast.build_levels_owned();
+        assert_eq!(fast.levels, reference.levels);
+        assert_eq!(fast.opaque, reference.opaque);
+        let r = path.surface();
+        let (dw, dh) = (r.w as usize, r.h as usize);
+        let (mut a, mut b) = (vec![0; dw * dh * 4], vec![0; dw * dh * 4]);
+        let mut slow_out = Dst { px: &mut a, w: dw, h: dh, x: r.x, y: r.y };
+        let mut fast_out = Dst { px: &mut b, w: dw, h: dh, x: r.x, y: r.y };
+        let (mut prev_slow, mut prev_fast) = (Bounds::default(), Bounds::default());
+        for phase in (0..=40).chain((0..=40).rev()).map(|p| p as f32 / 40.0) {
+            clear(&mut slow_out, prev_slow);
+            prev_slow = path.draw(&reference, phase, &mut slow_out);
+            prev_fast = path.draw_layer(&fast, phase, &mut fast_out, prev_fast);
+            assert_eq!(prev_slow, prev_fast, "bounds at phase {phase:.3}");
+            let mismatch = slow_out.px.iter().zip(fast_out.px.iter()).position(|(l, r)| l != r);
+            assert!(mismatch.is_none(), "pixel mismatch at phase {phase:.3} in byte {mismatch:?}");
+        }
+    }
+
+    #[test]
     fn own_genie_clock_reverses_the_same_frames_without_a_jump() {
         let now = Instant::now();
         let forward = OwnClock::new(now, Dir::Minimize);
@@ -853,6 +958,20 @@ mod tests {
         parallel.build_levels_with(4);
         assert_eq!(serial.levels, parallel.levels);
         assert_eq!(&serial.levels[1].1[(w.div_ceil(2) - 1) * 4..w.div_ceil(2) * 4], &serial.pixels()[(w - 1) * 4..w * 4]);
+    }
+
+    #[test]
+    fn owned_pacing_is_a_divisor_of_display_refresh_and_degrades_under_load() {
+        for (monitor_hz, result_hz) in [(59.94, 59.94), (60.0, 60.0), (120.0, 60.0), (144.0, 72.0), (165.0, 55.0), (f64::NAN, 60.0)] {
+            assert!((1.0 / own_frame_interval(monitor_hz).as_secs_f64() - result_hz).abs() < 0.001);
+        }
+        let ms = Duration::from_millis;
+        let mut b = OwnBudget::new(own_frame_interval(60.0));
+        assert!(b.observe(ms(16), ms(3)));
+        assert!(b.observe(ms(47), ms(6))); // a single skipped frame is not fatal
+        assert!(b.observe(ms(17), ms(4))); // recover
+        assert!(b.observe(ms(19), ms(17)));
+        assert!(!b.observe(ms(19), ms(17)));
     }
 
     #[test]
@@ -1037,7 +1156,7 @@ mod tests {
         let mut snap = Snapshot::new(line, 1000, 1);
         snap.build_levels();
         let mut row = vec![0u8; 100 * 4];
-        resample_row(&snap, 0, 10.0, 60.0, &mut row, 10, 60);
+        resample_row::<false>(&snap, 0, 10.0, 60.0, &mut row, 10, 60);
         for x in 10..60 {
             assert!((row[x * 4] as i32 - 128).abs() <= 2, "x {x}: {}", row[x * 4]);
             assert_eq!(row[x * 4 + 3], 255);

@@ -1,0 +1,44 @@
+name: Finder pacing check (no publication)
+
+on:
+  push:
+    branches: [release-check/finder-pacing-082]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo build --locked --release -p macrust
+      - name: Set up the disposable Finder-only test
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'finder-pacing-preview'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item -LiteralPath target/release/macrust.exe -Destination $dir
+          $exe = Join-Path $dir 'macrust.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  macrust.exe" | Set-Content -Encoding ascii -LiteralPath "$exe.sha256"
+          $fixture = Join-Path $env:RUNNER_TEMP 'macrust-upgrade-fixture.exe'
+          rustc --edition 2024 -o $fixture scripts/windows-update-fixture.rs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows fixture did not compile' }
+          "MACRUST_CI_CANDIDATE=$exe" >> $env:GITHUB_ENV
+          "MACRUST_CI_FIXTURE=$fixture" >> $env:GITHUB_ENV
+      - name: Check actual Finder paint and safe shutdown
+        run: cargo test --locked -p macrust windows_release_candidate -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: finder-pacing-preview-not-a-release
+          path: ${{ runner.temp }}/finder-pacing-preview
+          if-no-files-found: error
+          retention-days: 5

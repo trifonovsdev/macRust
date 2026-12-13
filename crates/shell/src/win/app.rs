@@ -517,8 +517,11 @@ impl App {
         let taskbar_msg = unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
 
         let cfg = DockConfig { icon: settings.icon_size, magnified: settings.magnified, magnify: settings.magnify };
-        let use_scale = settings.minimize_effect != "genie";
-        let genie = Genie::new(dock_s.hwnd, extras.capture.is_some(), !use_scale);
+        // Only our Finder owns the warped surface. The supported route
+        // for other applications is the DWM thumbnail, not capture and
+        // global suppression. Keep the old config token readable.
+        let use_scale = true;
+        let genie = Genie::new(dock_s.hwnd, extras.capture.is_some(), false);
         let scale = Scale::new(dock_s.hwnd, bar_s.hwnd, use_scale);
         let mut app = Self {
             ctx,
@@ -1146,6 +1149,12 @@ impl App {
     // Scale effect (scale.rs)
 
     fn scale_path(&self, key: &str, win: WinRect) -> Option<ScalePath> {
+        if win.x < 0 || win.y < self.bar.height_px()
+            || win.x.saturating_add(win.w) > self.screen.w
+            || win.y.saturating_add(win.h) > self.screen.h
+        {
+            return None;
+        }
         let g = Self::genie_path(&self.dock, &self.screen, self.fullscreen, key, win)?;
         let r = |r: GenieRect| ScaleRect { x: r.x, y: r.y, w: r.w, h: r.h };
         Some(ScalePath { win: r(g.win), icon: r(g.icon) })
@@ -1153,6 +1162,9 @@ impl App {
 
     /// `h` and where it goes; None when the effect cannot play (see `genie_path`).
     fn scale_item(&self, key: &str, h: HWND) -> Option<scale::Item> {
+        if super::files::owns_window(h) {
+            return None;
+        }
         let (frame, borders) = if winops::is_minimized(h) {
             let b = self.genie.borders_of(h);
             (winops::restore_frame(h, b)?.0, b)
@@ -1160,15 +1172,16 @@ impl App {
             (winops::frame_rect(h)?, Some(winops::borders(h)))
         };
         let path = self.scale_path(key, frame)?;
-        Some(scale::Item { hwnd: h, path, borders })
+        scale::Item::new(h, path, borders)
     }
 
     /// `already`: Windows has minimized them (the minimize event).
     fn scale_minimize(&mut self, key: &str, windows: &[HWND], already: bool, via: &'static str) {
         let since = Instant::now();
+        let eligible = self.scale.enabled && scale::dock_animation_allowed();
         let mut items = Vec::new();
         for &h in windows {
-            match if self.scale.enabled { self.scale_item(key, h) } else { None } {
+            match if eligible { self.scale_item(key, h) } else { None } {
                 Some(it) => items.push(it),
                 None if !already => winops::minimize(h),
                 None => trace(format!("scale minimize via {via}: no path to the Dock icon, skipped")),
@@ -1181,10 +1194,11 @@ impl App {
     fn scale_restore(&mut self, key: &str, windows: &[HWND]) {
         let since = Instant::now();
         let screen = (self.screen.w, self.screen.h);
+        let eligible = self.scale.enabled && scale::dock_animation_allowed();
         // The one to activate goes last, so it ends up in front.
         for (i, &h) in windows.iter().enumerate().rev() {
             let activate = i == 0;
-            let item = if self.scale.enabled && winops::is_minimized(h) { self.scale_item(key, h) } else { None };
+            let item = if eligible && winops::is_minimized(h) { self.scale_item(key, h) } else { None };
             if !item.is_some_and(|it| self.scale.restore(it, activate, screen, since)) {
                 if activate {
                     winops::activate(h);
@@ -2370,7 +2384,7 @@ impl App {
             WM_APP_MINIMIZE => {
                 self.minimize_event(HWND(wp.0 as *mut _), lp.0 & 1 != 0, (lp.0 >> 1) as u32);
             }
-            scale::WM_APP_SCALE => self.scale.on_message(wp),
+            scale::WM_APP_SCALE => self.scale.on_message(),
             WM_APP_PRESS => self.press(wp.0 as isize as i32, lp.0 as i32),
             WM_APP_RELEASE => return Some(LRESULT(self.release(wp.0 as isize as i32, lp.0 as i32) as isize)),
             WM_APP_TASKBAR => {
