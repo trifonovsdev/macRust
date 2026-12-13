@@ -1,0 +1,61 @@
+name: macRust external Genie native fixture
+
+on:
+  push:
+    branches: [qa/macrust-external-genie]
+
+permissions:
+  contents: read
+
+jobs:
+  native-fixture:
+    if: github.repository == 'trifonovsdev/macRust' && github.ref == 'refs/heads/qa/macrust-external-genie'
+    name: Synthetic DWM pixels (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the exact candidate and disposable runner
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'The DWM fixture requires disposable GitHub-hosted Windows x64.'
+          }
+          $candidate = 'ed24223410641d973637c6998202117179ba0c0a'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Wrong checkout SHA.' }
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -cne $candidate) { throw 'Wrong source candidate.' }
+          $changes = @(git diff --name-only $candidate HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 1 -or
+              $changes[0] -cne '.github/workflows/external-genie-native.yml') {
+            throw 'The QA commit must change only this workflow.'
+          }
+          $dirty = @(git status --porcelain)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Checkout is dirty.' }
+          "QA checkout: $head" >> $env:GITHUB_STEP_SUMMARY
+          "Exact source candidate: $candidate" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run the one Windows DWM visual fixture
+        run: |
+          $rust = '1.97.1-x86_64-pc-windows-msvc'
+          rustup toolchain install $rust --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned x64 Rust toolchain unavailable.' }
+          $test = 'win::scale::fixture::native_dwm_strip_pixels_survive_minimize'
+          $testLog = @(& cargo "+$rust" test --locked -p macrust --bin macrust `
+            --target x86_64-pc-windows-msvc $test -- --exact --ignored --nocapture --test-threads=1 2>&1)
+          $testExit = $LASTEXITCODE
+          $testLog | ForEach-Object { Write-Host $_ }
+          if ($testExit -ne 0) { throw "DWM fixture failed ($testExit)." }
+          if (($testLog -join "`n") -notmatch 'Actual DWM pixels matched the separate synthetic source') {
+            throw 'The visual fixture did not run to its pixel-verification checkpoint.'
+          }
+          'Synthetic DWM pixel comparisons and resource cleanup completed.' >> $env:GITHUB_STEP_SUMMARY
