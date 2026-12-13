@@ -179,6 +179,26 @@ pub fn save_settings(s: &Settings) {
     let _ = std::fs::write(settings_path(), text);
 }
 
+/// Only this preference is written by the Dock motion menu. Do not rewrite
+/// a user's existing settings.txt or Windows animation settings.
+pub fn load_dock_motion() -> macrust_ui::dock_motion::Preference {
+    read_text(&data_dir().join("dock-window-motion.txt"))
+        .and_then(Result::ok)
+        .map_or_else(Default::default, |s| macrust_ui::dock_motion::Preference::from_text(&s))
+}
+
+pub fn save_dock_motion(preference: macrust_ui::dock_motion::Preference) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = data_dir().join("dock-window-motion.txt");
+    let staged = path.with_extension(format!("{}.part", std::process::id()));
+    let mut file = std::fs::File::create_new(&staged)?;
+    let saved = file.write_all(preference.as_text().as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let result = saved.and_then(|_| std::fs::rename(&staged, path));
+    if result.is_err() { let _ = std::fs::remove_file(staged); }
+    result
+}
+
 /// `None` when the file does not exist yet (first run).
 pub fn load_pins() -> Option<Vec<Pin>> {
     let text = match read_text(&dock_path())? {

@@ -4,6 +4,8 @@
 
 pub mod anim;
 pub mod dock;
+pub mod dock_motion;
+pub mod dock_warp;
 pub mod extras;
 pub mod files;
 pub mod genie;

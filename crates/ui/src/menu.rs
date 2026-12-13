@@ -15,11 +15,16 @@ pub struct MenuEntry {
     pub enabled: bool,
     pub checked: bool,
     pub separator: bool,
+    /// Readable status text, not a control the pointer or keyboard can pick.
+    informational: bool,
 }
 
 impl MenuEntry {
     pub fn item(label: impl Into<String>, tag: u32) -> Self {
-        Self { label: label.into(), shortcut: String::new(), tag, enabled: true, checked: false, separator: false }
+        Self { label: label.into(), shortcut: String::new(), tag, enabled: true, checked: false, separator: false, informational: false }
+    }
+    pub fn note(label: impl Into<String>) -> Self {
+        Self { informational: true, enabled: false, ..Self::item(label, 0) }
     }
     pub fn sep() -> Self {
         Self { separator: true, enabled: false, ..Self::item("", 0) }
@@ -315,7 +320,7 @@ impl PopupMenu {
             }
             let color = if lit {
                 rgba(255, 255, 255, 1.0)
-            } else if e.enabled {
+            } else if e.enabled || e.informational {
                 text_color(dark)
             } else {
                 disabled(dark)
@@ -343,6 +348,18 @@ impl PopupMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_note_is_not_a_pointer_or_keyboard_target() {
+        let ctx = Ctx::new(crate::text::Text::bundled(), crate::theme::Theme { dark: true }, &crate::strings::Strings::EN);
+        let mut m = PopupMenu::new(vec![MenuEntry::note("Status"), MenuEntry::item("Setting", 1)], 0, 1.0, &ctx);
+        let (x, y) = m.body_offset();
+        assert!(!m.mouse_up(x as f32 + 10.0, y as f32 + VPAD + 10.0));
+        m.key(Key::Down);
+        m.key(Key::Enter);
+        m.update(FLASH * 2.0);
+        assert_eq!(m.events, vec![MenuEvent::Pick(1)]);
+    }
 
     #[test]
     fn opens_at_once_and_fades_out_briefly() {

@@ -55,36 +55,42 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use macrust_ui::WinRect;
+use macrust_ui::dock_motion::{Effect, Preference, Route, Trigger};
+use macrust_ui::dock_warp::{self, Edges, Warp};
 use macrust_ui::scale::{self, Crop, Dir, Pacing, Path, Rect};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TIMING_INFO, DWM_TNP_OPACITY,
+    DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TIMING_INFO, DWM_TNP_OPACITY,
     DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
-    DwmFlush, DwmGetCompositionTimingInfo, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmFlush, DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmSetWindowAttribute, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    CreateSolidBrush, GetDC, GetMonitorInfoW, GetPixel, ReleaseDC, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
     RDW_ERASE, RDW_ERASENOW, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenIsAppContainer, TokenUIAccess};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread, INFINITE, SetEvent,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread, INFINITE, SetEvent,
     SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA,
     LWA_COLORKEY, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
     RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOWPLACEMENT, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -98,6 +104,10 @@ pub const WM_APP_SCALE: u32 = WM_APP + 19;
 /// More windows than this at once (Win+M) minimize without it.
 const MAX_RUNS: usize = 8;
 const REMEMBERED_FRAMES: usize = 64;
+const WARP_SETUP_LIMIT: Duration = Duration::from_millis(32);
+const WARP_PASSIVE_WAIT: Duration = Duration::from_millis(55);
+const WARP_SOURCE_TTL: Duration = Duration::from_secs(60);
+const WARP_READY_LIMIT: usize = 8;
 /// A thumbnail shown over a window waits this long for the window to minimize.
 const WAIT_S: f32 = 0.4;
 /// Restore: frames the window must be seen shown before its thumbnail goes.
@@ -116,20 +126,25 @@ const FIRE_WAIT: Duration = Duration::from_millis(50);
 /// winnt.h TIMER_ALL_ACCESS.
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 
-pub(super) fn dock_animation_allowed() -> bool {
-    macrust_ui::launch::dock_thumbnail_allowed(super::system::animation_effects_enabled(), genie::spi_min_animate())
+pub(super) fn direct_trigger(via: &str) -> Trigger {
+    match via {
+        "dock" => Trigger::Dock,
+        "menu" => Trigger::MacRustMenu,
+        _ => Trigger::Other,
+    }
 }
 
-pub(super) fn dock_native_reason() -> &'static str {
-    if !super::system::animation_effects_enabled() {
-        "general motion off"
-    } else {
-        match genie::spi_min_animate() {
-            Some(true) => "the application's native minimize animation is enabled",
-            None => "Windows did not report its minimize animation policy",
-            Some(false) => "no usable owned thumbnail path",
-        }
-    }
+fn route(trigger: Trigger, preference: Preference, renderer_ready: bool) -> Route {
+    Route::choose(trigger, preference, super::system::animation_effects_enabled(),
+        genie::spi_min_animate(), renderer_ready)
+}
+
+pub(super) fn dock_animation_allowed() -> bool {
+    route(Trigger::Dock, Preference::default(), true).uses_effect()
+}
+
+fn preference(setting: &AtomicU8) -> Preference {
+    Preference::decode(setting.load(Ordering::Acquire))
 }
 
 /// The smoke test supplies a known window of its own separate Finder child.
@@ -399,7 +414,7 @@ impl Clock {
 
 /// Revalidate a tracked window before using a queued item or handoff, even
 /// if the original app quit while the compositor thread was working.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
     raw: isize,
     pid: u32,
@@ -497,12 +512,13 @@ pub struct Item {
     hwnd: HWND,
     record: DockFrame,
     path: Path,
+    clip: i32,
 }
 
 impl Item {
-    pub(super) fn new(record: DockFrame, path: Path) -> Option<Self> {
+    pub(super) fn new(record: DockFrame, path: Path, clip: i32) -> Option<Self> {
         let hwnd = record.target.current()?;
-        Some(Self { hwnd, record, path })
+        Some(Self { hwnd, record, path, clip })
     }
 }
 
@@ -516,6 +532,129 @@ impl Drop for Thumb {
         }
     }
 }
+
+fn foreground_is(hwnd: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.is_invalid() && unsafe { GetAncestor(fg, GA_ROOT) } == hwnd
+}
+
+pub(super) fn early_win_event(hwnd: HWND, event: u32) -> bool {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        GetLastInputInfo(&mut last).as_bool()
+            && !winops::is_minimized(hwnd)
+            && dock_warp::early_foreground(event, GetTickCount(), last.dwTime, foreground_is(hwnd))
+    }
+}
+
+fn protection_clear(hwnd: HWND) -> bool {
+    unsafe {
+        let mut affinity = u32::MAX;
+        let mut cloaked = u32::MAX;
+        GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity == 0
+            && DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok()
+            && cloaked == 0
+    }
+}
+
+/// Read-only checks. An unreadable protection state or restricted process
+/// is ineligible; we never request broader rights or change its attributes.
+fn source_allowed(hwnd: HWND, target: Target) -> bool {
+    if target.current() != Some(hwnd) || !super::tracker::is_app_window(hwnd) || !protection_clear(hwnd) {
+        return false;
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid) else { return false };
+        let process = Handle(process);
+        let mut token = HANDLE::default();
+        if OpenProcessToken(process.0, TOKEN_QUERY, &mut token).is_err() { return false; }
+        let token = Handle(token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0u32;
+        let flag_off = |kind| {
+            let mut value = u32::MAX;
+            let mut received = 0u32;
+            GetTokenInformation(token.0, kind, Some((&mut value as *mut u32).cast()), 4, &mut received).is_ok()
+                && received == 4 && value == 0
+        };
+        GetTokenInformation(token.0, TokenElevation, Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32, &mut size).is_ok()
+            && size == size_of::<TOKEN_ELEVATION>() as u32 && elevation.TokenIsElevated == 0
+            && flag_off(TokenIsAppContainer) && flag_off(TokenUIAccess)
+    }
+}
+
+fn edges(r: RECT) -> Edges { Edges { l:r.left, t:r.top, r:r.right, b:r.bottom } }
+fn win_rect(r: Edges) -> RECT { RECT {left:r.l, top:r.t, right:r.r, bottom:r.b} }
+
+/// Nine ephemeral visual sentinels. On a user-driven minimize, compare the
+/// pixels of the currently foreground, unobscured source with the same
+/// positions of our first full cover after the window becomes iconic. No
+/// image buffer, disk file or log holds the colours. A flat/invalid source
+/// or a substituted/empty compositor frame aborts the effect.
+struct Signature {
+    points: [POINT; 9],
+    colours: [u32; 9],
+}
+
+impl Signature {
+    fn read(points: &[POINT; 9], target: Option<HWND>) -> Option<[u32; 9]> {
+        Self::read_where(points, |p| target.is_none_or(|h|
+            unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) } == h))
+    }
+
+    fn read_where(points: &[POINT; 9], allowed: impl Fn(POINT) -> bool) -> Option<[u32; 9]> {
+        let dc = unsafe { GetDC(None) };
+        if dc.is_invalid() { return None; }
+        let measured = (|| {
+            let mut out = [0u32; 9];
+            for (p, colour) in points.iter().zip(&mut out) {
+                if !allowed(*p) { return None; }
+                let c = unsafe { GetPixel(dc, p.x, p.y) }.0;
+                if c > 0x00ff_ffff { return None; }
+                *colour = c;
+            }
+            Some(out)
+        })();
+        unsafe { let _ = ReleaseDC(None, dc); }
+        measured
+    }
+
+    fn from_visible(hwnd: HWND, window: Rect) -> Option<Self> {
+        if !foreground_is(hwnd) || winops::is_minimized(hwnd) { return None; }
+        let (l,t,r,b) = window.edges();
+        let points = std::array::from_fn(|i| POINT {
+            x: l + (r-l) * (2*(i%3) as i32+1) / 6,
+            y: t + (b-t) * (2*(i/3) as i32+1) / 6,
+        });
+        let colours = Self::read(&points, Some(hwnd))?;
+        dock_warp::informative_samples(&colours).then_some(Self { points, colours })
+    }
+
+    fn matches_cover(self) -> bool {
+        Self::read(&self.points, None).is_some_and(|seen| dock_warp::matching_samples(self.colours, seen))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedSource {
+    target: Target,
+    stamp: Placement,
+    size: (i32,i32),
+    at: Instant,
+}
+
+struct BandCover {
+    warp: Warp,
+    thumbs: Vec<Thumb>,
+    first_signature: Option<Signature>,
+    // Direction can change only from the last submitted geometry.
+    start_phase: f32,
+    phase: f32,
+    verified: bool,
+    budget_misses: u8,
+}
+
 
 /// The shown window's size and its visible frame inside it, measured.
 fn live_layout(h: HWND) -> Option<((i32, i32), Crop)> {
@@ -533,6 +672,9 @@ struct Run {
     target: Target,
     stamp: Placement,
     thumb: Thumb,
+    bands: Option<BandCover>,
+    trigger: Trigger,
+    observed_foreground: Option<HWND>,
     dir: Dir,
     path: Path,
     /// The thumbnail source's size and the part of it that is the frame.
@@ -574,21 +716,78 @@ impl Run {
         RECT { left: c.l, top: c.t, right: self.src.0 - c.r, bottom: self.src.1 - c.b }
     }
 
-    /// Puts the thumbnail at progress `e`.
+    fn abort_cover(&mut self) {
+        self.failed = true;
+        if let Some(band) = &mut self.bands {
+            band.thumbs.clear();
+            band.first_signature = None;
+        }
+    }
+
+    fn progress(&self, elapsed: f32) -> (f32, bool) {
+        match &self.bands {
+            Some(b) => dock_warp::phase(self.dir, b.start_phase, elapsed),
+            None => (scale::progress(self.dir, elapsed), scale::finished(elapsed)),
+        }
+    }
+
+    /// The overlay owns each of the registrations. All strips are adjacent
+    /// integer rectangles at rest; no cross-process window styles are set.
     fn place(&mut self, ov: &Overlay, e: f32) {
+        if self.failed { return; }
+        let src = self.src_rect();
+        if let Some(bands) = &mut self.bands {
+            let work_at = Instant::now();
+            let slot = edges(src);
+            if !bands.warp.accepts(slot) {
+                self.abort_cover();
+                return;
+            }
+            for (i, thumb) in bands.thumbs.iter().enumerate() {
+                let part = bands.warp.strip(e, slot, i);
+                let mut dest = part.map(|s| win_rect(s.destination)).unwrap_or(RECT {right:1,bottom:1,..Default::default()});
+                if part.is_some() {
+                    dest.top -= ov.top;
+                    dest.bottom -= ov.top;
+                }
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                    rcDestination: dest,
+                    rcSource: part.map(|s| win_rect(s.source)).unwrap_or(src),
+                    opacity: 255,
+                    fVisible: (self.visible && part.is_some()).into(),
+                    fSourceClientAreaOnly: false.into(),
+                };
+                if unsafe { DwmUpdateThumbnailProperties(thumb.0, &props) }.is_err() {
+                    trace("external Genie: compositor declined a strip; discarded the cover");
+                    self.abort_cover();
+                    return;
+                }
+            }
+            bands.phase = e;
+            if work_at.elapsed() > Duration::from_millis(7) {
+                bands.budget_misses = bands.budget_misses.saturating_add(1);
+            } else {
+                bands.budget_misses = bands.budget_misses.saturating_sub(1);
+            }
+            if bands.budget_misses >= 2 {
+                trace("external Genie: strip update budget exhausted; discarded the cover");
+                self.abort_cover();
+            }
+            return;
+        }
+
         let dest = ov.dest(scale::frame(&self.path, e));
         let visible = self.visible && dest.right > dest.left && dest.bottom > dest.top;
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
             rcDestination: dest,
-            rcSource: self.src_rect(),
+            rcSource: src,
             opacity: 255,
             fVisible: visible.into(),
             fSourceClientAreaOnly: false.into(),
         };
-        if let Err(e) = unsafe { DwmUpdateThumbnailProperties(self.thumb.0, &props) }
-            && !self.failed
-        {
+        if let Err(e) = unsafe { DwmUpdateThumbnailProperties(self.thumb.0, &props) } {
             self.failed = true;
             trace(format!("scale: DwmUpdateThumbnailProperties failed ({}) via {}", hr(&e), self.via));
         }
@@ -598,11 +797,18 @@ impl Run {
     /// minimized may be kept with its shadow; a restored one is live again)
     /// so the frame shown stays the same.
     fn refresh_source(&mut self) {
-        let Ok(s) = (unsafe { DwmQueryThumbnailSourceSize(self.thumb.0) }) else { return };
+        let Ok(s) = (unsafe { DwmQueryThumbnailSourceSize(self.thumb.0) }) else {
+            if self.bands.is_some() { self.abort_cover(); }
+            return;
+        };
         let new = (s.cx, s.cy);
-        if new == self.src || s.cx <= 0 || s.cy <= 0 {
+        if new == self.src { return; }
+        if self.bands.is_some() {
+            trace("external Genie: DWM source changed after placement was measured");
+            self.abort_cover();
             return;
         }
+        if s.cx <= 0 || s.cy <= 0 { return; }
         let (old, was) = (self.src, self.crop);
         let (crop, how) = match live_layout(self.hwnd) {
             Some((size, c)) if size == new => (c, "measured on the shown window"),
@@ -664,11 +870,13 @@ fn rect_text(r: RECT) -> String {
 
 enum Cmd {
     Prepare,
+    ApplyPreference,
     Arm { it: Item, reply: SyncSender<bool> },
     Fire { h: HWND, via: &'static str, since: Instant, reply: SyncSender<bool> },
     Disarm,
     Minimize { items: Vec<Item>, already: bool, via: &'static str, since: Instant },
     Restore { it: Item, activate_from: Option<isize>, since: Instant },
+    ObserveMinimize { it: Item, event: u32 },
     RestoredElsewhere(HWND),
     Shutdown,
 }
@@ -707,9 +915,11 @@ struct Host {
     dock: HWND,
     notify: HWND,
     shared: Arc<Mutex<Shared>>,
+    requested: Arc<AtomicU8>,
     clock: Clock,
     overlay: Option<Overlay>,
     runs: Vec<Run>,
+    verified: VecDeque<VerifiedSource>,
     /// A thumbnail registered on a title-bar button press, hidden until `fire`.
     armed: Option<Run>,
     /// Windows whose queued minimize or restore was taken, for `publish`.
@@ -773,12 +983,40 @@ impl Host {
         self.overlay.is_some()
     }
 
+    fn policy(&self, trigger: Trigger) -> Route {
+        route(trigger, preference(&self.requested), true)
+    }
+
+    fn finish_as_native(&mut self) {
+        self.armed = None;
+        self.verified.clear();
+        let mut restore = Vec::new();
+        // Release all thumbnail links and hide our window before asking
+        // User32 to restore. A minimize was already sent and isn't replayed.
+        for r in std::mem::take(&mut self.runs) {
+            if r.dir == Dir::Restore && r.shown_at.is_none() {
+                restore.push((r.target, r.activate_from));
+            }
+        }
+        self.finish();
+        for (target, from) in restore {
+            self.request_restore(target, from);
+        }
+    }
+
     /// Returns false on Shutdown.
     fn handle(&mut self, m: Msg) -> bool {
         let latency = ms(m.sent);
         match m.cmd {
+            Cmd::ApplyPreference => self.finish_as_native(),
             Cmd::Prepare => {
-                if dock_animation_allowed() && !self.overlay.as_ref().is_some_and(|o| o.shown) {
+                let mismatched = self.runs.iter().any(|run| {
+                    let want = if run.bands.is_some() { Route::Genie } else { Route::Scale };
+                    self.policy(run.trigger) != want
+                });
+                if !self.policy(Trigger::Dock).uses_effect() || mismatched {
+                    self.finish_as_native();
+                } else if !self.overlay.as_ref().is_some_and(|o| o.shown) {
                     self.ensure_overlay(m.screen, m.top);
                 }
             }
@@ -795,7 +1033,7 @@ impl Host {
             Cmd::Disarm => self.armed = None,
             Cmd::Minimize { items, already, via, since } => {
                 self.taken.extend(items.iter().map(|it| hwnd_to_isize(it.hwnd)));
-                if !already && dock_animation_allowed() {
+                if !already && self.policy(direct_trigger(via)).uses_effect() {
                     self.minimize(items, already, m.screen, m.top, via, since, latency);
                 } else if !already {
                     for it in items { it.record.target.minimize() }
@@ -805,15 +1043,23 @@ impl Host {
                 let target = it.record.target;
                 self.taken.push(target.raw);
                 if target.current().is_some_and(winops::is_minimized)
-                    && (!dock_animation_allowed()
+                    && (!self.policy(Trigger::Dock).uses_effect()
                         || !self.restore(it, activate_from, m.screen, m.top, since, latency))
                 {
                     self.request_restore(target, activate_from);
                 }
             }
+            Cmd::ObserveMinimize { it, event } => {
+                self.taken.push(it.record.target.raw);
+                self.observe_minimize(it, event, m.screen, m.top, latency);
+            }
             Cmd::RestoredElsewhere(h) => {
+                self.verified.retain(|v| v.target.raw != hwnd_to_isize(h));
                 let before = self.runs.len();
-                self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none()));
+                self.runs.retain(|r| {
+                    !(r.hwnd == h && r.dir == Dir::Minimize
+                        && (r.bands.is_some() || r.waiting.is_none()))
+                });
                 if self.runs.len() != before {
                     trace("scale: window restored elsewhere during its minimize, thumbnail dropped");
                 }
@@ -825,36 +1071,94 @@ impl Host {
     }
 
     /// Registers the thumbnail of `it` and places it at the start of `dir`.
-    fn start(&mut self, it: Item, dir: Dir, via: &'static str, visible: bool, latency_ms: f32) -> Result<Run, String> {
+    fn start(&mut self, it: Item, dir: Dir, via: &'static str, visible: bool,
+        latency_ms: f32, trigger: Trigger,
+    ) -> Result<Run, String> {
+        let began = Instant::now();
         let ov = self.overlay.as_ref().ok_or("no overlay")?;
         let hwnd = it.record.target.current().filter(|&h| it.record.valid(h))
             .ok_or("window, screen, or DPI changed before the thumbnail")?;
+        let mode = self.policy(trigger);
+        if !mode.uses_effect() { return Err("the current user policy requires Windows".into()); }
+        let warp = if mode == Route::Genie {
+            if !source_allowed(hwnd, it.record.target) {
+                return Err("protected, elevated, restricted or unreadable source".into());
+            }
+            Some(Warp::new(it.path, it.clip, (ov.w, ov.h), ov.top)
+                .ok_or("Genie exceeds the same-display geometry or strip budget")?)
+        } else {
+            None
+        };
+        let first_signature = if warp.is_some() && dir == Dir::Minimize {
+            Some(Signature::from_visible(hwnd, it.path.win).ok_or("source is not a verified visible foreground frame")?)
+        } else {
+            None
+        };
         let thumb = unsafe { DwmRegisterThumbnail(ov.hwnd, hwnd) }
             .map(Thumb)
             .map_err(|e| format!("DwmRegisterThumbnail failed ({})", hr(&e)))?;
         let s = unsafe { DwmQueryThumbnailSourceSize(thumb.0) }
             .map_err(|e| format!("DwmQueryThumbnailSourceSize failed ({})", hr(&e)))?;
         let frame = (it.path.win.w.round() as i32, it.path.win.h.round() as i32);
-        // A minimized window DWM kept no picture of (160x28 or less): nothing
-        // to grow out of the icon.
-        if s.cx < frame.0 / 2 || s.cy < frame.1 / 2 {
+        if s.cx <= 0 || s.cy <= 0 || s.cx < frame.0 / 2 || s.cy < frame.1 / 2 {
             return Err(format!("source {}x{} for a {}x{} frame, no picture", s.cx, s.cy, frame.0, frame.1));
         }
         let src = (s.cx, s.cy);
-        let crop = match (live_layout(it.hwnd), Some(it.record.borders)) {
-            (Some((size, c)), _) if size == src => c,
-            // A kept picture of another size than the window had: the same
-            // mapping as when a shown window's source changes on minimize.
-            (_, Some((l, t, r, b))) if l >= 0 && t >= 0 && r >= 0 && b >= 0 && (frame.0 + l + r, frame.1 + t + b) != src => {
-                scale::remap(Crop { l, t, r, b, measured: true }, (frame.0 + l + r, frame.1 + t + b), src)
+        let exact_borders = it.record.borders;
+        let tight = if src == frame { (0,0,0,0) } else { exact_borders };
+        let crop = if let Some(warp) = warp {
+            let crop = scale::crop(src, frame, Some(tight));
+            let bounds = Edges { l:crop.l,t:crop.t,r:src.0-crop.r,b:src.1-crop.b };
+            if !crop.measured || !warp.accepts(bounds) {
+                return Err("DWM cached rectangle is not the measured full source".into());
             }
-            _ => scale::crop(src, frame, Some(it.record.borders)),
+            crop
+        } else {
+            match live_layout(it.hwnd) {
+                Some((size, c)) if size == src => c,
+                _ => {
+                    let (l,t,r,b) = exact_borders;
+                    let old = (frame.0 + l + r, frame.1 + t + b);
+                    if l >= 0 && t >= 0 && r >= 0 && b >= 0 && old != src {
+                        scale::remap(Crop { l, t, r, b, measured: true }, old, src)
+                    } else { scale::crop(src, frame, Some(exact_borders)) }
+                }
+            }
         };
+        let first = if dir == Dir::Minimize { 0.0 } else { 1.0 };
+        let bands = if let Some(warp) = warp {
+            if dir == Dir::Restore && !self.verified.iter().any(|v| v.target == it.record.target
+                && v.stamp == it.record.stamp && v.size == src && v.at.elapsed() <= WARP_SOURCE_TTL)
+            {
+                return Err("no recent verified DWM frame from this minimize".into());
+            }
+            let mut thumbs: Vec<Thumb> = Vec::with_capacity(warp.count());
+            for _ in 0..warp.count() {
+                if began.elapsed() > WARP_SETUP_LIMIT {
+                    return Err("Genie setup missed its time budget".into());
+                }
+                let id = unsafe { DwmRegisterThumbnail(ov.hwnd, hwnd) }
+                    .map_err(|e| format!("separate DWM strip registration failed ({})", hr(&e)))?;
+                if id == thumb.0 || thumbs.iter().any(|t| t.0 == id) {
+                    return Err("compositor did not provide independent thumbnail strips".into());
+                }
+                let band = Thumb(id);
+                let dims = unsafe { DwmQueryThumbnailSourceSize(band.0) }
+                    .map_err(|e| format!("strip has no source frame ({})", hr(&e)))?;
+                if (dims.cx,dims.cy) != src { return Err("strip source changed during registration".into()); }
+                thumbs.push(band);
+            }
+            Some(BandCover { warp, thumbs, first_signature, start_phase: first, phase: first,
+                verified: dir == Dir::Restore, budget_misses: 0 })
+        } else { None };
         let mut run = Run {
             hwnd,
             target: it.record.target,
             stamp: it.record.stamp,
             thumb,
+            bands,
+            trigger,
+            observed_foreground: None,
             dir,
             path: it.path,
             src,
@@ -873,11 +1177,32 @@ impl Host {
             early_at_start: 0,
             failed: false,
         };
-        run.place(ov, scale::progress(dir, 0.0));
-        if run.failed {
-            return Err("first DwmUpdateThumbnailProperties failed".into());
+        run.place(ov, first);
+        if run.failed || run.bands.is_some() && began.elapsed() > WARP_SETUP_LIMIT {
+            return Err("first DWM cover unavailable in time".into());
         }
         Ok(run)
+    }
+
+    fn observe_minimize(&mut self, it: Item, event: u32, screen: (i32,i32), top: i32, latency: f32) {
+        let hwnd = it.hwnd;
+        if !self.runs.is_empty() || self.policy(Trigger::ObservedMinimize) != Route::Genie
+            || !early_win_event(hwnd, event) || !self.ensure_overlay(screen, top)
+        {
+            return;
+        }
+        let Ok(mut r) = self.start(it, Dir::Minimize, "Windows minimize notice", true, latency, Trigger::ObservedMinimize) else { return };
+        // This is observation only. If Windows has hidden it before the
+        // full cover is ready, do not flash an old image back onto screen.
+        if !early_win_event(hwnd, event)
+            || self.policy(Trigger::ObservedMinimize) != Route::Genie
+            || !self.show_stage()
+            || self.policy(Trigger::ObservedMinimize) != Route::Genie
+        {
+            return;
+        }
+        r.waiting = Some(Instant::now());
+        self.runs.push(r);
     }
 
     /// After the DwmFlush that showed the first frames: their clock starts
@@ -928,12 +1253,13 @@ impl Host {
         for it in items {
             let h = it.hwnd;
             let target = it.record.target;
-            if !ok || started.len() >= self.room() {
+            let busy_warp = self.policy(direct_trigger(via)) == Route::Genie && (!started.is_empty() || !self.runs.is_empty());
+            if !ok || started.len() >= self.room() || busy_warp {
                 plain.push(target);
                 continue;
             }
             self.runs.retain(|r| r.hwnd != h);
-            match self.start(it, Dir::Minimize, via, true, latency) {
+            match self.start(it, Dir::Minimize, via, true, latency, direct_trigger(via)) {
                 Ok(r) => started.push(r),
                 Err(e) => {
                     trace(format!("scale minimize via {via}: {e}, minimized without the effect"));
@@ -942,9 +1268,13 @@ impl Host {
             }
         }
         // Only move the real window after the compositor accepted the cover.
-        if !started.is_empty() && !self.show_stage() {
+        let trigger = direct_trigger(via);
+        if !started.is_empty() && (!self.policy(trigger).uses_effect()
+            || !self.show_stage() || !self.policy(trigger).uses_effect())
+        {
             trace("scale: compositor could not present the first cover, using normal minimize");
             plain.extend(started.drain(..).map(|r| r.target));
+            if self.runs.is_empty() { self.finish(); }
         }
         for mut r in started {
                 if r.target.current().is_none() { continue; }
@@ -965,12 +1295,34 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     fn restore(&mut self, it: Item, activate_from: Option<isize>, screen: (i32, i32), top: i32, since: Instant, latency: f32) -> bool {
         self.armed = None;
-        if self.room() == 0 || !self.ensure_overlay(screen, top) {
-            return false;
-        }
         let h = it.hwnd;
+        if self.policy(Trigger::Dock) == Route::Genie {
+            if let Some(active) = self.runs.iter_mut().find(|r| r.hwnd == h && r.bands.is_some()) {
+                let bands = active.bands.as_mut().expect("checked above");
+                if active.dir == Dir::Restore && active.shown_at.is_none() {
+                    return true; // one restore; do not stack thumbnails
+                }
+                if active.dir == Dir::Minimize && bands.verified
+                    && active.target == it.record.target && active.stamp == it.record.stamp
+                    && winops::is_minimized(h)
+                {
+                    let (target, period) = self.clock.target();
+                    bands.start_phase = bands.phase;
+                    active.dir = Dir::Restore;
+                    active.waiting = None;
+                    active.observed_foreground = None;
+                    active.activate_from = activate_from;
+                    active.trigger = Trigger::Dock;
+                    active.via = "dock reversal";
+                    active.begin(target-period, self.clock.now(), self.clock.early);
+                    return true;
+                }
+            }
+            if self.runs.iter().any(|r| r.hwnd != h) { return false; }
+        }
+        if self.room() == 0 || !self.ensure_overlay(screen, top) { return false; }
         self.runs.retain(|r| r.hwnd != h);
-        let mut run = match self.start(it, Dir::Restore, "dock", true, latency) {
+        let mut run = match self.start(it, Dir::Restore, "dock", true, latency, Trigger::Dock) {
             Ok(r) => r,
             Err(e) => {
                 trace(format!("scale restore: {e}, restored without the effect"));
@@ -978,8 +1330,8 @@ impl Host {
             }
         };
         run.activate_from = activate_from;
-        if !self.show_stage() {
-            trace("scale: compositor could not start the cover, using normal restore");
+        if !self.policy(Trigger::Dock).uses_effect() || !self.show_stage() || !self.policy(Trigger::Dock).uses_effect() {
+            trace("scale: compositor or policy declined the cover, using normal restore");
             return false;
         }
         Self::first_frame_trace(&run, "restore", since);
@@ -993,7 +1345,7 @@ impl Host {
         if self.room() == 0 || !self.ensure_overlay(screen, top) {
             return false;
         }
-        match self.start(it, Dir::Minimize, "title-bar button", false, latency) {
+        match self.start(it, Dir::Minimize, "title-bar button", false, latency, Trigger::Other) {
             Ok(r) => {
                 self.armed = Some(r);
                 true
@@ -1036,6 +1388,10 @@ impl Host {
 
     /// One frame of every running animation, for the vblank it is shown at.
     fn step(&mut self) {
+        if preference(&self.requested).effect == Effect::Windows {
+            self.finish_as_native();
+            return;
+        }
         let (target, period) = self.clock.target();
         if target <= self.last_target {
             // Woken again (a command) within the frame already placed.
@@ -1054,9 +1410,13 @@ impl Host {
         };
         let mut gone = Vec::new();
         let mut activate = Vec::new();
+        let mut verified = Vec::new();
+        let mut invalidated = Vec::new();
+        let requested = &self.requested;
         for (i, r) in self.runs.iter_mut().enumerate() {
             if r.target.current().is_none() {
-                trace(format!("scale: window closed during its {:?}", r.dir));
+                trace(format!("Dock motion: window closed during its {:?}", r.dir));
+                invalidated.push(r.target.raw);
                 gone.push(i);
                 continue;
             }
@@ -1073,29 +1433,68 @@ impl Host {
                 gone.push(i);
                 continue;
             }
+            if r.bands.is_some() && !protection_clear(r.hwnd) { r.abort_cover(); }
             if r.failed {
                 if r.dir == Dir::Restore && r.shown_at.is_none() {
                     activate.push((r.target, r.activate_from));
                 }
+                invalidated.push(r.target.raw);
                 gone.push(i);
                 continue;
             }
             r.worst_gap = r.worst_gap.max(now - r.last_step);
             r.last_step = now;
             r.refresh_source();
+            if r.failed {
+                if r.dir == Dir::Restore && r.shown_at.is_none() { activate.push((r.target,r.activate_from)); }
+                invalidated.push(r.target.raw);
+                gone.push(i);
+                continue;
+            }
+            if r.dir == Dir::Minimize && r.waiting.is_none()
+                && r.bands.as_ref().is_some_and(|b| b.verified)
+            {
+                let fg = unsafe { GetForegroundWindow() };
+                if r.observed_foreground.is_some_and(|old| !fg.is_invalid() && fg != old) {
+                    gone.push(i);
+                    continue;
+                }
+                if r.observed_foreground.is_none() && !fg.is_invalid() && fg != r.hwnd {
+                    r.observed_foreground = Some(fg);
+                }
+            }
             if let Some(w) = r.waiting {
                 let waited = w.elapsed().as_secs_f32();
                 if winops::is_minimized(r.hwnd) {
+                    if let Some(bands) = &mut r.bands {
+                        // Looking at the bounds alone doesn't tell us whether
+                        // DWM silently replaced pixels with a blank or an icon.
+                        bands.verified = route(r.trigger, preference(requested), true) == Route::Genie
+                            && source_allowed(r.hwnd, r.target)
+                            && unsafe { DwmFlush() }.is_ok()
+                            && bands.first_signature.take().is_some_and(Signature::matches_cover);
+                        if !bands.verified {
+                            r.abort_cover();
+                            trace("external Genie: minimized source did not match the first composed cover; discarded");
+                            invalidated.push(r.target.raw);
+                            gone.push(i);
+                            continue;
+                        }
+                        let fg = unsafe { GetForegroundWindow() };
+                        r.observed_foreground = (!fg.is_invalid() && fg != r.hwnd).then_some(fg);
+                        verified.push(VerifiedSource {target:r.target,stamp:r.stamp,size:r.src,at:Instant::now()});
+                    }
                     r.waiting = None;
-                    r.begin(target, now, self.clock.early);
+                    let (fresh, period) = self.clock.target();
+                    r.begin(fresh-period, self.clock.now(), self.clock.early);
                     trace(format!("scale: window minimized {:.0} ms after its thumbnail covered it ({})", waited * 1000.0, r.via));
-                } else if waited > WAIT_S {
+                } else if waited > WAIT_S || (r.trigger == Trigger::ObservedMinimize && w.elapsed() > WARP_PASSIVE_WAIT) {
                     trace(format!("scale: window not minimized {:.0} ms after the thumbnail ({}), dropped", waited * 1000.0, r.via));
                     gone.push(i);
                     continue;
                 }
                 // Kept in place over the window; the crop may have changed.
-                r.place(ov, 0.0);
+                if r.bands.is_none() { r.place(ov, 0.0); }
                 continue;
             }
             if let Some(s) = r.shown_at {
@@ -1103,6 +1502,14 @@ impl Host {
                 let e = s.elapsed().as_secs_f32();
                 let shown = !winops::is_minimized(r.hwnd) && unsafe { IsWindowVisible(r.hwnd) }.as_bool();
                 if shown {
+                    if r.bands.is_some() && !winops::frame_rect(r.hwnd).is_some_and(|f| {
+                        r.path.win.edges() == (f.x, f.y, f.x + f.w, f.y + f.h)
+                    }) {
+                        r.abort_cover();
+                        invalidated.push(r.target.raw);
+                        gone.push(i);
+                        continue;
+                    }
                     r.seen += 1;
                 }
                 if shown && r.seen == 1 {
@@ -1146,34 +1553,51 @@ impl Host {
                 }
                 continue;
             }
-            let Some(pace) = &mut r.pace else { continue };
-            let Some(ticks) = pace.frame(target, period) else { continue };
+            let Some(ticks) = r.pace.as_mut().and_then(|p| p.frame(target, period)) else { continue };
             let t = self.clock.secs(ticks);
+            let (phase, done) = r.progress(t);
             match r.dir {
-                Dir::Minimize if scale::finished(t) => {
+                Dir::Minimize if done => {
                     trace(format!("scale minimize end via {}: {:.0} ms; {}", r.via, t * 1000.0, r.stats(&self.clock, period)));
                     gone.push(i);
                     continue;
                 }
-                Dir::Restore if scale::finished(t) => {
-                    if Placement::read(r.hwnd) != Some(r.stamp) || !dock_animation_allowed() {
+                Dir::Restore if done => {
+                    if Placement::read(r.hwnd) != Some(r.stamp) || !route(r.trigger, preference(requested), true).uses_effect() {
                         // Do the ordinary requested restore, not a thumbnail
                         // handoff to an obsolete monitor or display scale.
                         activate.push((r.target, r.activate_from));
                         gone.push(i);
                         continue;
                     }
-                    pace.shown += 1;
+                    r.pace.as_mut().unwrap().shown += 1;
                     r.place(ov, 0.0);
+                    if r.failed {
+                        activate.push((r.target, r.activate_from));
+                        invalidated.push(r.target.raw);
+                        gone.push(i);
+                        continue;
+                    }
                     r.last_frame = Some(ov.dest(r.path.win));
                     activate.push((r.target, r.activate_from));
                     r.shown_at = Some(Instant::now());
                     trace(format!("scale restore: last frame at {:.0} ms, window restore sent", t * 1000.0));
                     continue;
                 }
-                _ => pace.shown += 1,
+                _ => r.pace.as_mut().unwrap().shown += 1,
             }
-            r.place(ov, scale::progress(r.dir, t));
+            r.place(ov, phase);
+            if r.failed {
+                if r.dir == Dir::Restore && r.shown_at.is_none() { activate.push((r.target,r.activate_from)); }
+                invalidated.push(r.target.raw);
+                gone.push(i);
+            }
+        }
+        self.verified.retain(|v| !invalidated.contains(&v.target.raw));
+        for v in verified.into_iter().filter(|v| !invalidated.contains(&v.target.raw)) {
+            self.verified.retain(|old| old.target.raw != v.target.raw && old.at.elapsed() <= WARP_SOURCE_TTL);
+            if self.verified.len() == WARP_READY_LIMIT { self.verified.pop_front(); }
+            self.verified.push_back(v);
         }
         for i in gone.into_iter().rev() {
             // Dropping the run unregisters its thumbnail.
@@ -1233,6 +1657,7 @@ impl Host {
     fn stop(&mut self) {
         self.armed = None;
         self.runs.clear();
+        self.verified.clear();
         self.overlay = None;
         self.publish();
     }
@@ -1256,17 +1681,19 @@ pub struct Scale {
     top: i32,
     link: Option<Link>,
     shared: Arc<Mutex<Shared>>,
+    requested: Arc<AtomicU8>,
     parked: VecDeque<DockFrame>,
 }
 
 impl Scale {
     /// `active`: Scale is the chosen effect; otherwise this stays idle.
     /// `notify`: the UI thread's window, for `WM_APP_SCALE`.
-    pub fn new(dock: HWND, notify: HWND, active: bool) -> Scale {
+    pub fn new(dock: HWND, notify: HWND, active: bool, pref: Preference) -> Scale {
         let mut enabled = active;
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let requested = Arc::new(AtomicU8::new(pref.encoded()));
         let link = if enabled {
-            match Self::spawn(dock, notify, shared.clone()) {
+            match Self::spawn(dock, notify, shared.clone(), requested.clone()) {
                 Ok(l) => Some(l),
                 Err(e) => {
                     log(format!("minimize effect: scale thread failed to start ({e})"));
@@ -1287,10 +1714,10 @@ impl Scale {
                 }
             ));
         }
-        Scale { enabled, session, top: 0, link, shared, parked: VecDeque::new() }
+        Scale { enabled, session, top: 0, link, shared, requested, parked: VecDeque::new() }
     }
 
-    fn spawn(dock: HWND, notify: HWND, shared: Arc<Mutex<Shared>>) -> Result<Link, String> {
+    fn spawn(dock: HWND, notify: HWND, shared: Arc<Mutex<Shared>>, requested: Arc<AtomicU8>) -> Result<Link, String> {
         let wake = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.map_err(|e| format!("CreateEvent failed ({})", hr(&e)))?;
         let wake = Arc::new(Handle(wake));
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -1303,9 +1730,11 @@ impl Scale {
                     dock: hwnd_from_isize(dock),
                     notify: hwnd_from_isize(notify),
                     shared,
+                    requested,
                     clock: Clock::new(),
                     overlay: None,
                     runs: Vec::new(),
+                    verified: VecDeque::new(),
                     armed: None,
                     taken: Vec::new(),
                     last_target: 0,
@@ -1329,12 +1758,29 @@ impl Scale {
         unsafe { SetEvent(l.wake.0) }.is_ok()
     }
 
+    pub fn preference(&self) -> Preference {
+        preference(&self.requested)
+    }
+
+    pub fn set_preference(&mut self, pref: Preference, screen: (i32, i32)) {
+        if pref != self.preference() {
+            self.requested.store(pref.encoded(), Ordering::Release);
+            self.parked.clear();
+            self.send(Cmd::ApplyPreference, screen);
+            self.prepare(screen);
+        }
+    }
+
+    pub fn policy(&self, trigger: Trigger) -> Route {
+        route(trigger, self.preference(), self.enabled && self.alive().is_some())
+    }
+
     /// One line for the report.
     pub fn describe(&self) -> String {
         format!(
-            "scale (DWM thumbnails, own thread): {}, eligible for explicit Dock action {}, thread {}, overlay {}",
-            if self.enabled { "renderer available" } else { "disabled" },
-            dock_animation_allowed(),
+            "scale (DWM thumbnails): preference {}, route {:?}, thread {}, overlay {}",
+            self.preference().as_text(),
+            self.policy(Trigger::Dock),
             if self.alive().is_some() { "running" } else { "not running" },
             if lock(&self.shared).overlay { "ready" } else { "not created" }
         )
@@ -1390,7 +1836,7 @@ impl Scale {
             return;
         }
         let targets: Vec<Target> = items.iter().map(|i| i.record.target).collect();
-        if !already && via == "dock" {
+        if !already && direct_trigger(via) != Trigger::Other {
             for item in &items {
                 self.parked.retain(|p| p.target.raw != item.record.target.raw);
                 if self.parked.len() == REMEMBERED_FRAMES { self.parked.pop_front(); }
@@ -1405,6 +1851,20 @@ impl Scale {
                 for target in targets { target.minimize(); }
             }
         }
+    }
+
+    pub fn observe_minimize(&mut self, it: Item, event: u32, screen: (i32,i32)) {
+        let key = it.record.target.raw;
+        if self.busy(it.hwnd) || self.policy(Trigger::ObservedMinimize) != Route::Genie { return; }
+        let record = it.record;
+        lock(&self.shared).pending.push(key);
+        if !self.send(Cmd::ObserveMinimize {it,event}, screen) {
+            lock(&self.shared).pending.retain(|&p| p != key);
+            return;
+        }
+        self.parked.retain(|p| p.target.raw != key);
+        if self.parked.len() == REMEMBERED_FRAMES { self.parked.pop_front(); }
+        self.parked.push_back(record);
     }
 
     pub(super) fn parked_frame(&self, hwnd: HWND) -> Option<DockFrame> {
@@ -1477,7 +1937,7 @@ impl Scale {
     /// The window came back by other means (Alt+Tab, the app itself).
     pub fn restored_elsewhere(&mut self, h: HWND) {
         self.parked.retain(|p| p.target.raw != hwnd_to_isize(h));
-        if self.busy(h) {
+        if self.preference().effect == Effect::Genie || self.busy(h) {
             self.send(Cmd::RestoredElsewhere(h), (0, 0));
         }
     }
@@ -1488,3 +1948,6 @@ impl Scale {
         for (target, from) in requests { target.restore(Some(from)); }
     }
 }
+
+#[cfg(test)]
+mod fixture;

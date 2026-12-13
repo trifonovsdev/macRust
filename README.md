@@ -142,6 +142,8 @@ only if native Windows minimize/restore animation is already off and
 general Animation effects are on. Otherwise Windows handles the action
 alone. macRust does not turn off those settings or change other apps'
 transition attributes, and does not add process hooks for this.
+The macRust menu’s **Dock window transitions…** panel explains the active
+choice, trial Genie constraints and native fallback. See [external Dock motion](docs/external-dock-motion.md).
 
 ## Settings
 

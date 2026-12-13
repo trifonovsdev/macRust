@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
+use macrust_ui::dock_motion::{Effect as DockMotionEffect, Route as DockMotionRoute, Trigger as DockMotionTrigger};
 use macrust_ui::dock::{Dock, DockConfig, DockEntry, DockEvent, Fallback, Section};
 use macrust_ui::genie::{Path as GeniePath, Rect as GenieRect};
 use macrust_ui::scale::{Path as ScalePath, Rect as ScaleRect};
@@ -122,6 +123,14 @@ const T_QUIT_SHELL: u32 = 10;
 const T_REPORT: u32 = 11;
 const T_CHECK_UPDATES: u32 = 12;
 const T_INSTALL_UPDATE: u32 = 13;
+const T_DOCK_MOTION: u32 = 14;
+const T_DOCK_MOTION_GENIE: u32 = 15;
+const T_DOCK_MOTION_SCALE: u32 = 16;
+const T_DOCK_MOTION_WINDOWS: u32 = 17;
+const T_DOCK_MOTION_OBSERVE: u32 = 18;
+const T_DOCK_MOTION_HELP: u32 = 19;
+const T_DOCK_MOTION_BACK: u32 = 22;
+const T_DOCK_MOTION_DONE: u32 = 23;
 const T_CONFIRM: u32 = 20;
 const T_CANCEL: u32 = 21;
 const T_HIDE: u32 = 30;
@@ -164,6 +173,14 @@ enum MenuOwner {
     Bar(BarItem),
     Dock(String),
     Confirm(Confirm),
+    DockMotion(DockMotionRoute),
+    DockMotionHelp,
+}
+
+impl MenuOwner {
+    fn is_bar_menu(&self) -> bool {
+        matches!(self, Self::Bar(_) | Self::Confirm(_) | Self::DockMotion(_) | Self::DockMotionHelp)
+    }
 }
 
 enum Anchor {
@@ -258,6 +275,7 @@ pub struct App {
     /// (scale.rs) or the Genie (genie.rs), by `minimize_effect`.
     use_scale: bool,
     scale: Scale,
+    dock_motion_save_failed: bool,
     genie: Genie,
     /// The Dock's glass was last built with the Genie drawn into it.
     genie_glass: bool,
@@ -522,7 +540,7 @@ impl App {
         // global suppression. Keep the old config token readable.
         let use_scale = true;
         let genie = Genie::new(dock_s.hwnd, extras.capture.is_some(), false);
-        let scale = Scale::new(dock_s.hwnd, bar_s.hwnd, use_scale);
+        let scale = Scale::new(dock_s.hwnd, bar_s.hwnd, use_scale, config::load_dock_motion());
         let mut app = Self {
             ctx,
             settings,
@@ -572,6 +590,7 @@ impl App {
             x: extras,
             use_scale,
             scale,
+            dock_motion_save_failed: false,
             genie,
             genie_glass: false,
             shell_msg: 0,
@@ -1171,15 +1190,16 @@ impl App {
             scale::DockFrame::shown(h)?
         };
         let path = self.scale_path(key, record.frame)?;
-        scale::Item::new(record, path)
+        scale::Item::new(record, path, self.dock.bar_top().round() as i32)
     }
 
     /// `already`: Windows has minimized them (the minimize event).
     fn scale_minimize(&mut self, key: &str, windows: &[HWND], already: bool, via: &'static str) {
         let since = Instant::now();
-        let eligible = self.scale.enabled && scale::dock_animation_allowed();
+        let route = self.scale.policy(scale::direct_trigger(via));
+        let eligible = route.uses_effect();
         if !eligible && !already && via == "dock" {
-            trace(format!("Dock used native minimize: {}", scale::dock_native_reason()));
+            trace(format!("Dock used native minimize: {route:?}"));
         }
         let mut items = Vec::new();
         for &h in windows {
@@ -1196,9 +1216,10 @@ impl App {
     fn scale_restore(&mut self, key: &str, windows: &[HWND]) {
         let since = Instant::now();
         let screen = (self.screen.w, self.screen.h);
-        let eligible = self.scale.enabled && scale::dock_animation_allowed();
+        let route = self.scale.policy(DockMotionTrigger::Dock);
+        let eligible = route.uses_effect();
         if !eligible {
-            trace(format!("Dock used native restore: {}", scale::dock_native_reason()));
+            trace(format!("Dock used native restore: {route:?}"));
         }
         // The one to activate goes last, so it ends up in front.
         for (i, &h) in windows.iter().enumerate().rev() {
@@ -1219,28 +1240,24 @@ impl App {
 
     fn scale_minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
         if !start {
+            // The original restore is already committed to User32. Cancel
+            // an animated minimize; never cover a native restore with a fake one.
             self.scale.restored_elsewhere(h);
             return;
         }
-        if self.scale.busy(h) || !self.scale.session() {
+        if self.fullscreen || self.scale.busy(h)
+            || self.scale.policy(DockMotionTrigger::ObservedMinimize) != DockMotionRoute::Genie
+            || !scale::early_win_event(h, tick)
+        {
             return;
         }
-        let late = unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(tick);
-        if self.scale.armed() == Some(h) {
-            // The release went by without the hook waiting for us.
-            trace(format!("scale event: minimize of the armed window, handled {late} ms after it"));
-            self.scale.fire(h, "minimize event (armed)", Instant::now());
-            minbutton::set_armed(None);
-            return;
-        }
-        if let Some(key) = self.dock_key_of(h) {
-            trace(format!("scale event: minimize seen after Windows hid the window, handled {late} ms after it"));
-            self.scale_minimize(&key, &[h], true, "minimize event");
+        if let Some(key) = self.dock_key_of(h)
+            && let Some(item) = self.scale_item(&key, h)
+        {
+            self.scale.observe_minimize(item, tick, (self.screen.w, self.screen.h));
         }
     }
 
-    /// The left button went down on a minimize button of a window in the
-    /// Dock: its thumbnail is registered, hidden, for the release.
     fn scale_press(&mut self, x: i32, y: i32) {
         use windows::Win32::UI::WindowsAndMessaging::HTMINBUTTON;
         self.scale.disarm();
@@ -1452,7 +1469,7 @@ impl App {
             Anchor::Below(x, y) => (x, y),
             Anchor::Above(cx, bottom) => (cx - bw / 2.0, bottom - bh),
         };
-        let bx = bx.clamp(4.0 * s, self.screen.w as f32 - bw - 4.0 * s).round() as i32;
+        let bx = bx.clamp(4.0 * s, (self.screen.w as f32 - bw - 4.0 * s).max(4.0 * s)).round() as i32;
         let by = by.max(0.0).round() as i32;
         let r = WinRect { x: bx - ox, y: by - oy, w, h };
         if let Some(behind) = system::capture(r) {
@@ -1462,7 +1479,7 @@ impl App {
         for (a, v) in MENU_RECT.iter().zip([bx, by, bx + bw as i32, by + bh as i32]) {
             a.store(v, Ordering::Relaxed);
         }
-        MENU_FROM_BAR.store(matches!(owner, MenuOwner::Bar(_) | MenuOwner::Confirm(_)), Ordering::Relaxed);
+        MENU_FROM_BAR.store(owner.is_bar_menu(), Ordering::Relaxed);
         ESC_ONLY.store(false, Ordering::Relaxed);
         self.dock.set_menu_open(matches!(owner, MenuOwner::Dock(_)));
         self.menu = Some(m);
@@ -1488,7 +1505,7 @@ impl App {
                 self.menu_s.hide();
             }
         }
-        if matches!(self.menu_owner, Some(MenuOwner::Bar(_)) | Some(MenuOwner::Confirm(_))) {
+        if self.menu_owner.as_ref().is_some_and(MenuOwner::is_bar_menu) {
             self.bar.set_open(None);
         }
         self.dock.set_menu_open(false);
@@ -1507,6 +1524,7 @@ impl App {
                 MenuEntry::item(s.about, T_ABOUT),
                 MenuEntry::sep(),
                 MenuEntry::item(s.settings, T_SETTINGS),
+                MenuEntry::item(if s.is_ru() { "Переходы окон из Dock…" } else { "Dock window transitions…" }, T_DOCK_MOTION),
                 MenuEntry::item(s.store, T_STORE),
                 MenuEntry::sep(),
                 MenuEntry::item(s.force_quit, T_FORCE_QUIT).shortcut("Ctrl+Shift+Esc"),
@@ -1542,6 +1560,72 @@ impl App {
                 MenuEntry::item(s.bring_all, T_BRING_ALL).enabled(has_fg),
             ],
         }
+    }
+
+    fn dock_motion_panel(&mut self, guide: bool) {
+        let ru = self.ctx.strings.is_ru();
+        let label = |r: &'static str, e: &'static str| if ru { r } else { e };
+        let pref = self.scale.preference();
+        let route = self.scale.policy(DockMotionTrigger::Dock);
+        let (entries, owner) = if guide {
+            (vec![
+                MenuEntry::note(label("Открой параметры быстродействия в Windows", "Open Performance Options in Windows")),
+                MenuEntry::note(label("Вкладка «Визуальные эффекты»", "Select the Visual Effects tab")),
+                MenuEntry::note(label("Отключи только анимацию сворачивания и разворачивания окон", "Disable only the minimize/maximize animation")),
+                MenuEntry::note(label("Общие эффекты анимации оставь включёнными", "Leave general animation effects on")),
+                MenuEntry::sep(),
+                MenuEntry::item(label("Назад", "Back"), T_DOCK_MOTION_BACK),
+            ], MenuOwner::DockMotionHelp)
+        } else {
+            let mut rows = vec![
+                MenuEntry::note(if self.settings.window_opening && system::animation_effects_enabled() {
+                    label("Finder: свой Genie для подходящих окон", "Finder: its own Genie for eligible windows")
+                } else { label("Finder: свой переход выключен", "Finder: its own transition is off") }),
+                MenuEntry::sep(),
+                MenuEntry::item(label("Scale для открытых окон", "Scale for open windows"), T_DOCK_MOTION_SCALE)
+                    .checked(pref.effect == DockMotionEffect::Scale),
+                MenuEntry::item(label("Genie для открытых окон · пробно", "Genie for open windows · trial"), T_DOCK_MOTION_GENIE)
+                    .checked(pref.effect == DockMotionEffect::Genie),
+                MenuEntry::item(label("Только Windows для сторонних окон", "Windows only for other apps"), T_DOCK_MOTION_WINDOWS)
+                    .checked(pref.effect == DockMotionEffect::Windows),
+                MenuEntry::note(route.status(ru)),
+                MenuEntry::item(label("Также раннее сворачивание из Windows", "Also observe early Windows minimizes"), T_DOCK_MOTION_OBSERVE)
+                    .enabled(pref.effect == DockMotionEffect::Genie).checked(pref.observe_minimize && pref.effect == DockMotionEffect::Genie),
+                MenuEntry::note(label("Первый запуск сторонних приложений: Windows", "First launch of other apps: Windows")),
+                MenuEntry::sep(),
+                MenuEntry::item(label("Как включить совместимый режим…", "Set up compatible Windows motion…"), T_DOCK_MOTION_HELP),
+                MenuEntry::item(label("Назад", "Back"), T_DOCK_MOTION_DONE),
+            ];
+            if self.dock_motion_save_failed {
+                rows.insert(7, MenuEntry::note(label("Не удалось сохранить выбор", "Could not save your choice")));
+            }
+            (rows, MenuOwner::DockMotion(route))
+        };
+        let x = 6.0 * self.screen.scale;
+        self.bar.set_open(Some(BarItem::Logo));
+        self.open_menu(entries, owner, Anchor::Below(x, self.bar.height_px() as f32));
+    }
+
+    fn set_dock_motion_preference(&mut self, tag: u32) {
+        let mut next = self.scale.preference();
+        match tag {
+            T_DOCK_MOTION_SCALE => next.effect = DockMotionEffect::Scale,
+            T_DOCK_MOTION_GENIE => next.effect = DockMotionEffect::Genie,
+            T_DOCK_MOTION_WINDOWS => next.effect = DockMotionEffect::Windows,
+            T_DOCK_MOTION_OBSERVE if next.effect == DockMotionEffect::Genie => next.observe_minimize = !next.observe_minimize,
+            _ => return,
+        }
+        self.dock_motion_save_failed = match config::save_dock_motion(next) {
+            Ok(()) => {
+                self.scale.set_preference(next, (self.screen.w, self.screen.h));
+                false
+            }
+            Err(e) => {
+                log(format!("Dock motion preference was not saved: {}", e.kind()));
+                true
+            }
+        };
+        self.dock_motion_panel(false);
     }
 
     fn check_updates_entry(&self) -> MenuEntry {
@@ -1624,6 +1708,19 @@ impl App {
         match tag {
             T_ABOUT => system::open("ms-settings:about"),
             T_SETTINGS => system::open("ms-settings:"),
+            T_DOCK_MOTION => {
+                self.dock_motion_save_failed = false;
+                self.dock_motion_panel(false);
+            }
+            T_DOCK_MOTION_SCALE | T_DOCK_MOTION_GENIE | T_DOCK_MOTION_WINDOWS | T_DOCK_MOTION_OBSERVE
+                if matches!(owner, Some(MenuOwner::DockMotion(_))) => self.set_dock_motion_preference(tag),
+            T_DOCK_MOTION_HELP => self.dock_motion_panel(true),
+            T_DOCK_MOTION_BACK => self.dock_motion_panel(false),
+            T_DOCK_MOTION_DONE => {
+                let x = 6.0 * self.screen.scale;
+                self.bar.set_open(Some(BarItem::Logo));
+                self.open_menu(self.bar_menu(BarItem::Logo), MenuOwner::Bar(BarItem::Logo), Anchor::Below(x, self.bar.height_px() as f32));
+            }
             T_STORE => system::open("ms-windows-store:"),
             T_FORCE_QUIT => system::open("taskmgr.exe"),
             T_SLEEP => system::power(Power::Sleep),
@@ -1735,7 +1832,11 @@ impl App {
             }
             t if t >= T_WINDOW_BASE => {
                 if let Some(&w) = self.menu_windows.get((t - T_WINDOW_BASE) as usize) {
-                    winops::activate(w);
+                    if winops::is_minimized(w) && !super::files::owns_window(w) {
+                        self.scale_restore(key, &[w]);
+                    } else {
+                        winops::activate(w);
+                    }
                 }
             }
             _ => {}
@@ -2484,6 +2585,11 @@ impl App {
                 self.spot.set_reduce_motion(reduce);
                 self.spot_s.dirty = self.spot.shown();
                 self.x.set_reduce_motion(reduce);
+                self.scale.prepare((self.screen.w, self.screen.h));
+                let route = self.scale.policy(DockMotionTrigger::Dock);
+                if matches!(self.menu_owner, Some(MenuOwner::DockMotion(old)) if old != route) {
+                    self.dock_motion_panel(false);
+                }
                 const SPI_SETDESKWALLPAPER: usize = 0x14;
                 // lParam is a string only for the wParam == 0 broadcasts.
                 let topic = if wp.0 == 0 && lp.0 != 0 {
