@@ -100,6 +100,7 @@ jobs:
           "MACRUST_CI_MEDIA_EDGE_FIXTURE=$edge" >> $env:GITHUB_ENV
       - name: Exercise one exact HWND fixture, both real startup upgrades and the Finder smoke
         shell: pwsh
+        timeout-minutes: 4
         run: |
           function Invoke-ExactNativeTest([string]$test) {
             cargo test --locked --color never -p macrust --bin macrust --target "$env:MSVC_TARGET" $test -- --exact --ignored --test-threads=1 --format pretty --color never --show-output |
@@ -118,7 +119,8 @@ jobs:
           foreach ($old in $legacy) {
             $version = $old.version
             $path = Join-Path $env:RUNNER_TEMP "macrust-official-$version.exe"
-            Invoke-WebRequest "https://github.com/trifonovsdev/macRust/releases/download/v$version/macrust.exe" -OutFile $path
+            Write-Host "Downloading official v$version for the pinned startup test"
+            Invoke-WebRequest "https://github.com/trifonovsdev/macRust/releases/download/v$version/macrust.exe" -TimeoutSec 60 -OutFile $path
             if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $old.sha256) {
               throw "Unexpected public v$version bytes; do not run the legacy fixture"
             }
