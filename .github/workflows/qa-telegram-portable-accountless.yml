@@ -1,0 +1,172 @@
+name: Stock Telegram native accountless preflight
+
+on:
+  push:
+    branches: [qa/macrust-telegram-portable-accountless]
+
+permissions:
+  contents: read
+
+jobs:
+  stock-client:
+    name: Open official Telegram with a synthetic local file on a fresh native desktop
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Observe stock client without sign-in or an existing profile
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -cne 'push' -or
+              $env:GITHUB_REF -cne 'refs/heads/qa/macrust-telegram-portable-accountless' -or
+              $env:GITHUB_SHA -cne $env:GITHUB_WORKFLOW_SHA -or
+              $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Stock preflight requires the exact branch on disposable GitHub-hosted Windows x64'
+          }
+          Write-Host "Exact stock preflight workflow SHA: $env:GITHUB_SHA"
+          $dir = Join-Path $env:RUNNER_TEMP 'telegram-stock-753-only'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $archive = Join-Path $dir 'telegram-stock.zip'
+          Invoke-WebRequest 'https://td.telegram.org/win-x64/td-portable-win-x64-7.5.3.zip' -OutFile $archive
+          if ((Get-Item -LiteralPath $archive).Length -ne 92109485 -or
+              (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+                  'de0ddc61e7327c80056eecb6a41e32cb821210c4dd6626acb0d5b6b3b5fc3a37') {
+            throw 'Official portable ZIP no longer matches the reviewed byte pin'
+          }
+          $client = Join-Path $dir 'client'
+          Expand-Archive -LiteralPath $archive -DestinationPath $client
+          $exe = @(Get-ChildItem -LiteralPath $client -File -Filter 'Telegram.exe' -Recurse)
+          if ($exe.Count -ne 1 -or $exe[0].Length -ne 267890728 -or
+              (Get-FileHash -LiteralPath $exe[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+                  'fce5bf728d920b570e449a398230bd032ca80f4ce1d2ac63d5da301fbb85c483') {
+            throw 'Official Telegram.exe does not match the reviewed byte pin'
+          }
+          $exe = $exe[0].FullName
+          $signature = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Telegram FZ-LLC(,|$)') {
+            throw "Telegram Authenticode verification failed: $($signature.Status)"
+          }
+          Write-Host 'Native Windows Authenticode verified Telegram FZ-LLC for the pinned official stock portable binary.'
+
+          $profile = Join-Path $dir 'fresh-profile'
+          New-Item -ItemType Directory -Path $profile | Out-Null
+          if (@(Get-ChildItem -LiteralPath $profile -Force).Count -ne 0) { throw 'Profile must be empty' }
+          Add-Type -AssemblyName System.Drawing
+          $photo = Join-Path $dir 'synthetic-photo.png'
+          $bitmap = [System.Drawing.Bitmap]::new(192, 128)
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          try {
+            $graphics.Clear([System.Drawing.Color]::CornflowerBlue)
+            $graphics.FillEllipse([System.Drawing.Brushes]::White, 44, 12, 104, 104)
+            $bitmap.Save($photo, [System.Drawing.Imaging.ImageFormat]::Png)
+          } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+          }
+
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class StockPreflight {
+            private delegate bool EnumProc(IntPtr h, IntPtr args);
+            [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc fn, IntPtr args);
+            [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder s, int cap);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder s, int cap);
+            public static IntPtr[] QtWindows(uint pid) {
+              var handles = new List<IntPtr>();
+              EnumWindows((h, unused) => {
+                uint owner;
+                GetWindowThreadProcessId(h, out owner);
+                if (owner == pid && IsWindowVisible(h)) {
+                  var c = new StringBuilder(160);
+                  GetClassName(h, c, c.Capacity);
+                  if (c.ToString().StartsWith("Qt", StringComparison.Ordinal)) handles.Add(h);
+                }
+                return true;
+              }, IntPtr.Zero);
+              return handles.ToArray();
+            }
+            public static bool IsMediaViewer(IntPtr h) {
+              var t = new StringBuilder(160);
+              GetWindowText(h, t, t.Capacity);
+              string s = t.ToString();
+              return s == "Media viewer" || s == "Media viewer - Telegram" || s == "Media viewer - Telegram Desktop";
+            }
+          }
+          '@
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          function Start-StockClient([string]$file) {
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+            $psi.WorkingDirectory = Split-Path $exe
+            $psi.UseShellExecute = $false
+            foreach ($key in @('GH_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN','ACTIONS_CACHE_URL','ACTIONS_RESULTS_URL')) {
+              $null = $psi.Environment.Remove($key)
+            }
+            foreach ($arg in @('-noupdate', '-workdir', $profile, '--', $file)) { $psi.ArgumentList.Add($arg) }
+            [Diagnostics.Process]::Start($psi)
+          }
+          function HasLoginUI([IntPtr]$hwnd) {
+            # No screenshot or QR capture. Only record a boolean matching known
+            # login copy; do not write text from UIA nodes or window captions.
+            try {
+              $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+              $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+              for ($index = 0; $index -lt [Math]::Min(250, $nodes.Count); $index++) {
+                if ($nodes[$index].Current.Name -match '(?i)^Start Messaging$|Log in to Telegram|Log in by phone|Scan the QR code') { return $true }
+              }
+            } catch {
+              return $false
+            }
+            return $false
+          }
+          $process = $null
+          $second = $null
+          try {
+            $process = Start-StockClient $photo
+            $handles = @()
+            for ($n = 0; $n -lt 100 -and $handles.Count -eq 0; $n++) {
+              if ($process.HasExited) { throw 'Pinned Telegram exited before showing a Qt window' }
+              $handles = @([StockPreflight]::QtWindows($process.Id))
+              if ($handles.Count -eq 0) { Start-Sleep -Milliseconds 250 }
+            }
+            if ($handles.Count -eq 0) { throw 'No stock Telegram Qt window on this hosted desktop' }
+            $viewer = $false
+            $login = $false
+            foreach ($h in $handles) {
+              $viewer = $viewer -or [StockPreflight]::IsMediaViewer($h)
+              $login = $login -or (HasLoginUI $h)
+            }
+            if (-not $viewer) {
+              # Also exercise single-instance delivery to the already-running,
+              # unauthenticated copy instead of just initial argument parsing.
+              $second = Start-StockClient $photo
+              for ($n = 0; $n -lt 48 -and -not $viewer; $n++) {
+                $handles = @([StockPreflight]::QtWindows($process.Id))
+                foreach ($h in $handles) { $viewer = $viewer -or [StockPreflight]::IsMediaViewer($h) }
+                if (-not $viewer) { Start-Sleep -Milliseconds 250 }
+              }
+              foreach ($h in $handles) { $login = $login -or (HasLoginUI $h) }
+            }
+            $gate = if ($viewer) { 'An accountless native Media Viewer was observed; separate actual MacRust A/B still required.' }
+                    elseif ($login) { 'Fresh stock Telegram reached sign-in UI; accountless local-file delivery did not open a native viewer.' }
+                    else { 'Fresh stock Qt client opened, but neither a native viewer nor readable sign-in UI was confirmed; accountless result inconclusive.' }
+            Write-Host ("Stock Telegram results: startup_qt=true viewer_seen=$viewer sign_in_ui_seen=$login. $gate")
+            Write-Host 'No test or personal account was created, authenticated, switched or read; no live viewer A/B was performed.'
+            $gate >> $env:GITHUB_STEP_SUMMARY
+          } finally {
+            foreach ($child in @($second, $process)) {
+              if ($null -ne $child -and -not $child.HasExited) {
+                try {
+                  $null = $child.CloseMainWindow()
+                  if (-not $child.WaitForExit(3000)) { $child.Kill(); $child.WaitForExit() }
+                } catch {
+                  Write-Warning 'Fresh hosted child cleanup did not complete before VM disposal'
+                }
+              }
+            }
+          }
