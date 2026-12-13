@@ -29,7 +29,7 @@ jobs:
               $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
             throw 'The DWM fixture requires disposable GitHub-hosted Windows x64.'
           }
-          $candidate = 'ed24223410641d973637c6998202117179ba0c0a'
+          $candidate = '1f919ec23850f25d459ad90eac341162d764639a'
           $head = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Wrong checkout SHA.' }
           $parent = (git rev-parse 'HEAD^').Trim()
@@ -46,6 +46,7 @@ jobs:
 
       - name: Run the one Windows DWM visual fixture
         run: |
+          $env:RUST_BACKTRACE = '1'
           $rust = '1.97.1-x86_64-pc-windows-msvc'
           rustup toolchain install $rust --profile minimal
           if ($LASTEXITCODE -ne 0) { throw 'Pinned x64 Rust toolchain unavailable.' }
