@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod files_logic;
+#[cfg(any(windows, test))]
+mod fullscreen_logic;
 mod icon_logic;
 mod net_logic;
 mod wifi_logic;
