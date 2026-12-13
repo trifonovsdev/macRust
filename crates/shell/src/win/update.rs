@@ -578,7 +578,7 @@ mod windows_release_check {
         let candidate = from_runner("MACRUST_CI_CANDIDATE");
         let fixture = from_runner("MACRUST_CI_FIXTURE");
         let candidate_version = current_version();
-        let legacy_version = Version::parse("0.8.1").unwrap();
+        let legacy_version = Version::parse("0.8.2").unwrap();
         assert!(candidate_version > legacy_version);
         assert_eq!(candidate.file_name().unwrap(), logic::EXE_ASSET);
         let checksum = logic::parse_sha256_file(&std::fs::read_to_string(sidecar(&candidate)).unwrap()).unwrap();
@@ -618,8 +618,9 @@ mod windows_release_check {
         assert!(old.wait_for_exit().success());
         // Drive the existing relaunch helper against the harmless fixture;
         // never run a desktop-replacement shell in this CI smoke script.
-        assert!(spawn_new(&backup, "0.8.1"));
-        wait_until(|| std::fs::read_to_string(dir.join("relaunched")).ok().filter(|s| s == "0.8.1"));
+        let legacy_text = legacy_version.to_string();
+        assert!(spawn_new(&backup, &legacy_text));
+        wait_until(|| std::fs::read_to_string(dir.join("relaunched")).ok().filter(|s| s == &legacy_text));
         println!("Verified Windows SHA-256, rejected mismatched payload, renamed running image, and relaunched fixture.");
 
         let fixture_folder = dir.join("Finder release smoke");
