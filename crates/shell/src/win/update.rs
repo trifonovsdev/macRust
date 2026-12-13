@@ -562,21 +562,166 @@ mod windows_release_check {
         pause();
     }
 
-    #[test]
-    #[ignore = "needs the release binary and safe fixture on a disposable Windows CI runner"]
-    fn windows_release_candidate() {
+    fn hosted_runner() -> PathBuf {
         let env_is = |k, v: &str| std::env::var(k).is_ok_and(|s| s == v);
         assert!(env_is("GITHUB_ACTIONS", "true") && env_is("RUNNER_ENVIRONMENT", "github-hosted")
             && env_is("RUNNER_OS", "Windows") && env_is("RUNNER_ARCH", "X64"),
-            "release smoke is for a fresh standard GitHub-hosted Windows x64 runner only");
-        let runner = std::fs::canonicalize(std::env::var_os("RUNNER_TEMP").expect("runner temp")).unwrap();
-        let from_runner = |name| {
-            let path = std::fs::canonicalize(std::env::var_os(name).expect("release test input")).unwrap();
-            assert!(path.starts_with(&runner));
-            path
+            "release smoke must use a disposable GitHub-hosted Windows x64 runner");
+        std::fs::canonicalize(std::env::var_os("RUNNER_TEMP").expect("runner temp")).unwrap()
+    }
+
+    fn from_runner(runner: &Path, name: &str) -> PathBuf {
+        let path = std::fs::canonicalize(std::env::var_os(name).expect("release test input")).unwrap();
+        assert!(path.starts_with(runner));
+        path
+    }
+
+    #[test]
+    #[ignore = "the real v0.8.2 starting and updating on a disposable standard Windows Actions VM"]
+    fn windows_legacy_entry_point() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
         };
-        let candidate = from_runner("MACRUST_CI_CANDIDATE");
-        let fixture = from_runner("MACRUST_CI_FIXTURE");
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+        use windows::core::PWSTR;
+
+        struct Handle(HANDLE);
+        impl Drop for Handle {
+            fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+        }
+
+        let runner = hosted_runner();
+        let candidate = from_runner(&runner, "MACRUST_CI_CANDIDATE");
+        let old_release = from_runner(&runner, "MACRUST_CI_LEGACY_RELEASE");
+        let version = current_version();
+        let old = Version::parse("0.8.2").unwrap();
+        assert!(old < version && version < Version::parse("0.8.3").unwrap());
+        assert_eq!(version.to_string(), "0.8.3-test.2");
+        assert_eq!(
+            sha256_file(&old_release).unwrap(),
+            "b6550ecdcf0ab869336bb536414018ad87731118e20ee209509617229c61e1e5",
+        );
+        let checksum = logic::parse_sha256_file(&std::fs::read_to_string(sidecar(&candidate)).unwrap()).unwrap();
+        assert_eq!(sha256_file(&candidate).unwrap(), checksum);
+        assert_eq!(candidate.file_name().unwrap(), logic::EXE_ASSET);
+
+        // These files belong only to the clean CI VM; never overwrite a
+        // pre-existing profile. Keep the runner's taskbar, tray and motion
+        // settings alone. The real shell still creates its own menu and Dock.
+        let data = super::super::util::data_dir();
+        assert!(!data.join("workarea-forced.txt").exists()
+            && !data.join("taskbar-state.txt").exists() && !data.join("min-animation-off.txt").exists());
+        let opts = b"version = 7\nhide_taskbar = false\nreserve_dock_space = false\ntray_icons = false\nbanners = false\nauto_update = true\nwindow_opening = true\nfile_manager = macrust\n";
+        let settings_path = data.join("settings.txt");
+        std::fs::OpenOptions::new().create_new(true).write(true).open(&settings_path).unwrap()
+            .write_all(opts).unwrap();
+        let motion = (
+            super::super::genie::spi_min_animate(),
+            super::super::system::animation_effects_enabled(),
+        );
+        let taskbar = || unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok() }
+            .map(|w| unsafe { IsWindowVisible(w) }.as_bool());
+        let taskbar_before = taskbar();
+        let stage = update_dir().unwrap();
+        assert!(std::fs::read_dir(&stage).unwrap().next().is_none(), "expected a clean runner, not an installed profile");
+        let ready = stage.join(logic::update_file_name(&version));
+        std::fs::copy(&candidate, &ready).unwrap();
+        std::fs::write(sidecar(&ready), format!("{checksum}  macrust.exe\n")).unwrap();
+
+        let dir = runner.join(format!("legacy-entry-point-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fresh CI installation directory");
+        let installed = dir.join(logic::EXE_ASSET);
+        std::fs::copy(old_release, &installed).unwrap();
+        let installed = std::fs::canonicalize(installed).unwrap();
+
+        // Run the unmodified official v0.8.2 binary as the user normally
+        // does. Its legitimate startup updater uses our verified test
+        // payload and restarts the just-installed candidate. No alternate
+        // update server, interception or change to verification rules.
+        let mut legacy = Process(Command::new(&installed).spawn().unwrap());
+        let prior_pid = legacy.0.id();
+        wait_until(|| {
+            if sha256_file(&installed).is_ok_and(|s| s == checksum) {
+                Some(())
+            } else {
+                assert!(legacy.0.try_wait().unwrap().is_none(), "v0.8.2 exited without replacing its installed file");
+                None
+            }
+        });
+        assert!(legacy.wait_for_exit().success());
+        let log_path = data.join("log.txt");
+        let logs = wait_until(|| std::fs::read_to_string(&log_path).ok().filter(|s| {
+            s.contains("updated from 0.8.2 to 0.8.3-test.2")
+                && s.contains("starting 0.8.3-test.2") && s.lines().any(|l| l.ends_with(" started"))
+        }));
+        assert!(logs.contains("update: applying macrust-0.8.3-test.2.exe at start"));
+
+        let visible = |title| unsafe { FindWindowW(w!("macRustSurface"), title).ok() }
+            .filter(|&w| unsafe { IsWindowVisible(w) }.as_bool());
+        let pid_of = |hwnd| {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+            pid
+        };
+        let (bar, pid, h) = wait_until(|| {
+            let bar = visible(w!("macRust menu bar"))?;
+            let dock = visible(w!("macRust dock"))?;
+            let pid = pid_of(bar);
+            if pid == 0 || pid == prior_pid || pid_of(dock) != pid { return None; }
+            let h = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid).ok()? });
+            let mut name = vec![0u16; 32768];
+            let mut n = name.len() as u32;
+            unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut n).ok()?; }
+            let identity = std::path::PathBuf::from(String::from_utf16_lossy(&name[..n as usize]));
+            (std::fs::canonicalize(identity).ok()? == installed).then_some((bar, pid, h))
+        });
+        assert_eq!(sha256_file(&installed).unwrap(), checksum);
+        assert_eq!(taskbar(), taskbar_before, "shell must not hide this test VM's taskbar");
+        println!("Official 0.8.2 performed its actual startup update and relaunched {version}; visible menu bar and Dock belong to the exact installed candidate.");
+
+        let click = |hwnd: HWND, x: i32, y: i32| {
+            assert_eq!(pid_of(hwnd), pid, "never interact with unrelated window");
+            let pt = LPARAM((x as u16 as usize | ((y as u16 as usize) << 16)) as isize);
+            unsafe {
+                PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), pt).unwrap();
+                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), pt).unwrap();
+                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), pt).unwrap();
+            }
+        };
+        let mut r = RECT::default();
+        unsafe { GetClientRect(bar, &mut r).unwrap(); }
+        let scale = (unsafe { GetDpiForWindow(bar) }.max(96) as f32) / 96.0;
+        click(bar, (10.0 * scale).round() as i32, r.bottom / 2);
+        let menu = wait_until(|| visible(w!("macRust menu")).filter(|w| pid_of(*w) == pid));
+        unsafe { GetClientRect(menu, &mut r).unwrap(); }
+        // "Quit macRust" is the last visible row of this menu. Use its
+        // normal handling instead of sending a system-wide shutdown.
+        let delta = (macrust_ui::menu::MARGIN_BOTTOM + 16.0) * scale;
+        click(menu, r.right / 2, r.bottom - delta.round() as i32);
+        assert_eq!(unsafe { WaitForSingleObject(h.0, 15_000) }, WAIT_OBJECT_0, "shell did not quit through its own menu");
+        let mut code = u32::MAX;
+        unsafe { GetExitCodeProcess(h.0, &mut code).unwrap(); }
+        assert_eq!(code, 0);
+        assert_eq!(taskbar(), taskbar_before);
+        assert_eq!(motion, (super::super::genie::spi_min_animate(), super::super::system::animation_effects_enabled()));
+        assert_eq!(std::fs::read(&settings_path).unwrap(), opts, "existing macRust preferences changed");
+        assert!(!ready.exists() && !sidecar(&ready).exists());
+        assert_eq!(sha256_file(&candidate).unwrap(), checksum);
+        assert!(std::fs::read_to_string(log_path).unwrap().lines().any(|l| l.ends_with(" stopped")));
+        println!("Quit through macRust's real menu. Taskbar visibility, Windows motion options and macRust settings unchanged.");
+    }
+
+    #[test]
+    #[ignore = "needs the release binary and safe fixture on a disposable Windows CI runner"]
+    fn windows_release_candidate() {
+        let runner = hosted_runner();
+        let candidate = from_runner(&runner, "MACRUST_CI_CANDIDATE");
+        let fixture = from_runner(&runner, "MACRUST_CI_FIXTURE");
         let candidate_version = current_version();
         let legacy_version = Version::parse("0.8.2").unwrap();
         assert!(candidate_version > legacy_version);
