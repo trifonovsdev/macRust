@@ -387,15 +387,23 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let text = String::from_utf16_lossy(units);
             let mut parts = text.split('\0');
             if cds.dwData == MOVE_TAG {
-                let Some((id, dir, anchor)) = parts.next().and_then(|p| {
+                let Some((id, dir, anchor, below)) = parts.next().and_then(|p| {
                     let id = p.parse::<isize>().ok()?;
                     let dir = match parts.next()? {
                         "min" => Dir::Minimize,
                         "show" => Dir::Restore,
                         _ => return None,
                     };
-                    let anchor = Anchor::parse(parts.next()?)?;
-                    (parts.next().is_none() && anchor.width != 0).then_some((id, dir, anchor))
+                    let raw = parts.next()?;
+                    let anchor = if raw.is_empty() { None } else {
+                        Some(Anchor::parse(raw).filter(|a| a.width != 0)?)
+                    };
+                    let below = if let Some(raw) = parts.next() {
+                        Some(super::util::hwnd_from_isize(raw.parse::<isize>().ok()?))
+                    } else {
+                        None
+                    };
+                    parts.next().is_none().then_some((id, dir, anchor, below))
                 }) else { return LRESULT(0) };
                 // Never act on a handle outside this process's Finder map.
                 let target = super::util::hwnd_from_isize(id);
@@ -405,7 +413,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let accepted = MOVES.with(|p| {
                     let mut p = p.borrow_mut();
                     if p.len() >= 16 { return false }
-                    p.push((target, dir, anchor));
+                    p.push(MoveRequest { target, dir, anchor, below });
                     true
                 });
                 if !accepted {
@@ -441,8 +449,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_MOVE => {
             let pending = MOVES.with(|p| std::mem::take(&mut *p.borrow_mut()));
-            for (target, dir, anchor) in pending {
-                window::dock_move(target, dir, anchor);
+            for MoveRequest { target, dir, anchor, below } in pending {
+                window::dock_move(target, dir, anchor, below);
             }
             LRESULT(0)
         }
@@ -499,9 +507,16 @@ impl Origin {
     }
 }
 
+struct MoveRequest {
+    target: HWND,
+    dir: Dir,
+    anchor: Option<Anchor>,
+    below: Option<HWND>,
+}
+
 thread_local! {
     static PENDING: RefCell<Vec<OpenRequest>> = const { RefCell::new(Vec::new()) };
-    static MOVES: RefCell<Vec<(HWND, Dir, Anchor)>> = const { RefCell::new(Vec::new()) };
+    static MOVES: RefCell<Vec<MoveRequest>> = const { RefCell::new(Vec::new()) };
 }
 
 fn find_host() -> Option<HWND> {
@@ -733,10 +748,14 @@ pub fn owns_window(target: HWND) -> bool {
 
 /// A direct Dock action for one of our own windows, not a command to an
 /// arbitrary HWND. The Finder checks the target in its local window map again.
-pub fn dock_move(target: HWND, dir: Dir, anchor: Anchor) -> bool {
+pub fn dock_move(target: HWND, dir: Dir, anchor: Option<Anchor>, below: Option<HWND>) -> bool {
     let Some(host) = owned_host(target) else { return false };
     let verb = if dir == Dir::Minimize { "min" } else { "show" };
-    let payload = format!("{}\0{verb}\0{}", super::util::hwnd_to_isize(target), anchor.arg());
+    let mut payload = format!("{}\0{verb}\0{}", super::util::hwnd_to_isize(target), anchor.map(Anchor::arg).unwrap_or_default());
+    if let Some(dock) = below {
+        payload.push('\0');
+        payload.push_str(&super::util::hwnd_to_isize(dock).to_string());
+    }
     send(host, MOVE_TAG, &payload, 60, dir == Dir::Restore)
 }
 
@@ -745,6 +764,13 @@ pub(super) fn sample_dock_anchor(target: HWND) -> Option<Anchor> {
     owned_host(target)?;
     let geo = motion::Geometry::measure(target)?;
     Some(motion::sample_anchor(geo.monitor, window::scale_of(target)))
+}
+
+#[cfg(test)]
+pub(super) fn sample_dock_cover(target: HWND, anchor: Anchor, below: HWND) -> bool {
+    owned_host(target).is_some()
+        && motion::Geometry::measure(target)
+            .is_some_and(|g| g.cover(anchor, Some(below), window::scale_of(target)).is_some())
 }
 
 /// What the shell would hand to Explorer, as (folder, item to select) when

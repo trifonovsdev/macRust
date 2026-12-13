@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use macrust_ui::genie::own_frame_interval;
+use macrust_ui::genie::cover_frame_interval;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -45,6 +45,10 @@ pub(super) struct Timing {
 
 impl Timing {
     pub fn read() -> Self {
+        Self::cover(false)
+    }
+
+    pub fn cover(large: bool) -> Self {
         let mut info = DWM_TIMING_INFO {
             cbSize: size_of::<DWM_TIMING_INFO>() as u32,
             ..Default::default()
@@ -55,7 +59,7 @@ impl Timing {
         } else {
             60.0
         };
-        let every = own_frame_interval(hz);
+        let every = cover_frame_interval(hz, large);
         let mut frequency = 0i64;
         let mut qpc = 0i64;
         let has_qpc = unsafe {
@@ -66,7 +70,9 @@ impl Timing {
         let vblank = info.qpcVBlank as i64;
         let delay = if has_clock && has_qpc && frequency > 0 && vblank > 0 && qpc >= vblank {
             let period = (frequency as f64 * every.as_secs_f64()).round().max(1.0) as i64;
-            let lead = frequency / 250; // Four ms of lead for the bounded software frame.
+            // Start the large software frame a little earlier; the frame
+            // cap still divides the actual compositor refresh rate.
+            let lead = if large { frequency / 125 } else { frequency / 250 };
             let ticks = (period - (qpc - vblank).rem_euclid(period) - lead).rem_euclid(period);
             Duration::from_secs_f64(ticks as f64 / frequency as f64)
         } else {

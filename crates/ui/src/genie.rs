@@ -147,26 +147,51 @@ pub fn visible(p: &Path, f: &Frame) -> bool {
 pub struct OwnPath {
     path: Path,
     surface: WinRect,
+    /// The maximized client can extend below the top of the Dock. At rest
+    /// retain that strip underneath the real Dock; it enters the throat
+    /// continuously instead of disappearing on the first frame.
+    rest_clip: f32,
 }
 
 impl OwnPath {
-    /// No split across displays, clipped final frames or huge allocations.
-    /// The caller falls back to the native transition if this refuses a path.
+    /// A normal window can use the existing bounded software path.
     pub fn new(win: WinRect, monitor: WinRect, dock: Anchor, scale: f32, reduce_motion: bool) -> Option<Self> {
+        Self::bounded(win, monitor, dock, scale, reduce_motion, false, false)
+    }
+
+    /// The large-window path uses measured physical client pixels, not
+    /// workspace coordinates or a stretched normal-sized snapshot.
+    /// The host must place the cover *under* the Dock before allowing overlap.
+    pub fn maximized(win: WinRect, monitor: WinRect, dock: Anchor, scale: f32, below_dock: bool) -> Option<Self> {
+        Self::bounded(win, monitor, dock, scale, false, true, below_dock)
+    }
+
+    fn bounded(
+        win: WinRect, monitor: WinRect, dock: Anchor, scale: f32,
+        reduce_motion: bool, large: bool, below_dock: bool,
+    ) -> Option<Self> {
         let (mx, my, mw, mh) = (monitor.x as i64, monitor.y as i64, monitor.w as i64, monitor.h as i64);
         let (x, y, w, h) = (win.x as i64, win.y as i64, win.w as i64, win.h as i64);
         let (ax, ay, width, clip) = (dock.center.x as i64, dock.center.y as i64, dock.width as i64, dock.clip as i64);
         let (right, bottom) = (mx + mw, my + mh);
         let dock_zone = (180.0 * scale) as i64;
         let half = (width + 1) / 2;
+        // Never allocate/warp a 4K frame on the Finder's UI thread. The
+        // regular path keeps its old limit and a large maximized frame has
+        // its own pixel budget and lower frame cap. Slow PCs can opt out at
+        // runtime before or during the checked handoff.
+        let (source_cap, surface_cap) = if large {
+            (if wide_sampler_available() { 3_686_400 } else { 2_073_600 }, 3_932_160)
+        } else {
+            (1_260_000, 2_400_000)
+        };
+        let rest_clip = (y + h).max(clip);
         if reduce_motion || !(0.75..=4.0).contains(&scale) || !(8..=512).contains(&width)
             || !(1..=8192).contains(&mw) || !(1..=8192).contains(&mh)
             || [mx, my, right, bottom].into_iter().any(|c| c.abs() > (1 << 20))
-            // This is a CPU warp and per-pixel layered upload. Keep it in
-            // the range where it can meet a presentation deadline rather
-            // than trying to animate a maximized 4K or high-DPI window.
-            || w < 64 || h < 64 || w * h > 1_260_000
-            || x < mx || x + w > right || y < my || y + h > clip || clip > bottom
+            || w < 64 || h < 64 || w * h > source_cap
+            || x < mx || x + w > right || y < my || y >= clip || rest_clip > bottom
+            || (y + h > clip && !below_dock)
             || ax - width / 2 < mx || ax + half > right
             || !(bottom - dock_zone..bottom).contains(&ay) || clip < bottom - dock_zone
             || (ay - clip).abs() > (100.0 * scale) as i64
@@ -176,11 +201,11 @@ impl OwnPath {
         let margin = (SHADOW_REACH * scale).ceil() as i64;
         let left = (x.min(ax - half) - margin).max(mx);
         let right = ((x + w).max(ax + half) + margin).min(right);
-        let top = (y - margin).max(my);
-        if (right - left) * (clip - top) > 2_400_000 {
+        let top = if large { y } else { (y - margin).max(my) };
+        if (right - left) * (rest_clip - top) > surface_cap {
             return None;
         }
-        let surface = WinRect { x: left.try_into().ok()?, y: top.try_into().ok()?, w: (right - left) as i32, h: (clip - top) as i32 };
+        let surface = WinRect { x: left.try_into().ok()?, y: top.try_into().ok()?, w: (right - left) as i32, h: (rest_clip - top) as i32 };
         let path = Path {
             win: Rect { x: win.x as f32, y: win.y as f32, w: win.w as f32, h: win.h as f32 },
             icon: Rect { x: ax as f32 - width as f32 * 0.5, y: ay as f32 - width as f32 * 0.5, w: width as f32, h: width as f32 },
@@ -189,7 +214,12 @@ impl OwnPath {
             dock_visible: true,
             scale,
         };
-        Some(Self { path, surface })
+        Some(Self { path, surface, rest_clip: rest_clip as f32 })
+    }
+
+    fn path_for(self, phase: f32) -> Path {
+        let t = smooth(phase / 0.36);
+        Path { clip: lerp(self.rest_clip, self.path.clip, t), ..self.path }
     }
 
     pub fn surface(self) -> WinRect {
@@ -214,8 +244,9 @@ impl OwnPath {
     /// not even a shadow pixel leaks across the Dock lip.
     pub fn draw(self, src: &Snapshot, phase: f32, dst: &mut Dst) -> Bounds {
         let f = self.frame(phase);
-        if !visible(&self.path, &f) { return Bounds::default() }
-        draw_inner::<false>(src, &self.path, &f, dst, true)
+        let p = self.path_for(phase);
+        if !visible(&p, &f) { return Bounds::default() }
+        draw_inner::<false>(src, &p, &f, dst, true)
     }
 
     /// Renders the next frame in a transparent overlay. The buffer must
@@ -225,8 +256,9 @@ impl OwnPath {
     pub fn draw_layer(self, src: &Snapshot, phase: f32, dst: &mut Dst, previous: Bounds) -> Bounds {
         clear(dst, previous);
         let f = self.frame(phase);
-        if !visible(&self.path, &f) { return Bounds::default() }
-        draw_inner::<true>(src, &self.path, &f, dst, true)
+        let p = self.path_for(phase);
+        if !visible(&p, &f) { return Bounds::default() }
+        draw_inner::<true>(src, &p, &f, dst, true)
     }
 }
 
@@ -235,8 +267,17 @@ pub const OWN_DURATION: Duration = Duration::from_millis(350);
 /// Use a whole number of compositor refreshes per raster, at most 75 updates
 /// per second. E.g. 120 Hz → 60 and 144 Hz → 72, not alternating vblanks.
 pub fn own_frame_interval(hz: f64) -> Duration {
+    cover_frame_interval(hz, false)
+}
+
+/// Larger covers leave more room for the DWM upload, without alternating
+/// between vblanks at 120 Hz or 144 Hz.
+pub fn cover_frame_interval(hz: f64, large: bool) -> Duration {
     let hz = if (24.0..=360.0).contains(&hz) { hz } else { 60.0 };
-    Duration::from_secs_f64((hz / 75.0).ceil() / hz)
+    let cap = if large { 60.0 } else { 75.0 };
+    // A reported 60.01 or 120.01 Hz is the same divisor class as 60/120,
+    // not a reason to double/third the presentation interval.
+    Duration::from_secs_f64((hz / cap - 0.002).ceil().max(1.0) / hz)
 }
 
 /// A missed frame can be a one-off scheduler delay. Repeated pressure means
@@ -314,8 +355,24 @@ impl Snapshot {
     /// corners. Pack the BGRA and classify the few affected rows without a
     /// second full-size alpha scan on the click-to-first-frame path.
     pub fn from_finder_bgra(pixels: &[u32], w: usize, h: usize, radius: f32) -> Self {
-        assert_eq!(pixels.len(), w * h, "Finder snapshot size");
-        let mut px: Vec<_> = pixels.iter().flat_map(|&p| (p | 0xff00_0000).to_le_bytes()).collect();
+        Self::from_finder_region(pixels, (w, h), (0, 0), (w, h), radius).expect("Finder snapshot size")
+    }
+
+    /// Trim only physically off-monitor pixels, using the original client
+    /// row stride. This preserves the right/bottom pixels and DPI exactly.
+    pub fn from_finder_region(
+        pixels: &[u32], (stride, rows): (usize, usize), (x, y): (usize, usize),
+        (w, h): (usize, usize), radius: f32,
+    ) -> Option<Self> {
+        let bottom = y.checked_add(h)?;
+        let right = x.checked_add(w)?;
+        if w == 0 || h == 0 || pixels.len() != stride.checked_mul(rows)? || right > stride || bottom > rows {
+            return None;
+        }
+        let mut px = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+        for row in pixels.chunks_exact(stride).skip(y).take(h) {
+            px.extend(row[x..right].iter().flat_map(|&p| (p | 0xff00_0000).to_le_bytes()));
+        }
         round_corners(&mut px, w, h, radius);
         let ri = radius.ceil() as usize;
         let mut opaque = vec![true; h];
@@ -326,7 +383,7 @@ impl Snapshot {
                     .chain(row[(w - ri) * 4..].chunks_exact(4)).all(|c| c[3] == 255);
             }
         }
-        Self { w, h, levels: vec![(w, px)], opaque }
+        Some(Self { w, h, levels: vec![(w, px)], opaque })
     }
 
     pub fn has_levels(&self) -> bool {
@@ -768,8 +825,38 @@ fn resample_row<const CLEAR: bool>(src: &Snapshot, sr: usize, l: f32, r: f32, ro
     }
     // Two taps on all four channels at once: two channels per u32, in
     // 16-bit lanes (255 * 256 still fits a lane).
-    let mut u = u0 + f0 * dstep;
-    for d in fast.chunks_exact_mut(4) {
+    sample_opaque_row(line, fast, u0 + f0 * dstep, dstep);
+}
+
+fn wide_sampler_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { std::is_x86_feature_detected!("avx2") }
+    #[cfg(not(target_arch = "x86_64"))]
+    { false }
+}
+
+fn sample_opaque_row(line: &[u8], out: &mut [u8], u: i64, step: i64) {
+    #[cfg(target_arch = "x86_64")]
+    let count = out.len() / 4;
+    #[cfg(target_arch = "x86_64")]
+    let prefix = if count >= 24 && wide_sampler_available() && step > 0 && step <= i64::from(i32::MAX)
+        && u >= 0 && u + (count as i64 - 1) * step < (((line.len() / 4 - 1) as i64) << 16)
+        && u + (count as i64 - 1) * step <= i64::from(i32::MAX)
+    {
+        let n = count - count % 8;
+        // The clipped coordinates above prove that both taps and the
+        // eight-lane positions are in bounds. Baseline x64 keeps the exact
+        // same fixed-point arithmetic on the scalar path.
+        unsafe { sample_opaque_wide(line, &mut out[..n * 4], u as i32, step as i32); }
+        n
+    } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let prefix = 0usize;
+    sample_opaque_scalar(line, &mut out[prefix * 4..], u + prefix as i64 * step, step);
+}
+
+fn sample_opaque_scalar(line: &[u8], out: &mut [u8], mut u: i64, step: i64) {
+    for d in out.chunks_exact_mut(4) {
         let i = (u >> 16) as usize * 4;
         let fr = ((u >> 8) & 0xff) as u32;
         let ab = &line[i..i + 8];
@@ -778,7 +865,44 @@ fn resample_row<const CLEAR: bool>(src: &Snapshot, sr: usize, l: f32, r: f32, ro
         let rb = (((a & 0x00ff_00ff) * (256 - fr) + (b & 0x00ff_00ff) * fr + 0x0080_0080) >> 8) & 0x00ff_00ff;
         let ga = (((a >> 8) & 0x00ff_00ff) * (256 - fr) + ((b >> 8) & 0x00ff_00ff) * fr + 0x0080_0080) & 0xff00_ff00;
         d.copy_from_slice(&(rb | ga).to_le_bytes());
-        u += dstep;
+        u += step;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sample_opaque_wide(line: &[u8], out: &mut [u8], u: i32, step: i32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mask = _mm256_set1_epi32(0x00ff_00ff);
+        let round = _mm256_set1_epi32(0x0080_0080);
+        let ff = _mm256_set1_epi32(255);
+        let b256 = _mm256_set1_epi32(256);
+        let mut at = _mm256_add_epi32(_mm256_set1_epi32(u), _mm256_mullo_epi32(
+            _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(step),
+        ));
+        let d = _mm256_set1_epi32(step.wrapping_mul(8));
+        let base = line.as_ptr().cast::<i32>();
+        for row in out.chunks_exact_mut(32) {
+            let at_px = _mm256_srli_epi32::<16>(at);
+            let weight = _mm256_and_si256(_mm256_srli_epi32::<8>(at), ff);
+            let keep = _mm256_sub_epi32(b256, weight);
+            let a = _mm256_i32gather_epi32::<4>(base, at_px);
+            let b = _mm256_i32gather_epi32::<4>(base, _mm256_add_epi32(at_px, _mm256_set1_epi32(1)));
+            let blend = |a, b| {
+                _mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(_mm256_and_si256(a, mask), keep),
+                        _mm256_mullo_epi32(_mm256_and_si256(b, mask), weight),
+                    ),
+                    round,
+                )
+            };
+            let rb = _mm256_and_si256(_mm256_srli_epi32::<8>(blend(a, b)), mask);
+            let ga = _mm256_andnot_si256(mask, blend(_mm256_srli_epi32::<8>(a), _mm256_srli_epi32::<8>(b)));
+            _mm256_storeu_si256(row.as_mut_ptr().cast::<__m256i>(), _mm256_or_si256(rb, ga));
+            at = _mm256_add_epi32(at, d);
+        }
     }
 }
 
@@ -924,6 +1048,84 @@ mod tests {
             assert_eq!(prev_slow, prev_fast, "bounds at phase {phase:.3}");
             let mismatch = slow_out.px.iter().zip(fast_out.px.iter()).position(|(l, r)| l != r);
             assert!(mismatch.is_none(), "pixel mismatch at phase {phase:.3} in byte {mismatch:?}");
+        }
+    }
+
+    #[test]
+    fn maximized_cover_preserves_bottom_under_dock_then_clears_all() {
+        let monitor = WinRect { x: -640, y: -100, w: 640, h: 480 };
+        let win = WinRect { x: -640, y: -80, w: 640, h: 460 };
+        let anchor = Anchor {
+            center: crate::launch::Point { x: -220, y: 352 },
+            width: 52,
+            clip: 320,
+        };
+        assert!(OwnPath::new(win, monitor, anchor, 1.0, false).is_none());
+        assert!(OwnPath::maximized(win, monitor, anchor, 1.0, false).is_none());
+        let path = OwnPath::maximized(win, monitor, anchor, 1.0, true).unwrap();
+        let r = path.surface();
+        assert_eq!(r.y + r.h, win.y + win.h);
+        assert!(path.path_for(0.18).clip < path.path_for(0.0).clip);
+        assert_eq!(path.path_for(0.36).clip, anchor.clip as f32);
+        let source_size = (win.w * win.h) as usize;
+        let pixels: Vec<_> = (0..source_size).map(|p| (p as u32 & 0x00ff_ffff) | 0xff00_0000).collect();
+        let mut source = Snapshot::from_finder_bgra(&pixels, win.w as usize, win.h as usize, 0.0);
+        source.build_levels_owned();
+        let mut buffer = vec![0; (r.w * r.h * 4) as usize];
+        let mut dst = Dst { px: &mut buffer, w: r.w as usize, h: r.h as usize, x: r.x, y: r.y };
+        let first = path.draw_layer(&source, 0.0, &mut dst, Bounds::default());
+        let bottom = ((win.y + win.h - 1 - r.y) * r.w * 4) as usize;
+        assert_eq!(&dst.px[bottom..bottom + win.w as usize * 4], &source.pixels()[source.pixels().len() - win.w as usize * 4..]);
+        let mid = path.draw_layer(&source, 0.36, &mut dst, first);
+        assert!(dst.px[((anchor.clip - r.y) * r.w * 4) as usize..].iter().all(|&b| b == 0));
+        assert!(path.draw_layer(&source, 1.0, &mut dst, mid).is_empty());
+        assert!(dst.px.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn large_cover_checks_pixel_cap_monitor_and_dpi() {
+        let m = WinRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let a = Anchor { center: crate::launch::Point { x: 960, y: 1040 }, width: 54, clip: 1002 };
+        assert!(OwnPath::maximized(m, m, a, 1.5, true).is_some());
+        assert!(OwnPath::maximized(WinRect { x: -20, ..m }, m, a, 1.5, true).is_none());
+        let different = Anchor { center: crate::launch::Point { x: 1950, ..a.center }, ..a };
+        assert!(OwnPath::maximized(m, m, different, 1.5, true).is_none());
+        assert!(OwnPath::maximized(m, m, a, 0.0, true).is_none());
+        let uhd = WinRect { x: 0, y: 0, w: 3840, h: 2160 };
+        let a4 = Anchor { center: crate::launch::Point { x: 1920, y: 2120 }, width: 64, clip: 2082 };
+        assert!(OwnPath::maximized(uhd, uhd, a4, 2.0, true).is_none());
+        assert!((cover_frame_interval(144.0, true).as_secs_f64() - 3.0 / 144.0).abs() < 1e-8);
+        assert!((cover_frame_interval(120.0, true).as_secs_f64() - 1.0 / 60.0).abs() < 1e-8);
+        assert!(cover_frame_interval(60.01, true) < Duration::from_millis(17));
+        assert!(cover_frame_interval(120.01, true) < Duration::from_millis(17));
+    }
+
+    #[test]
+    fn cropped_snapshot_uses_real_stride_and_checked_bounds() {
+        let source: Vec<_> = (0..35).collect::<Vec<u32>>();
+        let p = Snapshot::from_finder_region(&source, (7, 5), (2, 1), (3, 3), 0.0).unwrap();
+        let samples: Vec<_> = p.pixels().chunks_exact(4).map(|px| (px[0], px[3])).collect();
+        assert_eq!(samples, [9u8, 10, 11, 16, 17, 18, 23, 24, 25].map(|n| (n,255)));
+        assert!(Snapshot::from_finder_region(&source, (7, 5), (6, 1), (3, 3), 0.0).is_none());
+        assert!(Snapshot::from_finder_region(&source, (6, 5), (0, 0), (1, 1), 0.0).is_none());
+        assert!(Snapshot::from_finder_region(&source, (7, 5), (usize::MAX, 1), (3, 3), 0.0).is_none());
+    }
+
+    #[test]
+    fn wide_opaque_resampling_matches_scalar_including_tails() {
+        let mut entropy = 0xffd0_5556u32;
+        let line: Vec<_> = (0..2048).flat_map(|_| {
+            entropy = entropy.wrapping_mul(1664525).wrapping_add(1013904223);
+            (entropy | 0xff00_0000).to_le_bytes()
+        }).collect();
+        for count in [23, 24, 25, 99, 511] {
+            for step in [811, 16139, 65536, 108810] {
+                let mut wanted = vec![0u8; count * 4];
+                let mut actual = wanted.clone();
+                sample_opaque_scalar(&line, &mut wanted, 36149, step);
+                sample_opaque_row(&line, &mut actual, 36149, step);
+                assert_eq!(actual, wanted);
+            }
         }
     }
 

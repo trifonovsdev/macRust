@@ -195,7 +195,9 @@ pub fn foreground_is_fullscreen(own_pid: u32) -> bool {
         }
         let mut pid = 0;
         windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == own_pid {
+        // The Finder is another macRust process. A maximized Finder whose
+        // resize border reaches the screen edges must not hide its own Dock.
+        if pid == own_pid || super::files::owns_window(h) {
             return false;
         }
         let mut wr = RECT::default();

@@ -31,17 +31,11 @@
 //! at the start of DWM's cycle, racing the composition for the update, and
 //! its documented return values disagree with Microsoft's own sample.
 //!
-//! Minimize: the thumbnail covers the window first (DwmFlush waits for that
-//! composition), then the window minimizes under it. A title-bar button is
-//! seen by the mouse hook (`minbutton.rs`): the thumbnail is registered on
-//! the press and shown on the release, before the app gets it. Win+Down and
-//! app-initiated minimizes are seen through HSHELL_GETMINRECT (before the
-//! window hides, where Windows sends it) or EVENT_SYSTEM_MINIMIZESTART
-//! (after: the desktop shows for the event's latency; the trace says so).
-//! Restore: the thumbnail of the minimized window grows out of the icon,
-//! the window is restored under its last frame, the thumbnail moves onto
-//! the window's real frame once it is seen shown, and goes a frame later
-//! (both show the same live surface by then).
+//! Minimize/restore are initiated only by an explicit Dock gesture. The
+//! thumbnail covers the shown window before the ordinary minimize request.
+//! Restore covers its measured pre-minimize frame, never a guess at the
+//! workspace geometry. While a target is already being restored elsewhere,
+//! drop the thumbnail instead of animating over a visible window.
 //!
 //! DWM keeps the last picture of a minimized window for its thumbnail, as it
 //! does for taskbar previews (Microsoft Q&A 106803, moderator answer); that
@@ -58,11 +52,13 @@
 //! already off and client animation is allowed. It never changes either
 //! global setting or the other program's DWM attributes.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use macrust_ui::WinRect;
 use macrust_ui::scale::{self, Crop, Dir, Pacing, Path, Rect};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -71,19 +67,23 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetCompositionTimingInfo, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmSetWindowAttribute, DwmUpdateThumbnailProperties,
 };
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, RDW_ERASE, RDW_ERASENOW, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    RDW_ERASE, RDW_ERASENOW, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread, INFINITE, SetEvent,
     SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA,
     LWA_COLORKEY, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOWPLACEMENT, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -97,6 +97,7 @@ pub const WM_APP_SCALE: u32 = WM_APP + 19;
 
 /// More windows than this at once (Win+M) minimize without it.
 const MAX_RUNS: usize = 8;
+const REMEMBERED_FRAMES: usize = 64;
 /// A thumbnail shown over a window waits this long for the window to minimize.
 const WAIT_S: f32 = 0.4;
 /// Restore: frames the window must be seen shown before its thumbnail goes.
@@ -117,6 +118,18 @@ const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 
 pub(super) fn dock_animation_allowed() -> bool {
     macrust_ui::launch::dock_thumbnail_allowed(super::system::animation_effects_enabled(), genie::spi_min_animate())
+}
+
+pub(super) fn dock_native_reason() -> &'static str {
+    if !super::system::animation_effects_enabled() {
+        "general motion off"
+    } else {
+        match genie::spi_min_animate() {
+            Some(true) => "the application's native minimize animation is enabled",
+            None => "Windows did not report its minimize animation policy",
+            Some(false) => "no usable owned thumbnail path",
+        }
+    }
 }
 
 /// The smoke test supplies a known window of its own separate Finder child.
@@ -391,13 +404,14 @@ struct Target {
     raw: isize,
     pid: u32,
     tid: u32,
+    maximized: bool,
 }
 
 impl Target {
     fn new(hwnd: HWND) -> Option<Self> {
         let mut pid = 0;
         let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        (pid != 0 && tid != 0).then_some(Self { raw: hwnd_to_isize(hwnd), pid, tid })
+        (pid != 0 && tid != 0).then_some(Self { raw: hwnd_to_isize(hwnd), pid, tid, maximized: false })
     }
 
     fn current(self) -> Option<HWND> {
@@ -414,28 +428,81 @@ impl Target {
 
     fn restore(self, activate_from: Option<isize>) {
         if let Some(h) = self.current().filter(|&h| winops::is_minimized(h)) {
-            unsafe {
-                let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
-                if activate_from.is_some_and(|f| hwnd_to_isize(GetForegroundWindow()) == f) {
-                    let _ = SetForegroundWindow(h);
-                }
-            }
+            let activate = match activate_from {
+                Some(f) if hwnd_to_isize(unsafe { GetForegroundWindow() }) == f => true,
+                Some(_) => return, // A newer foreground gesture wins.
+                None => false,
+            };
+            // SW_SHOWNOACTIVATE can show a normal window; it is not a
+            // documented non-activating maximized restore. The UI routes
+            // such secondary group members down its ordinary native path.
+            if self.maximized && !activate { return; }
+            let cmd = if self.maximized { SW_MAXIMIZE } else if activate { SW_RESTORE } else { SW_SHOWNOACTIVATE };
+            unsafe { let _ = ShowWindowAsync(h, cmd); }
         }
     }
 }
 
-/// One window to animate.
+/// Placement information that's meaningful even while the target is iconic.
+/// GetWindowPlacement doesn't provide a reliable "was maximized" flag; use
+/// the actual presented rectangle (before our Dock command) or don't animate.
+#[derive(Clone, Copy, PartialEq)]
+struct Placement {
+    normal: RECT,
+    monitor: RECT,
+    work: RECT,
+    dpi: u32,
+}
+
+impl Placement {
+    fn read(h: HWND) -> Option<Self> {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            GetWindowPlacement(h, &mut p).ok()?;
+            if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONULL), &mut m).as_bool() {
+                return None;
+            }
+            let dpi = GetDpiForWindow(h);
+            (dpi != 0).then_some(Self { normal: p.rcNormalPosition, monitor: m.rcMonitor, work: m.rcWork, dpi })
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DockFrame {
+    target: Target,
+    pub frame: WinRect,
+    pub borders: (i32, i32, i32, i32),
+    stamp: Placement,
+}
+
+impl DockFrame {
+    pub fn shown(hwnd: HWND) -> Option<Self> {
+        if winops::is_minimized(hwnd) { return None; }
+        let mut target = Target::new(hwnd)?;
+        target.current()?;
+        target.maximized = winops::is_maximized(hwnd);
+        Some(Self { target, frame: winops::frame_rect(hwnd)?, borders: winops::borders(hwnd), stamp: Placement::read(hwnd)? })
+    }
+
+    fn valid(self, hwnd: HWND) -> bool {
+        self.target.current() == Some(hwnd) && Placement::read(hwnd) == Some(self.stamp)
+    }
+}
+
+/// One external window and its validated placement. No Source HWND
+/// appearance or system setting is changed while drawing its thumbnail.
 pub struct Item {
     hwnd: HWND,
-    target: Target,
+    record: DockFrame,
     path: Path,
-    /// Its invisible resize borders (left, top, right, bottom), when known.
-    borders: Option<(i32, i32, i32, i32)>,
 }
 
 impl Item {
-    pub fn new(hwnd: HWND, path: Path, borders: Option<(i32, i32, i32, i32)>) -> Option<Self> {
-        Some(Self { hwnd, target: Target::new(hwnd)?, path, borders })
+    pub(super) fn new(record: DockFrame, path: Path) -> Option<Self> {
+        let hwnd = record.target.current()?;
+        Some(Self { hwnd, record, path })
     }
 }
 
@@ -464,6 +531,7 @@ fn live_layout(h: HWND) -> Option<((i32, i32), Crop)> {
 struct Run {
     hwnd: HWND,
     target: Target,
+    stamp: Placement,
     thumb: Thumb,
     dir: Dir,
     path: Path,
@@ -676,7 +744,7 @@ impl Host {
             s.bring_forward.push((target, from));
         } else {
             drop(s);
-            target.restore(None);
+            target.restore(activate_from);
         }
     }
 
@@ -730,11 +798,11 @@ impl Host {
                 if !already && dock_animation_allowed() {
                     self.minimize(items, already, m.screen, m.top, via, since, latency);
                 } else if !already {
-                    for it in items { it.target.minimize() }
+                    for it in items { it.record.target.minimize() }
                 }
             }
             Cmd::Restore { it, activate_from, since } => {
-                let target = it.target;
+                let target = it.record.target;
                 self.taken.push(target.raw);
                 if target.current().is_some_and(winops::is_minimized)
                     && (!dock_animation_allowed()
@@ -759,7 +827,8 @@ impl Host {
     /// Registers the thumbnail of `it` and places it at the start of `dir`.
     fn start(&mut self, it: Item, dir: Dir, via: &'static str, visible: bool, latency_ms: f32) -> Result<Run, String> {
         let ov = self.overlay.as_ref().ok_or("no overlay")?;
-        let hwnd = it.target.current().ok_or("window changed before the thumbnail")?;
+        let hwnd = it.record.target.current().filter(|&h| it.record.valid(h))
+            .ok_or("window, screen, or DPI changed before the thumbnail")?;
         let thumb = unsafe { DwmRegisterThumbnail(ov.hwnd, hwnd) }
             .map(Thumb)
             .map_err(|e| format!("DwmRegisterThumbnail failed ({})", hr(&e)))?;
@@ -772,18 +841,19 @@ impl Host {
             return Err(format!("source {}x{} for a {}x{} frame, no picture", s.cx, s.cy, frame.0, frame.1));
         }
         let src = (s.cx, s.cy);
-        let crop = match (live_layout(it.hwnd), it.borders) {
+        let crop = match (live_layout(it.hwnd), Some(it.record.borders)) {
             (Some((size, c)), _) if size == src => c,
             // A kept picture of another size than the window had: the same
             // mapping as when a shown window's source changes on minimize.
             (_, Some((l, t, r, b))) if l >= 0 && t >= 0 && r >= 0 && b >= 0 && (frame.0 + l + r, frame.1 + t + b) != src => {
                 scale::remap(Crop { l, t, r, b, measured: true }, (frame.0 + l + r, frame.1 + t + b), src)
             }
-            _ => scale::crop(src, frame, it.borders),
+            _ => scale::crop(src, frame, Some(it.record.borders)),
         };
         let mut run = Run {
             hwnd,
-            target: it.target,
+            target: it.record.target,
+            stamp: it.record.stamp,
             thumb,
             dir,
             path: it.path,
@@ -857,7 +927,7 @@ impl Host {
         let ok = self.ensure_overlay(screen, top);
         for it in items {
             let h = it.hwnd;
-            let target = it.target;
+            let target = it.record.target;
             if !ok || started.len() >= self.room() {
                 plain.push(target);
                 continue;
@@ -990,6 +1060,13 @@ impl Host {
                 gone.push(i);
                 continue;
             }
+            if r.dir == Dir::Restore && r.shown_at.is_none() && r.activate_from
+                .is_some_and(|from| hwnd_to_isize(unsafe { GetForegroundWindow() }) != from)
+            {
+                trace("scale restore cancelled: foreground changed");
+                gone.push(i);
+                continue;
+            }
             if r.dir == Dir::Restore && r.shown_at.is_none() && !winops::is_minimized(r.hwnd) {
                 // Alt+Tab or the application restored it in the meantime:
                 // remove the overlay instead of animating an already visible window.
@@ -1079,6 +1156,13 @@ impl Host {
                     continue;
                 }
                 Dir::Restore if scale::finished(t) => {
+                    if Placement::read(r.hwnd) != Some(r.stamp) || !dock_animation_allowed() {
+                        // Do the ordinary requested restore, not a thumbnail
+                        // handoff to an obsolete monitor or display scale.
+                        activate.push((r.target, r.activate_from));
+                        gone.push(i);
+                        continue;
+                    }
                     pace.shown += 1;
                     r.place(ov, 0.0);
                     r.last_frame = Some(ov.dest(r.path.win));
@@ -1172,6 +1256,7 @@ pub struct Scale {
     top: i32,
     link: Option<Link>,
     shared: Arc<Mutex<Shared>>,
+    parked: VecDeque<DockFrame>,
 }
 
 impl Scale {
@@ -1202,7 +1287,7 @@ impl Scale {
                 }
             ));
         }
-        Scale { enabled, session, top: 0, link, shared }
+        Scale { enabled, session, top: 0, link, shared, parked: VecDeque::new() }
     }
 
     fn spawn(dock: HWND, notify: HWND, shared: Arc<Mutex<Shared>>) -> Result<Link, String> {
@@ -1304,7 +1389,14 @@ impl Scale {
         if items.is_empty() {
             return;
         }
-        let targets: Vec<Target> = items.iter().map(|i| i.target).collect();
+        let targets: Vec<Target> = items.iter().map(|i| i.record.target).collect();
+        if !already && via == "dock" {
+            for item in &items {
+                self.parked.retain(|p| p.target.raw != item.record.target.raw);
+                if self.parked.len() == REMEMBERED_FRAMES { self.parked.pop_front(); }
+                self.parked.push_back(item.record);
+            }
+        }
         let hs: Vec<isize> = targets.iter().map(|t| t.raw).collect();
         lock(&self.shared).pending.extend(&hs);
         if !self.send(Cmd::Minimize { items, already, via, since }, screen) {
@@ -1315,11 +1407,16 @@ impl Scale {
         }
     }
 
+    pub(super) fn parked_frame(&self, hwnd: HWND) -> Option<DockFrame> {
+        self.parked.iter().copied().find(|f| f.target.raw == hwnd_to_isize(hwnd) && f.valid(hwnd))
+    }
+
     /// Restores `it` out of its Dock icon; false if the effect cannot be
     /// asked for (the caller restores it plainly). Once asked, the scale
     /// thread restores it plainly itself if the effect cannot play.
     /// `activate` brings it to the front.
     pub fn restore(&mut self, it: Item, activate: bool, screen: (i32, i32), since: Instant) -> bool {
+        if it.record.target.maximized && !activate { return false; }
         let h = hwnd_to_isize(it.hwnd);
         lock(&self.shared).pending.push(h);
         let activate_from = activate.then(|| hwnd_to_isize(unsafe { GetForegroundWindow() }));
@@ -1379,6 +1476,7 @@ impl Scale {
 
     /// The window came back by other means (Alt+Tab, the app itself).
     pub fn restored_elsewhere(&mut self, h: HWND) {
+        self.parked.retain(|p| p.target.raw != hwnd_to_isize(h));
         if self.busy(h) {
             self.send(Cmd::RestoredElsewhere(h), (0, 0));
         }
