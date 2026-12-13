@@ -205,32 +205,32 @@ impl Watcher {
     /// wParam on every change. None when the folder cannot be watched.
     pub fn start(path: &str, generation: u64, notify: HWND, msg: u32) -> Option<Watcher> {
         let stop = Arc::new(Owned(unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? }));
-        let w = wide(path);
-        let dir = unsafe {
-            CreateFileW(
-                PCWSTR(w.as_ptr()),
-                FILE_LIST_DIRECTORY.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                None,
-            )
-        };
-        let dir = match dir {
-            Ok(h) => Owned(h),
-            Err(e) => {
-                super::trace(format!("watch: open failed 0x{:08x}", e.code().0));
-                return None;
-            }
-        };
-        let io = Owned(unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? });
+        let path = path.to_owned();
         let target = hwnd_to_isize(notify);
         let stop2 = stop.clone();
-        let _ = std::thread::Builder::new().name("files-watch".into()).spawn(move || {
-            // Take the owners whole: a closure would otherwise capture only
-            // their raw handles, which are not Send.
-            let (dir, io, stop2) = (dir, io, stop2);
+        std::thread::Builder::new().name("files-watch".into()).spawn(move || {
+            let stop2 = stop2;
+            let w = wide(&path);
+            // Opening a network/cloud directory can block even with
+            // overlapped I/O. Open it on the watcher, not on the UI.
+            let dir = match unsafe {
+                CreateFileW(
+                    PCWSTR(w.as_ptr()), FILE_LIST_DIRECTORY.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, None,
+                )
+            } {
+                Ok(h) => Owned(h),
+                Err(e) => {
+                    super::trace(format!("watch: open failed 0x{:08x}", e.code().0));
+                    return;
+                }
+            };
+            let Ok(io) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else { return };
+            let io = Owned(io);
+            if unsafe { WaitForMultipleObjects(&[stop2.0], false, 0) } == WAIT_OBJECT_0 {
+                return;
+            }
             // DWORD-aligned buffer, as ReadDirectoryChangesW requires.
             let mut buf = vec![0u32; 16 * 1024];
             let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -272,7 +272,7 @@ impl Watcher {
                     let _ = PostMessageW(Some(hwnd_from_isize(target)), msg, WPARAM(generation as usize), LPARAM(0));
                 }
             }
-        });
+        }).ok()?;
         Some(Watcher { stop })
     }
 }

@@ -113,13 +113,19 @@ pub struct Request {
 }
 
 /// Loads icons on a background thread and wakes the UI thread with `notify_msg`.
-pub struct IconWorker {
+pub struct IconWorker<T = Rgba> {
     tx: Sender<Request>,
-    pub rx: Receiver<(u64, Option<Rgba>)>,
+    pub rx: Receiver<(u64, Option<T>)>,
 }
 
 impl IconWorker {
     pub fn spawn(notify: HWND, notify_msg: u32) -> Self {
+        Self::spawn_with(notify, notify_msg, Some)
+    }
+}
+
+impl<T: Send + 'static> IconWorker<T> {
+    pub fn spawn_with(notify: HWND, notify_msg: u32, prepare: impl Fn(Rgba) -> Option<T> + Send + 'static) -> Self {
         let (tx, req_rx) = channel::<Request>();
         let (res_tx, rx) = channel();
         let target = hwnd_to_isize(notify);
@@ -128,7 +134,7 @@ impl IconWorker {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
             while let Ok(r) = req_rx.recv() {
-                let icon = load(&r.parse_name, r.size, r.thumbnail);
+                let icon = load(&r.parse_name, r.size, r.thumbnail).and_then(&prepare);
                 if res_tx.send((r.id, icon)).is_err() {
                     break;
                 }

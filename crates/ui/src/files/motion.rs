@@ -2,13 +2,13 @@
 //! delays committing a selection, changing views, or navigating folders.
 
 use super::layout::View;
-use crate::anim::{Spring, Tween, ease_out};
+use crate::anim::{Spring, Tween, ease_out, smoothstep};
 
 pub(super) struct Motion {
     pub segment: Spring,
     pub sidebar: Spring,
     pub placement: bool,
-    pub inspector: Tween,
+    inspector: Tween,
     pub media: Tween,
     pub contents: Tween,
     /// The next new listing may get a short reveal. File watcher refreshes
@@ -22,7 +22,7 @@ impl Default for Motion {
             segment: Spring::new(0.0, 0.18, 1.0).epsilon(0.002),
             sidebar: Spring::new(0.0, 0.20, 1.0).epsilon(0.1),
             placement: false,
-            inspector: Tween::new(1.0),
+            inspector: Tween::new(0.0),
             media: Tween::new(1.0),
             contents: Tween::new(1.0),
             reveal_next_listing: false,
@@ -67,12 +67,35 @@ impl Motion {
         transition(&mut self.contents, animated, 0.135);
     }
 
-    pub fn show_preview(&mut self, animated: bool) {
-        transition(&mut self.inspector, animated, 0.185);
+    pub fn set_inspector(&mut self, open: bool, animated: bool) {
+        let target = f32::from(open);
+        if !animated {
+            self.inspector.snap(target);
+            return;
+        }
+        // The preference can be on before the first frame; when idle
+        // start at the actual previous endpoint. A reversal in flight
+        // keeps the exact current position and opacity.
+        if self.inspector.settled() {
+            self.inspector.snap(1.0 - target);
+        }
+        let duration = if open { 0.185 } else { 0.145 };
+        self.inspector.to(target, duration, smoothstep);
+        self.media.snap(1.0);
+    }
+
+    pub fn inspector(&self, open: bool) -> f32 {
+        if self.inspector.settled() { f32::from(open) } else { self.inspector.value }
+    }
+
+    pub fn inspector_moving(&self) -> bool {
+        !self.inspector.settled()
     }
 
     pub fn thumbnail_arrived(&mut self, animated: bool) {
-        transition(&mut self.media, animated, 0.145);
+        // Fade one layer at a time; the opening pane already introduces
+        // the thumbnail with its own opacity ramp.
+        transition(&mut self.media, animated && self.inspector.settled(), 0.145);
     }
 
     pub fn animating(&self) -> bool {
@@ -80,8 +103,21 @@ impl Motion {
     }
 
     pub fn step(&mut self, dt: f32) {
-        self.segment.step(dt);
-        self.sidebar.step(dt);
+        // A suspended message pump isn't a request to replay an old
+        // transition. The springs otherwise intentionally cap long steps.
+        if dt >= 0.16 {
+            self.segment.snap(self.segment.target);
+            self.sidebar.snap(self.sidebar.target);
+        } else {
+            // Recover at most one missed scheduling slice; normal frame
+            // deltas are applied only once.
+            self.segment.step(dt.min(0.064));
+            self.sidebar.step(dt.min(0.064));
+            if dt > 0.064 {
+                self.segment.step(dt - 0.064);
+                self.sidebar.step(dt - 0.064);
+            }
+        }
         self.inspector.step(dt);
         self.media.step(dt);
         self.contents.step(dt);

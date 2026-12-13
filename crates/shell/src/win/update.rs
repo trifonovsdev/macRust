@@ -504,6 +504,64 @@ mod windows_release_check {
         }
     }
 
+    /// The caller already checked that this is a fresh CI runner. Send
+    /// documented UI messages to the fixture we spawned, never to the
+    /// actual shell, a desktop overlay or any unrelated process.
+    fn exercise_finder_client(hwnd: windows::Win32::Foundation::HWND, pid: u32) {
+        use macrust_ui::files::layout::{View, ROW_H, frame, row_y};
+        use macrust_ui::files::view::vk;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+
+        let send = |msg: u32, wp: WPARAM, lp: LPARAM| {
+            let mut actual_pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut actual_pid)); }
+            assert_eq!(actual_pid, pid, "Finder fixture window changed owners");
+            unsafe { PostMessageW(Some(hwnd), msg, wp, lp).unwrap(); }
+        };
+        let pause = || std::thread::sleep(Duration::from_millis(390));
+        let click = |x: f32, y: f32, double: bool| {
+            let pt = LPARAM((x.round() as u16 as usize | ((y.round() as u16 as usize) << 16)) as isize);
+            send(WM_MOUSEMOVE, WPARAM(0), pt);
+            send(WM_LBUTTONDOWN, WPARAM(1), pt);
+            send(WM_LBUTTONUP, WPARAM(0), pt);
+            if double {
+                send(WM_LBUTTONDBLCLK, WPARAM(1), pt);
+                send(WM_LBUTTONUP, WPARAM(0), pt);
+            }
+        };
+        let mut r = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut r).unwrap(); }
+        let s = (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0;
+        let f = frame(r.right as f32, r.bottom as f32, s, View::List, true);
+        let view = f.view_seg;
+        click(view.x + view.w * 0.75, view.y + view.h * 0.5, false);
+        pause();
+        let preview = f.preview_button;
+        assert!(preview.w > 0.0, "test window too narrow for the inspector");
+        click(preview.x + preview.w * 0.5, preview.y + preview.h * 0.5, false);
+        pause();
+        let f = f.with_preview(true);
+        // Folders-first, then example.txt: use the real list selection
+        // before opening Quick Look and close it using Escape.
+        let row = |i| f.content.y + row_y(i, s) + ROW_H * s * 0.5;
+        let x = f.content.x + 42.0 * s;
+        click(x, row(1), false);
+        send(WM_KEYDOWN, WPARAM(vk::SPACE as usize), LPARAM(0));
+        pause();
+        send(WM_KEYDOWN, WPARAM(vk::ESCAPE as usize), LPARAM(0));
+        pause();
+        click(x, row(0), true);
+        wait_until(|| {
+            let title = HSTRING::from("Finder motion subfolder");
+            (unsafe { FindWindowW(w!("macRust.Files"), &title) }.ok() == Some(hwnd)).then_some(())
+        });
+        pause();
+    }
+
     #[test]
     #[ignore = "needs the release binary and safe fixture on a disposable Windows CI runner"]
     fn windows_release_candidate() {
@@ -567,6 +625,9 @@ mod windows_release_check {
         let fixture_folder = dir.join("Finder release smoke");
         std::fs::create_dir(&fixture_folder).unwrap();
         std::fs::write(fixture_folder.join("example.txt"), b"synthetic Finder entry\n").unwrap();
+        let subfolder = fixture_folder.join("Finder motion subfolder");
+        std::fs::create_dir(&subfolder).unwrap();
+        std::fs::write(subfolder.join("inside.txt"), b"second synthetic listing").unwrap();
         let mut finder = Process(Command::new(&installed)
             .arg("--files").arg("--from-dock").arg("sample").arg(&fixture_folder).spawn().unwrap());
         let title = HSTRING::from("Finder release smoke");
@@ -577,6 +638,10 @@ mod windows_release_check {
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
             (pid == finder.0.id() && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(hwnd)
         });
+        // A visible HWND can appear before its worker supplies the listing.
+        wait_until(|| std::fs::read_to_string(super::super::files::trace_path()).ok()
+            .filter(|s| s.contains("2 items, first batch")));
+        exercise_finder_client(hwnd, finder.0.id());
         let before = super::super::genie::spi_min_animate();
         let policy = super::super::scale::dock_animation_allowed();
         match super::super::scale::probe_thumbnail(hwnd) {
@@ -600,6 +665,17 @@ mod windows_release_check {
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
         let diagnostics = std::fs::read_to_string(super::super::files::trace_path()).unwrap_or_default();
         assert!(diagnostics.contains("Finder first client paint"), "real Finder window never reported a successful client blit");
+        if general_motion {
+            for name in ["view", "inspector", "quick-look", "navigation"] {
+                let prefix = format!("finder client pacing [{name}]:");
+                assert!(diagnostics.contains(&prefix), "no submitted Finder client paints for {name}");
+            }
+        } else {
+            println!("The runner has reduced motion; the input paths were exercised without the cosmetic transitions.");
+        }
+        for line in diagnostics.lines().filter(|l| l.contains("finder client pacing")) {
+            println!("{line}");
+        }
         let handoffs: Vec<_> = diagnostics.lines().filter(|l| l.contains("finder genie handoff:")).collect();
         if !handoffs.is_empty() {
             assert!(handoffs.iter().all(|l| l.contains("real paint acknowledged=true")), "unpainted window at Genie handoff");

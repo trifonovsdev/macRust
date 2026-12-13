@@ -109,6 +109,10 @@ struct Win {
     last_refresh: Option<Instant>,
     last_tick: Instant,
     timer_ms: u32,
+    client_pacer: Option<Pacer>,
+    client_fast_wanted: bool,
+    client_stats: Option<ClientMotionStats>,
+    icon_frame: Option<(std::ops::Range<usize>, bool, bool)>,
     tracking: bool,
     zoom_down: bool,
     /// (started, folder listed before in this process)
@@ -119,6 +123,39 @@ struct Win {
     frames: (u32, f64, f64),
     /// Increases only after GDI successfully writes the real window.
     painted: u64,
+}
+
+/// Only submitted Finder client paints, never a claim about DWM FPS.
+struct ClientMotionStats {
+    kind: &'static str,
+    every: Duration,
+    shown: u32,
+    delayed: u32,
+    max_gap: Duration,
+    max_work: Duration,
+}
+
+impl ClientMotionStats {
+    fn new(every: Duration, kind: &'static str) -> Self {
+        Self { kind, every, shown: 0, delayed: 0, max_gap: Duration::ZERO, max_work: Duration::ZERO }
+    }
+
+    fn sample(&mut self, gap: Duration, work: Duration, shown: bool) {
+        self.shown += u32::from(shown);
+        self.delayed += u32::from(gap > self.every.mul_f32(1.75));
+        self.max_gap = self.max_gap.max(gap);
+        self.max_work = self.max_work.max(work);
+    }
+
+    fn report(self) {
+        if self.shown > 0 {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            trace(format!(
+                "finder client pacing [{}]: {} submitted paints, {} late ticks, target {:.1} ms, max gap/work {:.1}/{:.1} ms",
+                self.kind, self.shown, self.delayed, ms(self.every), ms(self.max_gap), ms(self.max_work),
+            ));
+        }
+    }
 }
 
 thread_local! {
@@ -359,13 +396,68 @@ fn release_pending_genie(hwnd: HWND) {
 fn advance_genie(hwnd: HWND, id: usize, failed: bool) {
     let alive = with_win(hwnd, |w, _| {
         let p = w.pacer.as_ref().filter(|p| p.id == id)?;
-        let alive = !failed && w.genie.as_mut().is_some_and(motion::Run::advance);
-        p.consumed();
-        Some(alive)
+        let _ack = p.ack_after_paint();
+        Some(!failed && w.genie.as_mut().is_some_and(motion::Run::advance))
     }).flatten();
     if alive == Some(false) {
         stop_genie(hwnd, true);
     }
+}
+
+fn advance_client(hwnd: HWND, id: Option<usize>, failed: bool) -> bool {
+    if !failed && let Some(id) = id
+        && with_win(hwnd, |w, _| {
+            w.client_pacer.as_ref().is_some_and(|p| p.id == id)
+                && w.b.dirty && w.b.needs_quick_look_prepaint()
+        }) == Some(true)
+    {
+        // Raster the first sheet at phase zero. Even if a large photo
+        // takes a frame to prepare, the visible entrance starts at zero
+        // instead of jumping to catch up with an invisible timeline.
+        let began = Instant::now();
+        unsafe { let _ = UpdateWindow(hwnd); }
+        with_win(hwnd, |w, _| w.last_tick = Instant::now());
+        trace(format!("finder quick-look preparation: {:.1} ms", began.elapsed().as_secs_f64() * 1000.0));
+    }
+    let now = Instant::now();
+    let Some(Some((ack, before, gap, ended))) = with_win(hwnd, |w, _| {
+        let ack = if let Some(id) = id {
+            Some(w.client_pacer.as_ref().filter(|p| p.id == id)?.ack_after_paint())
+        } else {
+            if w.timer_ms == 0 || w.client_pacer.is_some() {
+                return None;
+            }
+            None
+        };
+        if failed {
+            // Keep the 15 ms fallback for the rest of this gesture. Never
+            // restart the failed waitable timer from inside its message.
+            w.client_pacer = None;
+        }
+        let gap = now.saturating_duration_since(w.last_tick);
+        w.last_tick = now;
+        w.b.tick(gap.as_secs_f32());
+        Some((ack, w.painted, gap, !w.b.frame_motion()))
+    }) else {
+        return false;
+    };
+
+    finish_with(hwnd, false);
+    if id.is_some() {
+        // WM_PAINT is otherwise generated only after queued messages are
+        // handled. Keep the queue permit until the DIB blit actually ran.
+        unsafe { let _ = UpdateWindow(hwnd); }
+    }
+    drop(ack);
+    with_win(hwnd, |w, _| {
+        if let Some(stats) = &mut w.client_stats {
+            stats.sample(gap, now.elapsed(), w.painted != before);
+        }
+        if ended && let Some(stats) = w.client_stats.take() {
+            stats.report();
+        }
+    });
+    true
 }
 
 fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreground: HWND) -> bool {
@@ -393,6 +485,7 @@ fn start_genie(hwnd: HWND, geo: Geometry, a: Anchor, scale: f32, dir: Dir, foreg
         let mut w = w.borrow_mut();
         w.genie = Some(run);
         w.pacer = Some(pacer);
+        w.stop_client_pacing();
         w.minimized_at = (dir == Dir::Minimize).then_some(geo);
     } else {
         unsafe { let _ = KillTimer(Some(hwnd), T_GENIE_WATCHDOG); }
@@ -534,6 +627,10 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         last_refresh: None,
         last_tick: Instant::now(),
         timer_ms: 0,
+        client_pacer: None,
+        client_fast_wanted: false,
+        client_stats: None,
+        icon_frame: None,
         tracking: false,
         zoom_down: false,
         opening: None,
@@ -696,8 +793,14 @@ impl Win {
 
     /// Bookkeeping after every event: repaint, the animation timer, icon
     /// requests. Returns a new window title when it changed.
-    fn after(&mut self, sh: &mut Shared) -> Option<String> {
-        let reqs = if self.b.dirty { self.b.icon_requests() } else { Vec::new() };
+    fn after(&mut self, sh: &mut Shared, scan_icons: bool) -> Option<String> {
+        let sig = self.b.icon_frame();
+        let reqs = if self.b.dirty && (scan_icons || self.icon_frame.as_ref() != Some(&sig)) {
+            self.icon_frame = Some(sig);
+            self.b.icon_requests()
+        } else {
+            Vec::new()
+        };
         if !reqs.is_empty() {
             for (key, img) in sh.request_icons(self.hwnd, reqs) {
                 self.b.icon_loaded(key, img);
@@ -708,23 +811,55 @@ impl Win {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
-        let interval = self.b.timer_ms();
-        if self.timer_ms != interval {
-            if interval == 0 {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                }
-            } else {
-                self.last_tick = Instant::now();
-                unsafe { SetTimer(Some(self.hwnd), T_ANIM, interval, None) };
+        let visible = self.genie.is_none()
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        let fast = visible && self.b.frame_motion();
+        if fast && !self.client_fast_wanted {
+            self.client_fast_wanted = true;
+            self.last_tick = Instant::now();
+            let timing = pacer::Timing::read();
+            let every = timing.every;
+            self.client_pacer = Pacer::start(self.hwnd, timing);
+            if self.client_pacer.is_some() {
+                self.client_stats = Some(ClientMotionStats::new(every, self.b.frame_kind()));
             }
-            self.timer_ms = interval;
+        } else if !fast {
+            self.client_fast_wanted = false;
+            self.client_pacer = None;
+            if scan_icons && let Some(stats) = self.client_stats.take() {
+                stats.report();
+            }
+        }
+        let interval = if visible && self.client_pacer.is_none() { self.b.timer_ms() } else { 0 };
+        if self.timer_ms != interval {
+            let was_off = self.timer_ms == 0;
+            self.timer_ms = if interval == 0 {
+                unsafe { let _ = KillTimer(Some(self.hwnd), T_ANIM); }
+                0
+            } else {
+                if was_off && !fast {
+                    self.last_tick = Instant::now();
+                }
+                if unsafe { SetTimer(Some(self.hwnd), T_ANIM, interval, None) } != 0 { interval } else { 0 }
+            };
         }
         let title = self.b.title();
         (title != self.title).then(|| {
             self.title = title.to_string();
             self.title.clone()
         })
+    }
+
+    fn stop_client_pacing(&mut self) {
+        self.client_pacer = None;
+        self.client_fast_wanted = false;
+        if self.timer_ms != 0 {
+            unsafe { let _ = KillTimer(Some(self.hwnd), T_ANIM); }
+            self.timer_ms = 0;
+        }
+        if let Some(stats) = self.client_stats.take() {
+            stats.report();
+        }
     }
 
     // -- listing --------------------------------------------------------
@@ -754,10 +889,26 @@ impl Win {
     }
 
     fn batches(&mut self, sh: &mut Shared) {
+        let mut assembled = None::<Batch>;
         while let Ok(b) = self.rx.try_recv() {
             if b.generation != self.generation {
                 continue;
             }
+            // Several batches can be ready after one compositor wake-up.
+            // Publish them as one update, not N full list resorts.
+            if let Some(p) = &mut assembled {
+                p.entries.extend(b.entries);
+                p.kinds.extend(b.kinds);
+                p.done |= b.done;
+                p.free = b.free.or(p.free);
+                p.error = b.error.or(p.error);
+                p.elapsed = b.elapsed;
+                p.first = p.first.or(b.first);
+            } else {
+                assembled = Some(b);
+            }
+        }
+        if let Some(b) = assembled {
             for (k, v) in &b.kinds {
                 sh.kinds.insert(k.clone(), v.clone());
             }
@@ -774,7 +925,7 @@ impl Win {
                     Some(_) => {}
                 }
                 trace(format!("refresh: {n} items in {} ms", b.elapsed.as_millis()));
-                continue;
+                return;
             }
             self.b.loaded(b.entries, b.kinds, b.done, b.free);
             if let Some(code) = b.error {
@@ -798,7 +949,7 @@ impl Win {
                     self.watcher = Watcher::start(&self.b.path, self.generation, self.hwnd, WM_APP_CHANGED);
                     self.watched = self.generation;
                 }
-                super::save_trace();
+                sh.save_trace_later();
             }
         }
     }
@@ -999,7 +1150,11 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
 /// Runs `after` and applies a changed title outside the borrow
 /// (SetWindowText sends a message back to this window).
 fn finish(hwnd: HWND) {
-    if let Some(Some(title)) = with_win(hwnd, |w, sh| w.after(sh)) {
+    finish_with(hwnd, true);
+}
+
+fn finish_with(hwnd: HWND, scan_icons: bool) {
+    if let Some(Some(title)) = with_win(hwnd, |w, sh| w.after(sh, scan_icons)) {
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
         }
@@ -1160,7 +1315,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_DISPLAYCHANGE => {
             stop_genie(hwnd, true);
-            with_win(hwnd, |w, _| w.minimized_at = None);
+            with_win(hwnd, |w, _| {
+                w.minimized_at = None;
+                w.stop_client_pacing();
+            });
+            finish(hwnd);
             None
         }
         WM_DPICHANGED => {
@@ -1178,6 +1337,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 stop_entrance(hwnd, false);
             }
             if wp.0 == 1 { // SIZE_MINIMIZED: retain the normal window's pixels and layout.
+                with_win(hwnd, |w, _| {
+                    w.stop_client_pacing();
+                    w.b.finish_motion();
+                });
                 return Some(LRESULT(0));
             }
             // Window resized/shown outside a Finder animation (e.g. taskbar
@@ -1220,20 +1383,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 T_ENTRANCE => advance_entrance(hwnd),
                 T_GENIE_PENDING => release_pending_genie(hwnd),
                 T_GENIE_WATCHDOG => stop_genie(hwnd, true),
-                T_ANIM => {
-                    if with_win(hwnd, |w, _| {
-                        let dt = w.last_tick.elapsed().as_secs_f32();
-                        w.last_tick = Instant::now();
-                        if w.genie.is_some() {
-                            false
-                        } else {
-                            w.b.tick(dt);
-                            true
-                        }
-                    }) == Some(true) {
-                        finish(hwnd);
-                    }
-                }
+                T_ANIM => { advance_client(hwnd, None, false); }
                 T_REFRESH => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), T_REFRESH);
@@ -1248,7 +1398,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         pacer::MESSAGE => {
-            advance_genie(hwnd, wp.0, lp.0 != 0);
+            if !advance_client(hwnd, Some(wp.0), lp.0 != 0) {
+                advance_genie(hwnd, wp.0, lp.0 != 0);
+            }
             Some(LRESULT(0))
         }
         m if m == WM_APP_ENUM => {
@@ -1453,6 +1605,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if let Some(w) = get(hwnd)
                 && let Ok(mut w) = w.try_borrow_mut()
             {
+                w.stop_client_pacing();
                 w.watcher = None;
                 w.current.store(u64::MAX, Ordering::Relaxed);
                 let (n, total, worst) = w.frames;

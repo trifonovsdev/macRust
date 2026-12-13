@@ -68,6 +68,10 @@ pub const PATHBAR_H: f32 = 26.0;
 pub const STATUS_H: f32 = 26.0;
 pub const STATUS_FONT: f32 = 11.0;
 
+/// Maximum retained preview layer. Oversized sheets still work without
+/// playing an expensive software animation on every frame.
+pub(super) const PREVIEW_LAYER_PIXELS: u64 = 1_600_000;
+
 pub const SCROLLBAR_W: f32 = 7.0;
 pub const SCROLLBAR_WIDE: f32 = 11.0;
 
@@ -188,6 +192,14 @@ impl Frame {
         let w = (self.w * 0.76).min(840.0 * self.s).round();
         let h = (self.h * 0.84).min(660.0 * self.s).round();
         Rect::new(((self.w - w) * 0.5).round(), ((self.h - h) * 0.5).round(), w, h)
+    }
+
+    pub(super) fn quick_look_layer(&self) -> Option<(u32, u32, i32)> {
+        let r = self.quick_look();
+        let pad = (crate::gfx::box_radius_for_sigma(15.0 * self.s) * 3 + 2) as i32
+            + (7.0 * self.s).ceil() as i32;
+        let (w, h) = (r.w as u32 + pad as u32 * 2, r.h as u32 + pad as u32 * 2);
+        (u64::from(w) * u64::from(h) <= PREVIEW_LAYER_PIXELS).then_some((w, h, pad))
     }
 
     /// Keep a full-width toolbar and breadcrumb bar. In compact windows hide

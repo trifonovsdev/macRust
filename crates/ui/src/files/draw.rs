@@ -7,22 +7,83 @@ use super::art::{self, Dir, PlaceIcon};
 use super::format;
 use super::layout::{self, Columns, Frame, Grid, Rect, View};
 use super::model::{self, Column, Entry};
+use super::pixels;
 use super::view::{Browser, Hit, IconSlot, Load, Section};
 use crate::Ctx;
 use crate::gfx::{self, Image, fade, rgba};
 use crate::text::{Text, Weight};
 
-/// Static chrome has its own layer. Traffic lights (which change on focus
-/// and hover) are composited separately. Never cache file content here.
+/// Sidebar glass and its foreground text do not move with the selection.
 pub(super) struct SidebarCache {
-    layer: Pixmap,
+    glass: Pixmap,
+    foreground: Pixmap,
+    settled: Option<Pixmap>,
     scale: f32,
     dark: bool,
     active: bool,
     path: String,
     sections: Vec<Section>,
     hit: Hit,
-    lens_y: Option<f32>,
+    selected_y: Option<f32>,
+}
+
+struct PreviewSelection {
+    name: String,
+    kind: String,
+    size: u64,
+    modified: u64,
+    dir: bool,
+}
+
+/// A single bounded raster per pane. The animated frames translate/fade
+/// the ready layer; they do not scale photos, draw shadows and typeset the
+/// same metadata 60 times a second.
+pub(super) struct PreviewLayer {
+    pm: Pixmap,
+    scale: f32,
+    dark: bool,
+    view: View,
+    path: String,
+    selected_n: usize,
+    selected: Option<PreviewSelection>,
+    image_epoch: u64,
+    date: format::Civil,
+    tz: i64,
+    media: f32,
+}
+
+impl PreviewLayer {
+    fn new(pm: Pixmap, b: &Browser, dark: bool, media: f32) -> Self {
+        Self {
+            pm, scale: b.scale, dark, view: b.view,
+            path: b.path.clone(), selected_n: b.list.selected_count(),
+            selected: b.preview_entry().map(|e| PreviewSelection {
+                name: e.name.clone(), kind: b.list.kinds.of(e).into(),
+                size: e.size, modified: e.modified, dir: e.dir,
+            }),
+            image_epoch: b.image_epoch, date: b.now, tz: b.tz, media,
+        }
+    }
+
+    fn matches(&self, b: &Browser, dark: bool, w: u32, h: u32, media: f32) -> bool {
+        self.pm.width() == w && self.pm.height() == h && self.scale == b.scale && self.dark == dark
+            && self.view == b.view && self.path == b.path && self.selected_n == b.list.selected_count()
+            && self.image_epoch == b.image_epoch && self.date == b.now && self.tz == b.tz
+            && self.media == media
+            && match (&self.selected, b.preview_entry()) {
+                (Some(a), Some(e)) => a.name == e.name && a.kind == b.list.kinds.of(e)
+                    && a.size == e.size && a.modified == e.modified && a.dir == e.dir,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+fn layer_pixmap(old: Option<Pixmap>, w: u32, h: u32) -> Option<Pixmap> {
+    if u64::from(w) * u64::from(h) > layout::PREVIEW_LAYER_PIXELS {
+        return None;
+    }
+    old.filter(|p| p.width() == w && p.height() == h).or_else(|| Pixmap::new(w, h))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -232,14 +293,18 @@ impl Browser {
             // Content scrolled under the toolbar gets an edge, as in Tahoe.
             gfx::fill_rect(pm, f.content.x, f.toolbar.bottom(), f.content.w, f.s.max(1.0).round(), p.separator);
         }
-        if f.preview.w > 0.0 {
+        if f.preview.w > 0.0 || self.motion.inspector(false) > 0.0 {
             self.draw_inspector(pm, ctx, &f, &p);
+        } else {
+            self.preview_layer.borrow_mut().take();
         }
         self.draw_bottom(pm, ctx, &f, &p);
         self.draw_sidebar(pm, ctx, &f, &p);
         self.draw_lights(pm, &f, &p);
-        if self.look_phase > 0.0 {
+        if self.quick_look || self.look_phase > 0.0 {
             self.draw_quick_look(pm, ctx, &f, &p);
+        } else {
+            self.quick_look_layer.borrow_mut().take();
         }
     }
 
@@ -279,18 +344,56 @@ impl Browser {
     }
 
     fn draw_quick_look(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
-        let Some(e) = self.preview_entry() else { return };
         let s = f.s;
-        let phase = crate::anim::smoothstep(self.look_phase);
-        let mut sheet = f.quick_look();
+        let sheet = f.quick_look();
         if sheet.h < 130.0 * s || sheet.w < 150.0 * s {
             return;
         }
+        let phase = crate::anim::smoothstep(self.look_phase);
+        let dy = ((1.0 - phase) * 12.0 * s).round() as i32;
+        // A very large sheet stays functional without allocating an
+        // animation layer or repeatedly repainting it during a reveal.
+        let Some((w, h, pad)) = f.quick_look_layer() else {
+            self.quick_look_layer.borrow_mut().take();
+            if phase > 0.0 && let Some(e) = self.preview_entry() {
+                pixels::dim(pm, phase * 0.24);
+                self.paint_look_panel(pm, ctx, p, sheet, s, e, 1.0);
+            }
+            return;
+        };
+        let mut slot = self.quick_look_layer.borrow_mut();
+        let valid = slot.as_ref().is_some_and(|c| {
+            (!self.quick_look && c.pm.width() == w && c.pm.height() == h)
+                || c.matches(self, p.dark, w, h, 1.0)
+        });
+        if !valid {
+            let old = slot.take().map(|c| c.pm);
+            if let Some(mut pic) = layer_pixmap(old, w, h)
+                && let Some(e) = self.preview_entry()
+            {
+                pic.fill(Color::TRANSPARENT);
+                let local = Rect::new(pad as f32, pad as f32, sheet.w, sheet.h);
+                self.paint_look_panel(&mut pic, ctx, p, local, s, e, 1.0);
+                *slot = Some(PreviewLayer::new(pic, self, p.dark, 1.0));
+            }
+        }
+        if phase <= 0.0 {
+            return;
+        }
+        pixels::dim(pm, phase * 0.24);
+        if let Some(pic) = slot.as_ref() {
+            pixels::over(pm, &pic.pm, sheet.x as i32 - pad, sheet.y as i32 - pad + dy, phase);
+        } else if let Some(e) = self.preview_entry() {
+            // Extreme DPI / allocation failure: keep the original direct
+            // paint path rather than keeping a giant raster per window.
+            self.paint_look_panel(pm, ctx, p, Rect { y: sheet.y + dy as f32, ..sheet }, s, e, phase);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_look_panel(&self, pm: &mut Pixmap, ctx: &Ctx, p: &Pal, sheet: Rect, s: f32, e: &Entry, phase: f32) {
         let cx = sheet.x + sheet.w / 2.0;
-        let dy = (1.0 - phase) * 12.0 * s;
-        sheet.y += dy;
         let radius = 19.0 * s;
-        gfx::fill_rect(pm, 0.0, 0.0, f.w, f.h, rgba(0, 0, 0, phase * 0.24));
         ctx.shadow(radius, 15.0 * s).draw(pm, sheet.x, sheet.y + 7.0 * s, sheet.w, sheet.h, rgba(0, 0, 0, 0.39 * phase));
         glass_fill(
             pm, sheet, radius, fade(p.panel, phase),
@@ -326,24 +429,35 @@ impl Browser {
     }
 
     fn draw_inspector(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
-        let r = snap(f.preview);
-        let t = self.motion.inspector.value;
-        if t >= 1.0 {
+        let open = f.preview.w > 0.0;
+        let t = self.motion.inspector(open);
+        if open && t >= 1.0 {
             self.draw_preview(pm, ctx, f, p);
+            return;
+        }
+        // On exit the grid already has its real click coordinates again.
+        // The small noninteractive overlay moves out on top of it.
+        let pane = if open { *f } else { f.with_preview(true) };
+        let r = snap(pane.preview);
+        if t <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
         let (w, h) = (r.w as u32, r.h as u32);
         let mut slot = self.preview_layer.borrow_mut();
-        if slot.as_ref().is_none_or(|pix| pix.width() != w || pix.height() != h) {
-            *slot = Pixmap::new(w, h);
+        if slot.as_ref().is_none_or(|c| !c.matches(self, p.dark, w, h, self.motion.media.value)) {
+            let old = slot.take().map(|c| c.pm);
+            if let Some(mut layer) = layer_pixmap(old, w, h) {
+                let mut local = pane;
+                local.preview = Rect::new(0.0, 0.0, r.w, r.h);
+                self.draw_preview(&mut layer, ctx, &local, p);
+                *slot = Some(PreviewLayer::new(layer, self, p.dark, self.motion.media.value));
+            }
         }
-        if let Some(layer) = slot.as_mut() {
-            let mut local = *f;
-            local.preview = Rect::new(0.0, 0.0, r.w, r.h);
-            self.draw_preview(layer, ctx, &local, p);
-            let paint = tiny_skia::PixmapPaint { opacity: 0.30 + 0.70 * t, ..Default::default() };
-            let dx = (8.0 * f.s * (1.0 - t)).round() as i32;
-            pm.draw_pixmap(r.x as i32 + dx, r.y as i32, layer.as_ref(), &paint, Transform::identity(), None);
+        if let Some(layer) = slot.as_ref() {
+            let dx = (14.0 * f.s * (1.0 - t)).round() as i32;
+            pixels::over(pm, &layer.pm, r.x as i32 + dx, r.y as i32, t);
+        } else if open {
+            self.draw_preview(pm, ctx, f, p);
         }
     }
 
@@ -887,36 +1001,66 @@ impl Browser {
             Hit::Place(..) | Hit::Eject(..) => self.hover,
             _ => Hit::None,
         };
-        let lens_y = if self.motion.placement && !self.motion.sidebar.settled() {
-            Some((self.motion.sidebar.value * f.s * 2.0).round() * 0.5)
-        } else {
-            None
-        };
         let mut cache = self.sidebar_cache.borrow_mut();
         let valid = cache.as_ref().is_some_and(|c| {
-            c.layer.width() == w && c.layer.height() == h && c.scale == f.s && c.dark == p.dark
-                && c.active == self.active && c.hit == hit && c.path == self.path && c.sections == self.sections && c.lens_y == lens_y
+            c.glass.width() == w && c.glass.height() == h && c.scale == f.s && c.dark == p.dark
+                && c.active == self.active && c.hit == hit && c.path == self.path && c.sections == self.sections
         });
         if !valid {
-            let recycled = cache.take().map(|c| c.layer).filter(|p| p.width() == w && p.height() == h);
-            let Some(mut layer) = recycled.or_else(|| Pixmap::new(w, h)) else { return };
-            layer.fill(p.base);
-            self.paint_sidebar(&mut layer, ctx, f, p, lens_y);
+            let same_glass = cache.as_ref().is_some_and(|c| c.glass.width() == w && c.glass.height() == h
+                && c.scale == f.s && c.dark == p.dark);
+            let reuse = cache.take();
+            let parts = reuse.map(|c| (c.glass, c.foreground));
+            let (g, a) = parts.map_or((None, None), |(g, a)| (Some(g), Some(a)));
+            let glass = g.filter(|g| g.width() == w && g.height() == h).or_else(|| Pixmap::new(w,h));
+            let foreground = a.filter(|a| a.width() == w && a.height() == h).or_else(|| Pixmap::new(w,h));
+            let (Some(mut glass), Some(mut foreground)) = (glass, foreground) else { return };
+            if !same_glass {
+                glass.fill(p.base);
+                self.paint_sidebar_glass(&mut glass, ctx, f, p);
+            }
+            foreground.fill(Color::TRANSPARENT);
+            self.paint_sidebar_labels(&mut foreground, ctx, f, p);
             *cache = Some(SidebarCache {
-                layer, scale: f.s, dark: p.dark, active: self.active, path: self.path.clone(), sections: self.sections.clone(), hit, lens_y,
+                glass, foreground, settled: None, scale: f.s, dark: p.dark, active: self.active, path: self.path.clone(),
+                sections: self.sections.clone(), hit, selected_y: self.active_place_y(&self.path),
             });
         }
-        if let Some(layer) = cache.as_ref() {
+        if let Some(layer) = cache.as_mut() {
+            let paint = tiny_skia::PixmapPaint::default();
+            let moving = self.motion.placement && !self.motion.sidebar.settled();
+            if !moving && layer.settled.is_none() {
+                let mut ready = layer.glass.clone();
+                self.draw_sidebar_pill(&mut ready, f, p, layer.selected_y);
+                ready.draw_pixmap(0, 0, layer.foreground.as_ref(), &paint, Transform::identity(), None);
+                layer.settled = Some(ready);
+            }
+            let source = if moving { &layer.glass } else { layer.settled.as_ref().unwrap_or(&layer.glass) };
             let stride = pm.width() as usize * 4;
             let row = w as usize * 4;
-            for (dst, src) in pm.data_mut().chunks_exact_mut(stride).zip(layer.layer.data().chunks_exact(row)) {
+            for (dst, src) in pm.data_mut().chunks_exact_mut(stride).zip(source.data().chunks_exact(row)) {
                 dst[..row].copy_from_slice(src);
+            }
+            if moving {
+                let y = (self.motion.sidebar.value * f.s * 2.0).round() * 0.5;
+                self.draw_sidebar_pill(pm, f, p, Some(y));
+                pixels::over(pm, &layer.foreground, 0, 0, 1.0);
             }
         }
         gfx::fill_rect(pm, w as f32, f.sidebar.y + 12.0 * f.s, 1.0, f.sidebar.h - 24.0 * f.s, p.panel_edge);
     }
 
-    fn paint_sidebar(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal, lens_y: Option<f32>) {
+    fn draw_sidebar_pill(&self, pm: &mut Pixmap, f: &Frame, p: &Pal, y: Option<f32>) {
+        let sb = snap(f.sidebar);
+        if let Some(y) = y && y >= sb.y + 20.0 * f.s && y < sb.bottom() - 15.0 * f.s {
+            let pill = selection_pill(sb, y, f.s);
+            let color = if self.active { gfx::mix(p.control_on, fade(p.accent, 0.22), 0.34) } else { p.control_on };
+            glass_fill(pm, pill, layout::SB_SEL_RADIUS * f.s, color, fade(color, 0.75));
+            rounded_stroke(pm, pill, layout::SB_SEL_RADIUS * f.s, p.control_edge, f.s * 0.7);
+        }
+    }
+
+    fn paint_sidebar_glass(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
         let s = f.s;
         let sb = snap(f.sidebar);
         let r = layout::SIDEBAR_R * s;
@@ -928,15 +1072,11 @@ impl Browser {
         if let Some(rim) = gfx::surface(sb.x + s, sb.y + s, sb.w - 2.0 * s, sb.h - 2.0 * s, r - s) {
             gfx::glass_edge(pm, &rim, s.max(1.0), p.dark, 0.80);
         }
-        if let Some(y) = lens_y.or_else(|| self.active_place_y(&self.path))
-            && y >= sb.y + 20.0 * s && y < sb.bottom() - 15.0 * s
-        {
-            let row = selection_pill(sb, y, s);
-            let color = if self.active { gfx::mix(p.control_on, fade(p.accent, 0.22), 0.34) } else { p.control_on };
-            glass_fill(pm, row, layout::SB_SEL_RADIUS * s, color, fade(color, 0.75));
-            rounded_stroke(pm, row, layout::SB_SEL_RADIUS * s, p.control_edge, s * 0.7);
-        }
+    }
 
+    fn paint_sidebar_labels(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let s = f.s;
+        let sb = snap(f.sidebar);
         let clip = Some((sb.x as i32, sb.y as i32, sb.right() as i32, sb.bottom() as i32));
         let hf = layout::SB_HEADER_FONT * s;
         for (si, cy) in self.section_headers().into_iter().enumerate() {

@@ -177,9 +177,12 @@ pub struct Browser {
     pub(super) look_phase: f32,
     pub(super) motion: super::motion::Motion,
     pub(super) control_skin: std::cell::RefCell<Vec<super::draw::GlassSkin>>,
-    pub(super) preview_layer: std::cell::RefCell<Option<tiny_skia::Pixmap>>,
+    pub(super) preview_layer: std::cell::RefCell<Option<super::draw::PreviewLayer>>,
+    pub(super) quick_look_layer: std::cell::RefCell<Option<super::draw::PreviewLayer>>,
+    pub(super) image_epoch: u64,
     reduce_motion: bool,
     preview_key: Option<String>,
+    preview_fallback: Option<Rc<Image>>,
     preview_pending: bool,
     pub(super) sidebar_cache: std::cell::RefCell<Option<super::draw::SidebarCache>>,
     pub sections: Vec<Section>,
@@ -235,8 +238,11 @@ impl Browser {
             motion: super::motion::Motion::default(),
             control_skin: std::cell::RefCell::default(),
             preview_layer: std::cell::RefCell::default(),
+            quick_look_layer: std::cell::RefCell::default(),
+            image_epoch: 0,
             reduce_motion: false,
             preview_key: None,
+            preview_fallback: None,
             preview_pending: false,
             sidebar_cache: std::cell::RefCell::default(),
             sections: Vec::new(),
@@ -272,18 +278,22 @@ impl Browser {
     pub fn set_reduce_motion(&mut self, reduce: bool) {
         self.reduce_motion = reduce;
         if reduce {
-            self.scroll = self.target;
-            self.motion.finish();
-            self.look_phase = if self.quick_look { 1.0 } else { 0.0 };
-            self.dirty = true;
+            self.finish_motion();
         }
+    }
+
+    pub fn finish_motion(&mut self) {
+        self.scroll = self.target;
+        self.motion.finish();
+        self.look_phase = if self.quick_look { 1.0 } else { 0.0 };
+        self.dirty = true;
     }
 
     fn set_quick_look(&mut self, visible: bool) {
         self.slow_rename = None;
         self.press = None;
         self.quick_look = visible;
-        if self.reduce_motion {
+        if self.reduce_motion || self.frame().quick_look_layer().is_none() {
             self.look_phase = if visible { 1.0 } else { 0.0 };
         }
         self.dirty = true;
@@ -306,6 +316,9 @@ impl Browser {
             self.scroll *= rescale;
             self.target *= rescale;
             self.clamp_scroll();
+            if self.look_moving() && self.frame().quick_look_layer().is_none() {
+                self.look_phase = f32::from(self.quick_look);
+            }
             self.dirty = true;
         }
     }
@@ -564,8 +577,10 @@ impl Browser {
     }
 
     pub fn toggle_preview(&mut self) -> Vec<Action> {
+        let was_visible = self.frame().preview.w > 0.0;
         self.show_preview = !self.show_preview;
-        self.motion.show_preview(!self.reduce_motion && self.show_preview && self.frame().preview.w > 0.0);
+        let is_visible = self.frame().preview.w > 0.0;
+        self.motion.set_inspector(is_visible, !self.reduce_motion && was_visible != is_visible);
         self.slow_rename = None;
         self.clamp_scroll();
         if let Some(pos) = self.list.cursor.filter(|&c| self.list.is_selected(c)) {
@@ -750,25 +765,42 @@ impl Browser {
 
     // -- time -------------------------------------------------------------
 
-    pub fn animating(&self) -> bool {
+    pub fn needs_quick_look_prepaint(&self) -> bool {
+        self.quick_look && self.look_phase == 0.0 && self.quick_look_layer.borrow().is_none()
+    }
+
+    /// Visible motion uses the same fast clock: the old timer omitted
+    /// sidebar, view, content and inspector tweens and sampled all of
+    /// those at 80 ms (about two frames for a whole transition).
+    pub fn frame_motion(&self) -> bool {
         self.motion.animating() || self.look_moving() || self.scroll != self.target
-            || self.scrollbar_t > 0.0
-            || self.search_focus
-            || self.rename.is_some()
-            || self.slow_rename.is_some()
+            || (0.0 < self.scrollbar_t && self.scrollbar_t <= 0.38)
             || matches!(self.press, Some(Press::Band { .. }))
     }
 
-    /// Win32 timers are only needed at display cadence while pixels move.
-    /// The opaque scrollbar hold and the caret can sleep between changes.
+    /// Trace label only; no paths, names or selected content.
+    pub fn frame_kind(&self) -> &'static str {
+        if self.look_moving() { "quick-look" }
+        else if self.motion.inspector_moving() { "inspector" }
+        else if !self.motion.segment.settled() { "view" }
+        else if !self.motion.sidebar.settled() || !self.motion.contents.settled() { "navigation" }
+        else if !self.motion.media.settled() { "thumbnail" }
+        else { "scroll" }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.frame_motion() || self.scrollbar_t > 0.0 || self.search_focus
+            || self.rename.is_some() || self.slow_rename.is_some()
+    }
+
+    /// Slow clock for the caret and scrollbar hold; on Win32 this is
+    /// also the fallback if a waitable frame timer is unavailable.
     pub fn timer_ms(&self) -> u32 {
+        if self.frame_motion() {
+            return 15;
+        }
         if !self.animating() {
             return 0;
-        }
-        if self.look_moving() || self.scroll != self.target || (0.0 < self.scrollbar_t && self.scrollbar_t <= 0.38)
-            || matches!(self.press, Some(Press::Band { .. }))
-        {
-            return 15;
         }
         let mut wait: f32 = 0.08;
         if let Some((_, at)) = self.slow_rename {
@@ -782,7 +814,7 @@ impl Browser {
 
     /// Advances animations by `dt` seconds.
     pub fn tick(&mut self, dt: f32) {
-        let dt = dt.clamp(0.0, 0.1);
+        let dt = if dt.is_finite() { dt.clamp(0.0, 1.0) } else { 0.0 };
         self.time += dt;
         if self.motion.animating() {
             self.motion.step(dt);
@@ -825,7 +857,7 @@ impl Browser {
             }
         }
         if let Some(Press::Band { .. }) = &self.press {
-            self.autoscroll_band(dt);
+            self.autoscroll_band(dt.min(0.05));
         }
     }
 
@@ -1743,15 +1775,35 @@ impl Browser {
     /// Keep a single high-resolution preview per window and at most one
     /// request in flight. Holding the arrow keys cannot flood the icon worker.
     fn request_preview(&mut self, out: &mut Vec<IconRequest>) {
-        let size = if self.quick_look || self.look_phase > 0.0 { 768 } else { 256 };
-        let request = self.preview_entry().filter(|e| !e.dir && THUMBS.contains(&e.ext.as_str())).map(|e| {
+        let identity = self.preview_entry().filter(|e| !e.dir && THUMBS.contains(&e.ext.as_str())).map(|e| {
             let path = self.path_of(e);
-            (format!("q:{size}:{}:{}:{path}", e.modified, e.size), path)
+            (format!("{}:{}:{path}", e.modified, e.size), path)
         });
+        let size = if self.quick_look || self.look_phase > 0.0
+            || self.preview_key.as_deref().zip(identity.as_ref()).is_some_and(|(key, (id, _))| {
+                key.strip_prefix("q:768:") == Some(id.as_str())
+            })
+        {
+            768
+        } else {
+            256
+        };
+        let request = identity.map(|(id, path)| (format!("q:{size}:{id}"), path));
         if request.as_ref().map(|(key, _)| key) != self.preview_key.as_ref()
             && let Some(previous) = self.preview_key.take()
         {
-            self.icons.remove(&previous);
+            let old = self.icons.remove(&previous);
+            let same_photo = request.as_ref().is_some_and(|(next, _)| {
+                next.splitn(3, ':').nth(2) == previous.splitn(3, ':').nth(2)
+            });
+            self.preview_fallback = if same_photo {
+                match old {
+                    Some(IconSlot::Ready(img)) => Some(img),
+                    _ => self.preview_fallback.take(),
+                }
+            } else {
+                None
+            };
         }
         if self.preview_pending || self.preview_key.is_some() {
             return;
@@ -1766,15 +1818,16 @@ impl Browser {
 
     pub(super) fn preview_image(&self) -> Option<&Image> {
         let key = self.preview_key.as_ref()?;
-        match self.icons.get(key)? {
-            IconSlot::Ready(img) => Some(img),
-            _ => None,
+        match self.icons.get(key) {
+            Some(IconSlot::Ready(img)) => Some(img),
+            _ => self.preview_fallback.as_deref(),
         }
     }
 
-    /// Icons the visible items need that nobody has asked for yet; they are
-    /// marked pending.
-    pub fn icon_requests(&mut self) -> Vec<IconRequest> {
+    /// Animation frames can compare this cheap signature before asking for
+    /// icons. Moving a lens, fading a pane, or sub-row scrolling doesn't
+    /// require reconstructing keys for every item on the screen.
+    pub fn icon_frame(&self) -> (std::ops::Range<usize>, bool, bool) {
         let f = self.frame();
         let sy = self.scroll_y();
         let n = self.list.len();
@@ -1782,14 +1835,23 @@ impl Browser {
             View::Icons => Grid::new(f.content.w, self.scale).range(sy, sy + f.content.h, n),
             View::List => layout::row_range(sy, sy + f.content.h, n, self.scale),
         };
+        let look = self.quick_look || self.look_phase > 0.0;
+        (range, f.preview.w > 0.0 || self.motion.inspector(false) > 0.0 || look, look)
+    }
+
+    /// Icons the visible items need that nobody has asked for yet; they are
+    /// marked pending.
+    pub fn icon_requests(&mut self) -> Vec<IconRequest> {
+        let (range, preview, _) = self.icon_frame();
         let mut out = Vec::new();
         if self.quick_look && self.preview_entry().is_none() {
             self.set_quick_look(false);
         }
-        if f.preview.w > 0.0 || self.quick_look || self.look_phase > 0.0 {
+        if preview {
             self.request_preview(&mut out);
         } else if let Some(previous) = self.preview_key.take() {
             self.icons.remove(&previous);
+            self.preview_fallback = None;
         }
         for pos in range {
             let Some(e) = self.list.entry(pos) else { continue };
@@ -1811,11 +1873,15 @@ impl Browser {
                 self.dirty = true;
                 return;
             }
-            if img.is_some() && !self.quick_look && self.frame().preview.w > 0.0 {
-                self.motion.thumbnail_arrived(!self.reduce_motion);
+            if img.is_some() {
+                let upgrading = self.preview_fallback.take().is_some();
+                if !upgrading && !self.quick_look && self.frame().preview.w > 0.0 {
+                    self.motion.thumbnail_arrived(!self.reduce_motion);
+                }
             }
         }
         self.icons.insert(key, img.map(IconSlot::Ready).unwrap_or(IconSlot::Missing));
+        self.image_epoch = self.image_epoch.wrapping_add(1);
         self.dirty = true;
     }
 }
@@ -2082,12 +2148,92 @@ mod tests {
         b.tick(0.05);
         assert!(b.motion.sidebar.value > old_y && b.motion.sidebar.value < new_y);
         assert!(b.motion.segment.value > 0.0 && b.motion.segment.value < 1.0);
-        assert!(b.motion.inspector.value > 0.0 && b.motion.inspector.value < 1.0);
+        assert!(b.motion.inspector(true) > 0.0 && b.motion.inspector(true) < 1.0);
         b.set_reduce_motion(true);
         assert!(!b.animating() && b.timer_ms() == 0);
         assert_eq!(b.motion.sidebar.value, new_y);
-        assert_eq!(b.motion.inspector.value, 1.0);
+        assert_eq!(b.motion.inspector(true), 1.0);
         assert_eq!(b.motion.segment.value, 1.0);
+    }
+
+    #[test]
+    fn all_visible_transitions_use_frames_and_caret_does_not() {
+        let fresh = || {
+            let b = browser();
+            assert_eq!(b.timer_ms(), 0);
+            b
+        };
+        let mut b = fresh();
+        b.navigate("C:/next");
+        b.loaded(vec![Entry::new("one.txt", false, 1, 0, 0)], vec![], true, None);
+        assert_eq!(b.timer_ms(), 15, "new listing reveal was stuck on the idle timer");
+        let mut b = fresh();
+        b.key(vk::KEY_2, Mods { ctrl: true, ..Default::default() });
+        assert_eq!(b.timer_ms(), 15, "list/grid");
+        let mut b = fresh();
+        b.toggle_preview();
+        assert_eq!(b.timer_ms(), 15, "inspector opening");
+        b.tick(0.06);
+        let at_reverse = b.motion.inspector(true);
+        assert!((0.0..1.0).contains(&at_reverse));
+        let content_open = b.frame().content.w;
+        b.toggle_preview();
+        assert_eq!(b.motion.inspector(false), at_reverse);
+        assert!(b.frame().content.w > content_open && b.frame().preview.w == 0.0);
+        b.tick(0.02);
+        assert!(b.motion.inspector(false) < at_reverse);
+        b.tick(0.4);
+        assert_eq!(b.motion.inspector(false), 0.0);
+        assert_eq!(b.timer_ms(), 0);
+        let mut b = fresh();
+        b.list.select_only(1);
+        b.key(vk::SPACE, Mods::default());
+        assert_eq!(b.timer_ms(), 15, "Quick Look");
+        b.tick(0.23);
+        assert_eq!(b.timer_ms(), 0);
+        let mut b = fresh();
+        b.key(vk::F, Mods { ctrl: true, ..Default::default() });
+        assert!(!b.frame_motion());
+        assert_eq!(b.timer_ms(), 80, "caret alone uses the slow clock");
+    }
+
+    #[test]
+    fn large_quick_look_keeps_the_sheet_without_animating_excessive_pixels() {
+        let mut b = browser();
+        b.resize(3400.0, 2100.0, 2.0);
+        b.list.select_only(1);
+        assert!(b.frame().quick_look_layer().is_none());
+        b.key(vk::SPACE, Mods::default());
+        assert!(b.quick_look);
+        assert_eq!(b.look_phase, 1.0);
+        assert!(!b.frame_motion());
+        b.key(vk::ESCAPE, Mods::default());
+        assert!(!b.quick_look);
+        assert_eq!(b.look_phase, 0.0);
+    }
+
+    #[test]
+    fn inspector_photo_is_kept_until_quick_look_upgrade_finishes() {
+        let mut b = browser();
+        b.loaded(vec![Entry::new("fixture.png", false, 12, 3, 0)], vec![], true, None);
+        b.list.select_only(b.list.position_of("fixture.png").unwrap());
+        b.toggle_preview();
+        let initial = b.icon_requests().into_iter().find(|r| r.key.starts_with("q:")).unwrap();
+        assert_eq!(initial.size, 256);
+        let small = Rc::new(Image::new(tiny_skia::Pixmap::new(8, 8).unwrap()));
+        b.icon_loaded(initial.key, Some(small.clone()));
+        b.tick(0.2);
+        b.key(vk::SPACE, Mods::default());
+        let next = b.icon_requests().into_iter().find(|r| r.key.starts_with("q:")).unwrap();
+        assert_eq!(next.size, 768);
+        assert!(std::ptr::eq(b.preview_image().unwrap(), small.as_ref()));
+        let full = Rc::new(Image::new(tiny_skia::Pixmap::new(16, 16).unwrap()));
+        b.icon_loaded(next.key, Some(full.clone()));
+        assert!(std::ptr::eq(b.preview_image().unwrap(), full.as_ref()));
+        b.key(vk::ESCAPE, Mods::default());
+        b.tick(0.2);
+        assert!(!b.icon_requests().iter().any(|r| r.key.starts_with("q:")));
+        assert!(std::ptr::eq(b.preview_image().unwrap(), full.as_ref()));
     }
 
     #[test]
