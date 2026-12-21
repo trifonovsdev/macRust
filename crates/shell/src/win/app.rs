@@ -84,6 +84,8 @@ pub const WM_APP_WIFI: u32 = WM_APP + 15;
 mod panels;
 #[path = "report.rs"]
 mod report;
+#[path = "hotcorners.rs"]
+mod hotcorners;
 #[path = "mission.rs"]
 mod mission;
 #[path = "switcher.rs"]
@@ -280,6 +282,7 @@ pub struct App {
     stats: std::collections::BTreeMap<&'static str, Stat>,
     sw: switcher::State,
     mc: mission::State,
+    hc: hotcorners::State,
 }
 
 fn win_events_install() {
@@ -601,6 +604,7 @@ impl App {
             stats: std::collections::BTreeMap::new(),
             sw: Default::default(),
             mc: Default::default(),
+            hc: Default::default(),
         };
 
         if app.settings.hide_taskbar {
@@ -641,6 +645,7 @@ impl App {
     fn configure(&mut self, reload_wallpaper: bool) {
         self.mission_invalidate();
         self.screen = system::primary_screen();
+        self.corners_sync();
         let (w, h, s) = (self.screen.w as f32, self.screen.h as f32, self.screen.scale);
         self.bar.set_screen(w, s, &self.ctx);
         self.dock.set_screen(w, h, s);
@@ -957,6 +962,7 @@ impl App {
         }
         self.switcher_foreground();
         self.mission_foreground();
+        self.corners_raise();
         self.refresh_status();
     }
 
@@ -2220,6 +2226,7 @@ impl App {
         self.fullscreen = on;
         self.switcher_fullscreen(on);
         self.mission_fullscreen(on);
+        self.corners_fullscreen(on);
         if on {
             self.close_menu(false);
             self.bar_s.hide();
@@ -2309,7 +2316,7 @@ impl App {
                 _ => {}
             }
         }
-        if self.switcher_msg(hwnd, msg, wp, lp) || self.mission_msg(msg, wp, lp) {
+        if self.switcher_msg(hwnd, msg, wp, lp) || self.mission_msg(msg, wp, lp) || self.corners_msg(hwnd, msg, wp, lp) {
             return Some(LRESULT(0));
         }
         if self.x.owns(hwnd) && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {

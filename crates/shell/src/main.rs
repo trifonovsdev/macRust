@@ -2,6 +2,8 @@
 
 mod files_logic;
 #[cfg(any(windows, test))]
+mod hotcorners_logic;
+#[cfg(any(windows, test))]
 mod fullscreen_logic;
 #[cfg(any(windows, test))]
 mod media_dock_logic;

@@ -209,6 +209,9 @@ pub(super) struct State {
     /// Where the pointer was when the panel appeared: it selects only once moved.
     pointer: Option<(i32, i32)>,
     rehooked: Option<std::time::Instant>,
+    /// Apps put away with H in this session: releasing Alt on one must not
+    /// bring it straight back.
+    put_away: Vec<String>,
 }
 
 fn cursor() -> (i32, i32) {
@@ -308,6 +311,9 @@ impl App {
             Cmd::Cancel => self.switcher_end(),
             Cmd::Quit | Cmd::Minimize => {
                 let Some(key) = self.sw.session.as_ref().and_then(|s| s.current()).map(str::to_string) else { return };
+                if cmd == Cmd::Minimize {
+                    self.sw.put_away.push(key.clone());
+                }
                 let windows = self.app_by_key(&key).map(|a| a.windows.clone()).unwrap_or_default();
                 for h in windows {
                     if cmd == Cmd::Quit {
@@ -343,6 +349,7 @@ impl App {
         self.switcher_end();
         // The new session starts from a hidden panel, not over a fading one.
         self.switcher_hide();
+        self.sw.put_away.clear();
         self.sw.session = Some(Session::new(apps, front.as_deref(), back));
         unsafe {
             SetTimer(Some(self.bar_s.hwnd), TIMER_SHOW, SHOW_DELAY_MS, None);
@@ -426,7 +433,7 @@ impl App {
     fn switcher_commit(&mut self) {
         let key = self.sw.session.as_ref().and_then(|s| s.current()).map(str::to_string);
         self.switcher_end();
-        let Some(key) = key else { return };
+        let Some(key) = key.filter(|k| !self.sw.put_away.contains(k)) else { return };
         let Some(windows) = self.app_by_key(&key).map(|a| a.windows.clone()) else { return };
         let order = stacking();
         let mut windows: Vec<HWND> = order.iter().copied().filter(|h| windows.contains(h)).collect();
