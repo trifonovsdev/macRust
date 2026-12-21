@@ -513,7 +513,11 @@ fn pin_matches(src: &Source, app: &RunningApp) -> bool {
         return true;
     }
     match src {
-        Source::Exe(p) => app.exe.eq_ignore_ascii_case(p) || app.relaunch_exe.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(p)),
+        Source::Exe(p) => {
+            let windir = std::env::var("SystemRoot").unwrap_or_default();
+            let same = |exe: &str| crate::apps_logic::same_exe(exe, p, &windir);
+            same(&app.exe) || app.relaunch_exe.as_deref().is_some_and(same)
+        }
         Source::Aumid(a) => app.aumid.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(a)),
     }
 }

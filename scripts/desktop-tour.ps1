@@ -56,9 +56,9 @@ function Shot([string]$name, [int]$wait = 700) {
   "## $file`n$([Desk]::Windows())" | Add-Content (Join-Path $Out 'windows.txt')
   if (-not (Get-Process -Id $shell.Id -ErrorAction SilentlyContinue)) { throw "macRust is gone at $file" }
 }
-function Move([int]$x, [int]$y) { [void][Desk]::SetCursorPos($x, $y); [Desk]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60 }
+function Point([int]$x, [int]$y) { [void][Desk]::SetCursorPos($x, $y); [Desk]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60 }
 function Click([int]$x, [int]$y, [switch]$Right) {
-  Move $x $y
+  Point $x $y
   $d, $u = if ($Right) { 8, 16 } else { 2, 4 }
   [Desk]::mouse_event($d, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
   [Desk]::mouse_event($u, 0, 0, 0, [UIntPtr]::Zero)
@@ -109,10 +109,10 @@ try {
     Keys @($ESC)
   }
 
-  foreach ($x in 0.40, 0.5, 0.6) { Move ([int]($W * $x)) ($H - 40); Shot "dock-hover-$x" }
+  foreach ($x in 0.40, 0.5, 0.6) { Point ([int]($W * $x)) ($H - 40); Shot "dock-hover-$x" }
   Click ([int]($W * 0.5)) ($H - 40) -Right; Shot 'dock-menu'
   Keys @($ESC)
-  Move ([int]($W / 2)) 400
+  Point ([int]($W / 2)) 400
 
   Click ($W - 60) 12; Shot 'notification-center' 1200
   Keys @($ESC); Start-Sleep 1
