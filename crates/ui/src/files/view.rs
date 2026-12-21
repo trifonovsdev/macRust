@@ -2,15 +2,17 @@
 //! selection, the search and rename fields, and what the host must do in
 //! response (`Action`). The host feeds input in window pixels.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::art::{Art, PlaceIcon};
+use super::cache::Bounded;
 use super::field::{Field, valid_name};
 use super::format::Civil;
 use super::layout::{self, Columns, Frame, Grid, Rect, View};
 use super::model::{self, Column, Entry, History, Listing, Visit};
 use super::strings::FileStrings;
+use super::undo;
 use crate::Mods;
 use crate::gfx::Image;
 use crate::text::{Text, Weight};
@@ -34,14 +36,17 @@ pub mod vk {
     pub const DELETE: u32 = 0x2E;
     pub const KEY_1: u32 = 0x31;
     pub const KEY_2: u32 = 0x32;
+    pub const KEY_3: u32 = 0x33;
     pub const A: u32 = 0x41;
     pub const C: u32 = 0x43;
+    pub const D: u32 = 0x44;
     pub const F: u32 = 0x46;
     pub const L: u32 = 0x4C;
     pub const N: u32 = 0x4E;
     pub const V: u32 = 0x56;
     pub const W: u32 = 0x57;
     pub const X: u32 = 0x58;
+    pub const Z: u32 = 0x5A;
     pub const F2: u32 = 0x71;
     pub const F5: u32 = 0x74;
     pub const OEM_PERIOD: u32 = 0xBE;
@@ -83,6 +88,12 @@ pub enum Action {
     Delete { paths: Vec<String>, permanent: bool },
     Clipboard { paths: Vec<String>, cut: bool },
     Paste { into: String },
+    Duplicate(Vec<String>),
+    /// Create folder `name` in `dir` and move `paths` into it.
+    NewFolderWith { dir: String, name: String, paths: Vec<String> },
+    CopyAsPath(Vec<String>),
+    /// Reverse one earlier operation of this window.
+    Undo(Vec<undo::Step>),
     NewFolder { path: String },
     /// The shell's context menu at window pixel `x, y`; no paths means the
     /// folder background menu.
@@ -100,6 +111,11 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     None,
+    /// A column of the column view other than the focused one.
+    Column { col: usize, row: Option<usize> },
+    ViewColumns,
+    ScopeFolder,
+    ScopeSubfolders,
     /// Empty toolbar or sidebar space: the host reports a caption there.
     Caption,
     Light(usize),
@@ -134,13 +150,18 @@ pub struct IconRequest {
     pub thumbnail: bool,
 }
 
+#[path = "deep.rs"]
+pub mod deep;
+#[path = "columns.rs"]
+pub(super) mod columns;
+
 #[derive(Clone, Debug)]
 enum Press {
     /// `narrow`: a plain click inside a multi-selection; it selects just this
     /// item on release, so a drag can still take the whole selection along.
-    Item { pos: usize, x: f32, y: f32, solo: bool, label: bool, narrow: bool },
+    Item { name: String, x: f32, y: f32, solo: bool, label: bool, narrow: bool },
     /// Rubber band; corners in content coordinates (scroll included).
-    Band { x0: f32, y0: f32, x1: f32, y1: f32, base: Vec<usize> },
+    Band { x0: f32, y0: f32, x1: f32, y1: f32, base: Vec<String> },
     Button(Hit),
     Scrollbar { grab: f32 },
     Text { rename: bool },
@@ -150,6 +171,9 @@ struct Rename {
     name: String,
     field: Field,
 }
+
+/// Memory held by one window's icons and thumbnails.
+const ICON_BUDGET: usize = 64 << 20;
 
 /// Extensions whose icon is the file's own (programs, shortcuts, icons).
 const OWN_ICON: &[&str] = &["exe", "lnk", "ico", "url", "msi", "scr", "cur", "ani", "appref-ms", "website"];
@@ -204,8 +228,12 @@ pub struct Browser {
     type_at: f32,
     pub(super) time: f32,
     caret_since: f32,
-    slow_rename: Option<(usize, f32)>,
-    pub icons: HashMap<String, IconSlot>,
+    slow_rename: Option<(String, f32)>,
+    /// Press, menu and timer targets are kept by name: a refresh reorders
+    /// positions while they are still pending.
+    menu_target: Option<String>,
+    pub icons: Bounded<IconSlot>,
+    visible_keys: HashSet<String>,
     /// A folder item (position) or the current folder (None) under a drag.
     pub drop_hover: Option<Option<usize>>,
     pub now: Civil,
@@ -213,7 +241,14 @@ pub struct Browser {
     pub(super) art: Rc<Art>,
     pub dirty: bool,
     restore: Option<Visit>,
+    /// Name to select once listed, and whether to rename it.
     select_when_seen: Option<(String, bool)>,
+    /// For a rename: the old name, which must be gone first. A rename that
+    /// failed on a name collision must not select the other file.
+    select_after_gone: Option<String>,
+    pub undo: undo::Stack,
+    pub(super) miller: columns::Miller,
+    pub(super) deep: deep::Deep,
 }
 
 impl Browser {
@@ -264,7 +299,9 @@ impl Browser {
             time: 0.0,
             caret_since: 0.0,
             slow_rename: None,
-            icons: HashMap::new(),
+            menu_target: None,
+            icons: Bounded::new(ICON_BUDGET),
+            visible_keys: HashSet::new(),
             drop_hover: None,
             now: Civil { year: 2000, month: 1, day: 1, hour: 0, minute: 0 },
             tz: 0,
@@ -272,6 +309,10 @@ impl Browser {
             dirty: true,
             restore: None,
             select_when_seen: None,
+            select_after_gone: None,
+            undo: undo::Stack::default(),
+            miller: columns::Miller::default(),
+            deep: deep::Deep::default(),
         }
     }
 
@@ -284,6 +325,7 @@ impl Browser {
 
     pub fn finish_motion(&mut self) {
         self.scroll = self.target;
+        self.miller.scroll = self.miller.target;
         self.motion.finish();
         self.look_phase = if self.quick_look { 1.0 } else { 0.0 };
         self.dirty = true;
@@ -304,7 +346,9 @@ impl Browser {
     }
 
     pub fn frame(&self) -> Frame {
-        layout::frame(self.w, self.h, self.scale, self.view, self.show_pathbar).with_preview(self.show_preview)
+        layout::frame(self.w, self.h, self.scale, self.view, self.show_pathbar)
+            .with_scope(self.scope_shown())
+            .with_preview(self.show_preview)
     }
 
     pub fn resize(&mut self, w: f32, h: f32, scale: f32) {
@@ -365,6 +409,7 @@ impl Browser {
     /// After `navigate`: select `name` once the listing has it (an
     /// "open folder and select" request).
     pub fn select_when_listed(&mut self, name: &str) {
+        self.select_after_gone = None;
         self.select_when_seen = Some((name.to_string(), false));
     }
 
@@ -388,12 +433,32 @@ impl Browser {
                         let t = Grid::new(f.content.w, s).tile(p);
                         (f.content.x + t.x + t.w / 2.0, f.content.y + t.bottom() - sy)
                     }
-                    View::List => (f.content.x + 80.0 * s, f.content.y + layout::row_y(p, s) - sy + layout::ROW_H * s),
+                    View::List | View::Columns => (self.list_rect().x + 80.0 * s, f.content.y + layout::row_y(p, s) - sy + layout::ROW_H * s),
                 }
             }
             _ => (f.content.x + f.content.w / 2.0, f.content.y + f.content.h / 3.0),
         };
+        self.menu_target = pos.and_then(|p| self.list.entry(p)).map(|e| e.name.clone());
+        self.select_when_seen = None;
         vec![Action::ContextMenu { paths, x, y }]
+    }
+
+    /// Rename chosen in the context menu: the item that was clicked, not the
+    /// first of the selection. Sidebar places have no target.
+    pub fn rename_menu_target(&mut self) {
+        if let Some(p) = self.menu_target.take().and_then(|n| self.list.position_of(&n)) {
+            self.begin_rename(p);
+        }
+    }
+
+    /// Whether the open context menu belongs to an item of this folder.
+    pub fn menu_on_item(&self) -> bool {
+        self.menu_target.is_some()
+    }
+
+    /// A file operation failed or was cancelled: nothing new will appear.
+    pub fn forget_pending_select(&mut self) {
+        self.select_when_seen = None;
     }
 
     pub fn caret_on(&self) -> bool {
@@ -442,6 +507,11 @@ impl Browser {
         let child_name = from_child.then(|| model::leaf(&self.path).to_string());
         self.quick_look = false;
         self.look_phase = 0.0;
+        self.leave_column();
+        // Leaving search results goes back to the column view they replaced.
+        if std::mem::take(&mut self.deep).columns && self.view == View::List {
+            self.view = View::Columns;
+        }
         self.path = path.to_string();
         self.list.clear();
         self.load = Load::Loading;
@@ -453,8 +523,12 @@ impl Browser {
         self.rename = None;
         self.press = None;
         self.slow_rename = None;
+        self.menu_target = None;
         self.restore = restore;
+        self.select_after_gone = None;
         self.select_when_seen = child_name.map(|n| (n, false));
+        self.seed_column();
+        self.apply_pending_select();
         self.dirty = true;
         vec![Action::Navigate(path.to_string())]
     }
@@ -491,6 +565,7 @@ impl Browser {
     /// A batch of entries arrived; `done` ends the enumeration.
     pub fn loaded(&mut self, entries: Vec<Entry>, kinds: Vec<(String, String)>, done: bool, free: Option<u64>) {
         self.list.kinds.map.extend(kinds);
+        let entries = self.collect_seeded(entries, done);
         if !entries.is_empty() {
             self.list.extend(entries);
             if std::mem::take(&mut self.motion.reveal_next_listing) {
@@ -513,11 +588,16 @@ impl Browser {
             }
         }
         self.apply_pending_select();
+        self.apply_select_first();
         self.dirty = true;
     }
 
     /// A live refresh: the whole folder again, selection kept by name.
     pub fn replaced(&mut self, entries: Vec<Entry>, kinds: Vec<(String, String)>, free: Option<u64>) {
+        // A folder refresh must not overwrite search results.
+        if self.searching_deep() {
+            return;
+        }
         self.list.kinds.map.extend(kinds);
         self.list.set_entries(entries);
         if free.is_some() {
@@ -529,9 +609,22 @@ impl Browser {
         {
             self.rename = None;
         }
+        self.stale_columns();
+        self.drop_stale_targets();
         self.apply_pending_select();
         self.clamp_scroll();
         self.dirty = true;
+    }
+
+    /// Cancels a press or a slow-click rename whose item is gone.
+    fn drop_stale_targets(&mut self) {
+        let gone = |n: &str| self.list.position_of(n).is_none();
+        if matches!(&self.press, Some(Press::Item { name, .. }) if gone(name)) {
+            self.press = None;
+        }
+        if self.slow_rename.as_ref().is_some_and(|(n, _)| gone(n)) {
+            self.slow_rename = None;
+        }
     }
 
     pub fn failed(&mut self, code: u32) {
@@ -541,6 +634,9 @@ impl Browser {
 
     fn apply_pending_select(&mut self) {
         let Some((name, rename)) = self.select_when_seen.clone() else { return };
+        if self.select_after_gone.as_deref().is_some_and(|old| self.list.position_of(old).is_some()) {
+            return;
+        }
         if let Some(p) = self.list.position_of(&name) {
             self.select_when_seen = None;
             self.list.select_only(p);
@@ -552,6 +648,11 @@ impl Browser {
     }
 
     pub fn set_view(&mut self, v: View) -> Vec<Action> {
+        // Choosing columns leaves a search with subfolders.
+        if v == View::Columns && self.searching_deep() {
+            self.deep.wanted = false;
+        }
+        self.deep.columns = false;
         if self.view == v {
             return Vec::new();
         }
@@ -571,6 +672,8 @@ impl Browser {
     pub fn toggle_hidden(&mut self) -> Vec<Action> {
         let on = !self.list.show_hidden;
         self.list.set_show_hidden(on);
+        // The walk decides what hidden folders it enters.
+        self.search_again();
         self.clamp_scroll();
         self.dirty = true;
         vec![Action::SaveOptions]
@@ -636,7 +739,10 @@ impl Browser {
 
     /// A name for a new folder that is not taken: «Новая папка», «Новая папка (2)».
     pub fn new_folder_name(&self) -> String {
-        let base = self.strings.new_folder_name;
+        self.free_name(self.strings.new_folder_name)
+    }
+
+    fn free_name(&self, base: &str) -> String {
         let taken = |n: &str| self.list.entries.iter().any(|e| e.lower == n.to_lowercase());
         if !taken(base) {
             return base.to_string();
@@ -645,12 +751,41 @@ impl Browser {
     }
 
     pub fn new_folder(&mut self) -> Vec<Action> {
-        if self.load != Load::Done {
+        if self.load != Load::Done || self.searching_deep() {
             return Vec::new();
         }
         let name = self.new_folder_name();
+        self.select_after_gone = None;
         self.select_when_seen = Some((name.clone(), true));
         vec![Action::NewFolder { path: self.path_of(&Entry::new(name, true, 0, 0, 0)) }]
+    }
+
+    pub fn duplicate(&mut self) -> Vec<Action> {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.load != Load::Done {
+            return Vec::new();
+        }
+        vec![Action::Duplicate(paths)]
+    }
+
+    pub fn new_folder_with_selection(&mut self) -> Vec<Action> {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.load != Load::Done || self.searching_deep() {
+            return Vec::new();
+        }
+        let name = self.free_name(self.strings.new_folder_with_items);
+        self.select_after_gone = None;
+        self.select_when_seen = Some((name.clone(), true));
+        vec![Action::NewFolderWith { dir: self.path.clone(), name, paths }]
+    }
+
+    pub fn copy_as_path(&self) -> Vec<Action> {
+        let paths = self.selected_paths();
+        if paths.is_empty() { Vec::new() } else { vec![Action::CopyAsPath(paths)] }
+    }
+
+    pub fn undo_last(&mut self) -> Vec<Action> {
+        self.undo.pop().map(Action::Undo).into_iter().collect()
     }
 
     /// Opens the selection: one folder in place, files with their programs,
@@ -678,7 +813,7 @@ impl Browser {
         let f = self.frame();
         match self.view {
             View::Icons => Grid::new(f.content.w, self.scale).height(self.list.len()),
-            View::List => layout::list_height(self.list.len(), self.scale),
+            View::List | View::Columns => layout::list_height(self.list.len(), self.scale),
         }
     }
 
@@ -702,6 +837,12 @@ impl Browser {
         if self.quick_look {
             return;
         }
+        if self.view == View::Columns
+            && let Hit::Column { col, .. } = self.hover
+        {
+            self.wheel_column(col, dy);
+            return;
+        }
         let smooth = smooth && !self.reduce_motion;
         let origin = if smooth { self.target } else { self.scroll };
         self.target = (origin + dy).clamp(0.0, self.max_scroll());
@@ -722,7 +863,7 @@ impl Browser {
                 let c = g.cell(pos);
                 (c.y - g.pad.min(c.y), c.bottom())
             }
-            View::List => {
+            View::List | View::Columns => {
                 let y = layout::row_y(pos, self.scale);
                 (y - layout::LIST_PAD * self.scale, y + layout::ROW_H * self.scale + layout::LIST_PAD * self.scale)
             }
@@ -753,7 +894,7 @@ impl Browser {
         let y = f.content.y + inset + (track - h) * (self.scroll / (total - f.content.h)).clamp(0.0, 1.0);
         let wide = matches!(self.hover, Hit::Scrollbar) || matches!(self.press, Some(Press::Scrollbar { .. }));
         let w = if wide { layout::SCROLLBAR_WIDE } else { layout::SCROLLBAR_W } * s;
-        Some(Rect::new(f.content.right() - w - 3.0 * s, y, w, h))
+        Some(Rect::new(self.list_rect().right() - w - 3.0 * s, y, w, h))
     }
 
     pub fn scrollbar_alpha(&self) -> f32 {
@@ -773,7 +914,7 @@ impl Browser {
     /// sidebar, view, content and inspector tweens and sampled all of
     /// those at 80 ms (about two frames for a whole transition).
     pub fn frame_motion(&self) -> bool {
-        self.motion.animating() || self.look_moving() || self.scroll != self.target
+        self.motion.animating() || self.look_moving() || self.scroll != self.target || self.miller.scroll != self.miller.target
             || (0.0 < self.scrollbar_t && self.scrollbar_t <= 0.38)
             || matches!(self.press, Some(Press::Band { .. }))
     }
@@ -803,7 +944,7 @@ impl Browser {
             return 0;
         }
         let mut wait: f32 = 0.08;
-        if let Some((_, at)) = self.slow_rename {
+        if let Some(&(_, at)) = self.slow_rename.as_ref() {
             wait = wait.min(at - self.time);
         }
         if self.search_focus || self.rename.is_some() {
@@ -835,6 +976,14 @@ impl Browser {
             }
             self.dirty |= prev != self.scroll_y();
         }
+        if self.miller.scroll != self.miller.target {
+            let k = 1.0 - (-dt * 22.0).exp();
+            self.miller.scroll += (self.miller.target - self.miller.scroll) * k;
+            if (self.miller.target - self.miller.scroll).abs() <= 0.5 {
+                self.miller.scroll = self.miller.target;
+            }
+            self.dirty = true;
+        }
         if self.scrollbar_t > 0.0 {
             let before = self.scrollbar_alpha();
             self.scrollbar_t = (self.scrollbar_t - dt).max(0.0);
@@ -848,11 +997,12 @@ impl Browser {
                 self.dirty = true;
             }
         }
-        if let Some((pos, at)) = self.slow_rename
-            && self.time >= at
+        if let Some((name, at)) = &self.slow_rename
+            && self.time >= *at
         {
+            let pos = self.list.position_of(name);
             self.slow_rename = None;
-            if self.list.selected_count() == 1 && self.list.is_selected(pos) {
+            if let Some(pos) = pos && self.list.selected_count() == 1 && self.list.is_selected(pos) {
                 self.begin_rename(pos);
             }
         }
@@ -924,7 +1074,8 @@ impl Browser {
                 return if x < f.nav.x + f.nav.w / 2.0 { Hit::Back } else { Hit::Forward };
             }
             if f.view_seg.contains(x, y) {
-                return if x < f.view_seg.x + f.view_seg.w / 2.0 { Hit::ViewIcons } else { Hit::ViewList };
+                let seg = ((x - f.view_seg.x) / (f.view_seg.w / 3.0)) as usize;
+                return [Hit::ViewIcons, Hit::ViewList, Hit::ViewColumns][seg.min(2)];
             }
             if f.preview_button.contains(x, y) {
                 return Hit::Preview;
@@ -938,6 +1089,13 @@ impl Browser {
             }
             return Hit::Caption;
         }
+        if f.scope.contains(x, y) {
+            return match layout::scope_buttons(f.scope, s).iter().position(|r| r.contains(x, y)) {
+                Some(0) => Hit::ScopeFolder,
+                Some(_) => Hit::ScopeSubfolders,
+                None => Hit::None,
+            };
+        }
         if f.header.h > 0.0 && f.header.contains(x, y) {
             return Columns::new(f.content.w, s).at(x - f.content.x).map(Hit::Header).unwrap_or(Hit::Blank);
         }
@@ -948,6 +1106,9 @@ impl Browser {
             return Hit::None;
         }
         if f.content.contains(x, y) {
+            if self.view == View::Columns {
+                return self.column_hit(x, y);
+            }
             if let Some(t) = self.scrollbar()
                 && x >= t.x - 4.0 * s
             {
@@ -960,7 +1121,7 @@ impl Browser {
                     let g = Grid::new(f.content.w, s);
                     g.hit(cx, cy, n, |i| self.label_size(i, &g, text))
                 }
-                View::List => layout::row_at(cy, n, s),
+                View::List | View::Columns => layout::row_at(cy, n, s),
             };
             return hit.map(Hit::Item).unwrap_or(Hit::Blank);
         }
@@ -1058,17 +1219,18 @@ impl Browser {
         if h != self.hover {
             // Moving across rows is not a visual change; the interaction
             // model still receives the exact hit for selection and dragging.
-            let paints = |hit| matches!(hit, Hit::Back | Hit::Forward | Hit::ViewIcons | Hit::ViewList | Hit::Preview
+            let paints = |hit| matches!(hit, Hit::Back | Hit::Forward | Hit::ViewIcons | Hit::ViewList | Hit::ViewColumns | Hit::Preview
                 | Hit::NewFolder | Hit::Place(..) | Hit::Eject(..) | Hit::Crumb(_) | Hit::Scrollbar);
             self.dirty |= paints(h) || paints(self.hover);
             self.hover = h;
         }
         let s = self.scale;
         match self.press.clone() {
-            Some(Press::Item { pos, x: px, y: py, .. }) => {
+            Some(Press::Item { name, x: px, y: py, .. }) => {
                 if (x - px).hypot(y - py) > DRAG_START * s {
                     self.press = None;
                     self.slow_rename = None;
+                    let Some(pos) = self.list.position_of(&name) else { return Vec::new() };
                     if !self.list.is_selected(pos) {
                         self.list.select_only(pos);
                     }
@@ -1121,6 +1283,8 @@ impl Browser {
         let n = self.list.len();
         let inside: Vec<usize> = match self.view {
             View::Icons => Grid::new(f.content.w, self.scale).in_band(&band, n),
+            // Columns start no band.
+            View::Columns => return,
             View::List => {
                 let cols = Columns::new(f.content.w, self.scale);
                 let name = cols.cols[0];
@@ -1131,7 +1295,7 @@ impl Browser {
                 }
             }
         };
-        let base = base.clone();
+        let base: Vec<usize> = base.iter().filter_map(|n| self.list.position_of(n)).collect();
         self.list.band(&base, &inside);
         self.dirty = true;
     }
@@ -1146,6 +1310,14 @@ impl Browser {
 
     /// Left button down. `double` is the second click of a double-click.
     pub fn mouse_down(&mut self, x: f32, y: f32, mods: Mods, double: bool, text: &Text) -> Vec<Action> {
+        let out = self.press_at(x, y, mods, double, text);
+        // The click decides what is selected now; a late refresh must not
+        // move the selection back to a file this click renamed or created.
+        self.select_when_seen = None;
+        out
+    }
+
+    fn press_at(&mut self, x: f32, y: f32, mods: Mods, double: bool, text: &Text) -> Vec<Action> {
         if self.quick_look {
             let sheet = self.frame().quick_look();
             if !sheet.contains(x, y) || sheet_close(sheet, self.scale).contains(x, y) {
@@ -1186,6 +1358,11 @@ impl Browser {
                 if double {
                     if !self.list.is_selected(pos) {
                         self.list.select_only(pos);
+                        // The first click may have shifted the columns: open
+                        // only what it selected.
+                        if self.view == View::Columns {
+                            return out;
+                        }
                     }
                     out.extend(self.open_selection(mods.ctrl));
                     self.press = None;
@@ -1200,16 +1377,17 @@ impl Browser {
                     narrow = self.list.selected_count() > 1;
                 }
                 let label = self.on_label(pos, x, y, text);
-                self.press = Some(Press::Item { pos, x, y, solo, label, narrow });
+                let Some(name) = self.list.entry(pos).map(|e| e.name.clone()) else { return out };
+                self.press = Some(Press::Item { name, x, y, solo, label, narrow });
             }
             Hit::Blank => {
                 let f = self.frame();
                 let (cx, cy) = (x - f.content.x, y - f.content.y + self.scroll);
-                let base = if mods.ctrl || mods.shift { self.list.selected_positions() } else { Vec::new() };
+                let base = if mods.ctrl || mods.shift { self.list.selected_entries().map(|e| e.name.clone()).collect() } else { Vec::new() };
                 if !(mods.ctrl || mods.shift) {
                     self.list.select_none();
                 }
-                if double {
+                if double || self.view == View::Columns {
                     return out;
                 }
                 self.press = Some(Press::Band { x0: cx, y0: cy, x1: cx, y1: cy, base });
@@ -1237,6 +1415,7 @@ impl Browser {
                     self.press = Some(Press::Text { rename: false });
                 }
             }
+            Hit::Column { col, row } => out.extend(self.focus_column(col, row, x, y)),
             Hit::Caption | Hit::None => {}
             other => self.press = Some(Press::Button(other)),
         }
@@ -1248,13 +1427,13 @@ impl Browser {
         let hit = self.hit(x, y, text);
         self.dirty = true;
         match press {
-            Some(Press::Item { pos, solo, label, narrow, .. }) => {
-                if hit == Hit::Item(pos) {
+            Some(Press::Item { name, solo, label, narrow, .. }) => {
+                if let Some(pos) = self.list.position_of(&name) && hit == Hit::Item(pos) {
                     if narrow {
                         self.list.select_only(pos);
                     } else if solo && label {
                         // A second, slow click on the name of the only selected item renames it.
-                        self.slow_rename = Some((pos, self.time + SLOW_CLICK));
+                        self.slow_rename = Some((name, self.time + SLOW_CLICK));
                     }
                 }
                 Vec::new()
@@ -1274,11 +1453,22 @@ impl Browser {
             Hit::Forward => self.forward(),
             Hit::ViewIcons => self.set_view(View::Icons),
             Hit::ViewList => self.set_view(View::List),
+            Hit::ViewColumns => self.set_view(View::Columns),
+            Hit::ScopeFolder => {
+                self.set_scope(false);
+                Vec::new()
+            }
+            Hit::ScopeSubfolders => {
+                self.set_scope(true);
+                Vec::new()
+            }
             Hit::Preview => self.toggle_preview(),
             Hit::NewFolder => self.new_folder(),
             Hit::SearchClear => {
                 self.search = Field::default();
-                self.list.set_filter("");
+                if !self.searching_deep() {
+                    self.list.set_filter("");
+                }
                 self.search_focus = true;
                 self.caret_since = self.time;
                 self.clamp_scroll();
@@ -1311,13 +1501,28 @@ impl Browser {
         }
         self.press = None;
         self.slow_rename = None;
+        self.select_when_seen = None;
+        self.menu_target = None;
         self.dirty = true;
         match self.hit(x, y, text) {
             Hit::Item(pos) => {
                 if !self.list.is_selected(pos) {
                     self.list.select_only(pos);
                 }
+                self.menu_target = self.list.entry(pos).map(|e| e.name.clone());
                 out.push(Action::ContextMenu { paths: self.selected_paths(), x, y });
+            }
+            Hit::Column { col, row } => {
+                out.extend(self.focus_column(col, row, x, y));
+                self.press = None;
+                // A blank spot: the folder's menu, not an item's.
+                if row.is_none() {
+                    self.list.select_none();
+                    self.select_when_seen = None;
+                }
+                let paths = self.selected_paths();
+                self.menu_target = self.list.selected_entries().next().map(|e| e.name.clone());
+                out.push(Action::ContextMenu { paths, x, y });
             }
             Hit::Blank => {
                 self.list.select_none();
@@ -1343,7 +1548,8 @@ impl Browser {
                 let g = Grid::new(f.content.w, s);
                 cy > g.tile(pos).bottom() && g.hit(cx, cy, self.list.len(), |i| self.label_size(i, &g, text)) == Some(pos)
             }
-            View::List => {
+            View::List | View::Columns => {
+                let cx = x - self.list_rect().x;
                 let x0 = layout::ROW_INSET * s + (layout::COL_PAD + layout::LIST_ICON + 6.0) * s;
                 let w = self.list.entry(pos).map(|e| text.measure(&e.name, layout::ROW_FONT * s, Weight::Regular)).unwrap_or(0.0);
                 cx >= x0 && cx <= x0 + w
@@ -1374,11 +1580,17 @@ impl Browser {
         let s = self.scale;
         let sy = self.scroll_y();
         match self.view {
-            View::List => {
-                let x = f.content.x + layout::ROW_INSET * s + (layout::COL_PAD + layout::LIST_ICON + 3.0) * s;
+            View::List | View::Columns => {
+                let area = self.list_rect();
+                let x = area.x + layout::ROW_INSET * s + (layout::COL_PAD + layout::LIST_ICON + 3.0) * s;
                 let y = f.content.y + layout::row_y(pos, s) - sy;
-                let cols = Columns::new(f.content.w, s);
-                let max = cols.cols[0].1 + cols.cols[0].2 - (x - f.content.x) - 4.0 * s;
+                let name_end = if self.view == View::Columns {
+                    area.w - layout::ROW_INSET * s
+                } else {
+                    let cols = Columns::new(f.content.w, s);
+                    cols.cols[0].1 + cols.cols[0].2
+                };
+                let max = name_end - (x - area.x) - 4.0 * s;
                 let w = (width(&r.field.text()) + 12.0 * s).clamp(60.0 * s, max.max(60.0 * s));
                 Some(Rect::new(x, y + 1.0 * s, w, layout::ROW_H * s - 2.0 * s))
             }
@@ -1397,15 +1609,16 @@ impl Browser {
     }
 
     fn rename_font(&self) -> f32 {
-        let pt = if self.view == View::List { layout::ROW_FONT } else { layout::LABEL_FONT };
+        let pt = if self.view == View::Icons { layout::LABEL_FONT } else { layout::ROW_FONT };
         pt * self.scale
     }
 
     pub fn begin_rename(&mut self, pos: usize) {
         let Some(e) = self.list.entry(pos) else { return };
         let name = e.name.clone();
-        let mut field = Field::new(&name);
-        let stem = if e.dir { field.len() } else { model::stem_len(&name) };
+        let own = model::leaf(&name);
+        let mut field = Field::new(own);
+        let stem = if e.dir { field.len() } else { model::stem_len(own) };
         field.select(0, stem);
         self.rename = Some(Rename { name, field });
         self.search_focus = false;
@@ -1417,12 +1630,13 @@ impl Browser {
     pub fn commit_rename(&mut self) -> Vec<Action> {
         let Some(r) = self.rename.take() else { return Vec::new() };
         self.dirty = true;
-        let to = r.field.text().trim().to_string();
-        if to == r.name || !valid_name(&to) {
+        let typed = r.field.text();
+        let to = typed.trim().to_string();
+        let own = model::leaf(&r.name);
+        if typed == own || to == own || !valid_name(&to) {
             return Vec::new();
         }
-        self.select_when_seen = Some((to.clone(), false));
-        vec![Action::Rename { path: model::join(&self.path, &r.name), to }]
+        self.rename_action(&r.name, to)
     }
 
     pub fn cancel_rename(&mut self) {
@@ -1433,7 +1647,10 @@ impl Browser {
 
     fn filter_changed(&mut self) {
         let t = self.search.text();
-        self.list.set_filter(&t);
+        // Search results are not filtered again: the walk matched them.
+        if !self.searching_deep() {
+            self.list.set_filter(&t);
+        }
         self.target = 0.0;
         self.scroll = 0.0;
         if !self.list.is_empty() && self.list.selected_count() == 0 && !t.is_empty() {
@@ -1552,6 +1769,17 @@ impl Browser {
     /// A key press; returns None when the browser does not use the key (the
     /// host then lets Windows have it, e.g. Alt+F4 or Alt+Space).
     pub fn key(&mut self, key: u32, mods: Mods) -> Option<Vec<Action>> {
+        // Any handled key is newer intent than an earlier rename or new
+        // folder; the handler may set a fresh one.
+        let pending = self.select_when_seen.take();
+        let out = self.handle_key(key, mods);
+        if out.is_none() {
+            self.select_when_seen = pending;
+        }
+        out
+    }
+
+    fn handle_key(&mut self, key: u32, mods: Mods) -> Option<Vec<Action>> {
         if self.quick_look {
             match key {
                 vk::ESCAPE | vk::SPACE if !mods.alt => self.set_quick_look(false),
@@ -1595,6 +1823,8 @@ impl Browser {
             vk::UP if ctrl_only => self.up(),
             vk::DOWN if ctrl_only => self.open_selection(false),
             vk::BACK if !mods.alt => self.back(),
+            vk::LEFT if self.view == View::Columns && !mods.alt && !mods.ctrl => self.up(),
+            vk::RIGHT if self.view == View::Columns && !mods.alt && !mods.ctrl => self.column_right(),
             vk::RETURN if mods.alt => return None,
             vk::RETURN => self.open_selection(mods.ctrl),
             vk::F2 => {
@@ -1612,11 +1842,14 @@ impl Browser {
                 self.list.select_all();
                 Vec::new()
             }
+            vk::C if ctrl_only && mods.shift => self.copy_as_path(),
             vk::C | vk::X if ctrl_only => {
                 let paths = self.selected_paths();
                 if paths.is_empty() { Vec::new() } else { vec![Action::Clipboard { paths, cut: key == vk::X }] }
             }
             vk::V if ctrl_only => vec![Action::Paste { into: self.path.clone() }],
+            vk::D if ctrl_only && !self.editing() => self.duplicate(),
+            vk::Z if ctrl_only && !mods.shift && !self.editing() => self.undo_last(),
             vk::N if ctrl_only && mods.shift => self.new_folder(),
             vk::N if ctrl_only => vec![Action::NewWindow(self.path.clone())],
             vk::W if ctrl_only => vec![Action::Close],
@@ -1631,6 +1864,7 @@ impl Browser {
             }
             vk::KEY_1 if ctrl_only => self.set_view(View::Icons),
             vk::KEY_2 if ctrl_only => self.set_view(View::List),
+            vk::KEY_3 if ctrl_only => self.set_view(View::Columns),
             vk::OEM_PERIOD if ctrl_only && mods.shift => self.toggle_hidden(),
             vk::ESCAPE => {
                 self.list.select_none();
@@ -1653,11 +1887,11 @@ impl Browser {
             return if matches!(key, vk::END | vk::UP | vk::LEFT) { n - 1 } else { 0 };
         };
         let page_rows = match self.view {
-            View::List => ((f.content.h / (layout::ROW_H * self.scale)) as usize).saturating_sub(1).max(1),
+            View::List | View::Columns => ((f.content.h / (layout::ROW_H * self.scale)) as usize).saturating_sub(1).max(1),
             View::Icons => ((f.content.h / (layout::CELL_H * self.scale)) as usize).max(1),
         };
         match self.view {
-            View::List => match key {
+            View::List | View::Columns => match key {
                 vk::HOME => 0,
                 vk::END => n - 1,
                 vk::UP => c.saturating_sub(1),
@@ -1690,6 +1924,7 @@ impl Browser {
         }
         self.dirty = true;
         self.caret_since = self.time;
+        self.select_when_seen = None;
         if let Some(r) = self.rename.as_mut() {
             let mut b = [0u8; 4];
             r.field.insert(c.encode_utf8(&mut b));
@@ -1722,6 +1957,10 @@ impl Browser {
     /// `x, y`: returns the folder a drop would go into.
     pub fn drag_over(&mut self, x: f32, y: f32, text: &Text) -> Option<String> {
         let (target, path) = match self.hit(x, y, text) {
+            Hit::Column { col, row } => (None, self.column_target(col, row).map(|(folder, item)| match item {
+                Some((name, true)) => model::join(&folder, &name),
+                _ => folder,
+            })),
             Hit::Item(pos) if self.list.entry(pos).is_some_and(|e| e.dir) => {
                 (Some(Some(pos)), self.list.entry(pos).map(|e| self.path_of(e)))
             }
@@ -1750,24 +1989,30 @@ impl Browser {
     /// The icon cache key of an entry at the current view size, and whether
     /// it wants a thumbnail. Folders use our own art (None).
     pub fn icon_key(&self, e: &Entry) -> Option<(String, u32, bool)> {
+        self.icon_key_in(&self.path, e)
+    }
+
+    pub(super) fn icon_key_in(&self, dir: &str, e: &Entry) -> Option<(String, u32, bool)> {
         if e.dir {
             return None;
         }
         let px = match self.view {
             View::Icons => layout::ICON,
-            View::List => layout::LIST_ICON,
+            View::List | View::Columns => layout::LIST_ICON,
         } * self.scale;
         let sizes: &[u32] = if self.view == View::Icons { &[48, 64, 96, 128, 256] } else { &[16, 20, 24, 32, 48] };
         let size = sizes.iter().copied().find(|&s| s as f32 >= px).unwrap_or(*sizes.last().unwrap_or(&256));
         let ext = e.ext.as_str();
+        // Size and time in the key: a rewritten file gets a new picture.
+        let own = || format!("{}:{}:{}", e.modified, e.size, model::join(dir, &e.lower));
         if self.view == View::Icons && THUMBS.contains(&ext) {
-            let key = format!("t{size}:{}", model::join(&self.path, &e.lower));
+            let key = format!("t{size}:{}", own());
             if !matches!(self.icons.get(&key), Some(IconSlot::Missing)) {
                 return Some((key, size, true));
             }
         }
         if OWN_ICON.contains(&ext) {
-            return Some((format!("p{size}:{}", model::join(&self.path, &e.lower)), size, false));
+            return Some((format!("p{size}:{}", own()), size, false));
         }
         Some((format!("e{size}:{ext}"), size, false))
     }
@@ -1811,7 +2056,7 @@ impl Browser {
         if let Some((key, path)) = request {
             self.preview_key = Some(key.clone());
             self.preview_pending = true;
-            self.icons.insert(key.clone(), IconSlot::Pending);
+            self.put_icon(key.clone(), IconSlot::Pending);
             out.push(IconRequest { key, path, size, thumbnail: true });
         }
     }
@@ -1833,10 +2078,15 @@ impl Browser {
         let n = self.list.len();
         let range = match self.view {
             View::Icons => Grid::new(f.content.w, self.scale).range(sy, sy + f.content.h, n),
-            View::List => layout::row_range(sy, sy + f.content.h, n, self.scale),
+            View::List | View::Columns => layout::row_range(sy, sy + f.content.h, n, self.scale),
         };
         let look = self.quick_look || self.look_phase > 0.0;
-        (range, f.preview.w > 0.0 || self.motion.inspector(false) > 0.0 || look, look)
+        let pane = if self.view == View::Columns {
+            self.child_column() == columns::Child::Preview
+        } else {
+            f.preview.w > 0.0 || self.motion.inspector(false) > 0.0
+        };
+        (range, pane || look, look)
     }
 
     /// Icons the visible items need that nobody has asked for yet; they are
@@ -1853,15 +2103,32 @@ impl Browser {
             self.icons.remove(&previous);
             self.preview_fallback = None;
         }
-        for pos in range {
-            let Some(e) = self.list.entry(pos) else { continue };
-            let Some((key, size, thumbnail)) = self.icon_key(e) else { continue };
+        let mut wanted: Vec<(String, IconRequest)> = range
+            .filter_map(|pos| {
+                let e = self.list.entry(pos)?;
+                let (key, size, thumbnail) = self.icon_key(e)?;
+                Some((key.clone(), IconRequest { key, path: self.path_of(e), size, thumbnail }))
+            })
+            .collect();
+        wanted.extend(self.column_icons());
+        self.visible_keys = wanted.iter().map(|w| w.0.clone()).collect();
+        for (key, request) in wanted {
             if !self.icons.contains_key(&key) {
-                out.push(IconRequest { key: key.clone(), path: self.path_of(e), size, thumbnail });
-                self.icons.insert(key, IconSlot::Pending);
+                out.push(request);
+                self.put_icon(key, IconSlot::Pending);
             }
         }
         out
+    }
+
+    fn put_icon(&mut self, key: String, slot: IconSlot) {
+        let cost = match &slot {
+            // Pixels plus mip levels; the floor bounds the number of keys.
+            IconSlot::Ready(img) => (img.base().width() * img.base().height()) as usize * 16 / 3,
+            _ => 0,
+        } + 1024;
+        let (visible, preview) = (&self.visible_keys, &self.preview_key);
+        self.icons.insert(key, slot, cost, |k| visible.contains(k) || preview.as_deref() == Some(k));
     }
 
     /// An icon arrived (None: the shell had none).
@@ -1880,7 +2147,11 @@ impl Browser {
                 }
             }
         }
-        self.icons.insert(key, img.map(IconSlot::Ready).unwrap_or(IconSlot::Missing));
+        // Evicted while it was loading: ask again if it comes back into view.
+        if !self.icons.contains_key(&key) {
+            return;
+        }
+        self.put_icon(key, img.map(IconSlot::Ready).unwrap_or(IconSlot::Missing));
         self.image_epoch = self.image_epoch.wrapping_add(1);
         self.dirty = true;
     }
@@ -2003,6 +2274,26 @@ mod tests {
         assert_eq!(b.key(vk::C, Mods { ctrl: true, ..Mods::default() }), Some(vec![Action::Clipboard { paths: vec!["C:\\Users\\me\\file49.txt".into()], cut: false }]));
         assert_eq!(b.key(vk::UP, Mods { alt: true, ..Mods::default() }), Some(vec![Action::Navigate("C:\\Users".into())]));
         assert_eq!(b.key(0x73, Mods { alt: true, ..Mods::default() }), None);
+    }
+
+    #[test]
+    fn duplicate_copy_path_and_undo_keys() {
+        let mut b = browser();
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        b.list.select_only(1);
+        let p = vec!["C:\\Users\\me\\file1.txt".to_string()];
+        assert_eq!(b.key(vk::D, ctrl), Some(vec![Action::Duplicate(p.clone())]));
+        assert_eq!(b.key(vk::C, Mods { shift: true, ..ctrl }), Some(vec![Action::CopyAsPath(p.clone())]));
+        assert_eq!(b.key(vk::Z, ctrl), Some(vec![]));
+        let step = undo::Step::Created { path: "x".into(), stamp: undo::Stamp { dir: false, len: 0, modified: 0 } };
+        b.undo.push(vec![step.clone()]);
+        // In a text field Ctrl+Z must not touch files.
+        b.begin_rename(1);
+        assert!(b.key(vk::Z, ctrl).unwrap_or_default().is_empty());
+        b.cancel_rename();
+        assert_eq!(b.key(vk::Z, ctrl), Some(vec![Action::Undo(vec![step])]));
+        let a = b.new_folder_with_selection();
+        assert_eq!(a, vec![Action::NewFolderWith { dir: "C:\\Users\\me".into(), name: "New Folder With Items".into(), paths: p }]);
     }
 
     #[test]
@@ -2308,6 +2599,130 @@ mod tests {
             b.tick(0.016);
         }
         assert!(b.dirty && b.timer_ms() == 0);
+    }
+
+    fn row(b: &Browser, pos: usize) -> (f32, f32) {
+        let f = b.frame();
+        (f.content.x + 300.0, f.content.y + layout::row_y(pos, 1.0) + 5.0)
+    }
+
+    fn renamed(b: &Browser, from: &str, to: &str) -> Vec<Entry> {
+        let mut v = b.list.entries.clone();
+        v.retain(|e| e.name != from);
+        v.push(Entry::new(to, false, 1, 0, 0));
+        v
+    }
+
+    #[test]
+    fn late_refresh_does_not_reselect_a_renamed_file_after_input() {
+        with_text(|m| {
+            let mut b = browser();
+            let _ = b.set_view(View::List);
+            b.list.select_only(4);
+            b.begin_rename(4);
+            b.char('z');
+            // Committed by clicking another file.
+            let (x, y) = row(&b, 9);
+            let out = b.mouse_down(x, y, Mods::default(), false, m);
+            assert!(matches!(out.first(), Some(Action::Rename { .. })));
+            b.mouse_up(x, y, m);
+            let target = b.selected_paths();
+            let v = renamed(&b, "file4.txt", "z.txt");
+            b.replaced(v, Vec::new(), None);
+            assert_eq!(b.selected_paths(), target);
+            // The same after a key press.
+            b.list.select_only(0);
+            b.begin_rename(0);
+            b.char('y');
+            b.key(vk::RETURN, Mods::default());
+            b.key(vk::DOWN, Mods::default());
+            let target = b.selected_paths();
+            let v = renamed(&b, "file0.txt", "y.txt");
+            b.replaced(v, Vec::new(), None);
+            assert_eq!(b.selected_paths(), target);
+        })
+    }
+
+    #[test]
+    fn a_rename_onto_an_existing_name_does_not_select_that_file() {
+        let mut b = browser();
+        b.list.select_only(4);
+        b.begin_rename(4);
+        for c in "file7".chars() {
+            b.char(c);
+        }
+        assert_eq!(b.key(vk::RETURN, Mods::default()).map(|a| a.len()), Some(1));
+        let same = b.list.entries.clone();
+        b.replaced(same, Vec::new(), None);
+        assert_eq!(b.list.selected_entries().next().unwrap().name, "file4.txt");
+    }
+
+    #[test]
+    fn a_failed_operation_forgets_the_awaited_name() {
+        let mut b = browser();
+        b.new_folder();
+        b.forget_pending_select();
+        let mut v = b.list.entries.clone();
+        v.push(Entry::new("New Folder", true, 0, 0, 0));
+        b.replaced(v, Vec::new(), None);
+        assert!(b.renaming().is_none() && b.selected_paths().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_during_a_press_keeps_the_drag_on_the_same_file() {
+        with_text(|m| {
+            let mut b = browser();
+            let _ = b.set_view(View::List);
+            let (x, y) = row(&b, 2);
+            b.mouse_down(x, y, Mods::default(), false, m);
+            let mut v = b.list.entries.clone();
+            v.push(Entry::new("aaa.txt", false, 1, 0, 0));
+            b.replaced(v.clone(), Vec::new(), None);
+            let a = b.mouse_move(x + 20.0, y, m);
+            assert_eq!(a, vec![Action::DragOut(vec!["C:\\Users\\me\\file2.txt".into()])]);
+            b.mouse_down(x, y, Mods::default(), false, m);
+            let pressed = b.list.entry(2).unwrap().name.clone();
+            v.retain(|e| e.name != pressed);
+            b.replaced(v, Vec::new(), None);
+            assert!(b.mouse_move(x + 20.0, y, m).is_empty());
+        })
+    }
+
+    #[test]
+    fn menu_rename_targets_the_clicked_item() {
+        with_text(|m| {
+            let mut b = browser();
+            let _ = b.set_view(View::List);
+            b.list.click(1, false, false);
+            b.list.click(6, false, true);
+            let (x, y) = row(&b, 4);
+            b.right_click(x, y, m);
+            assert!(b.menu_on_item());
+            b.rename_menu_target();
+            assert_eq!(b.renaming().map(|r| r.0.to_string()), b.list.entry(4).map(|e| e.name.clone()));
+            b.cancel_rename();
+            b.list.set_entries(vec![Entry::new("only.txt", false, 1, 0, 0)]);
+            let (x, y) = row(&b, 5);
+            b.right_click(x, y, m);
+            assert!(!b.menu_on_item());
+        })
+    }
+
+    #[test]
+    fn thumbnails_follow_file_changes_and_stay_bounded() {
+        let mut b = browser();
+        b.list.set_entries(vec![Entry::new("a.png", false, 10, 1, 0)]);
+        let first = b.icon_requests().remove(0).key;
+        b.list.set_entries(vec![Entry::new("a.png", false, 10, 2, 0)]);
+        assert_ne!(b.icon_requests().remove(0).key, first);
+        let big = Rc::new(Image::new(tiny_skia::Pixmap::new(256, 256).unwrap()));
+        for i in 0..400 {
+            b.list.set_entries(vec![Entry::new(format!("{i}.png"), false, 10, 1, 0)]);
+            for r in b.icon_requests() {
+                b.icon_loaded(r.key, Some(big.clone()));
+            }
+        }
+        assert!(b.icons.total() <= ICON_BUDGET && b.icons.len() < 300);
     }
 
     #[test]
