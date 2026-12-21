@@ -43,6 +43,8 @@ pub struct Settings {
     pub magnify: bool,
     pub hide_taskbar: bool,
     pub reserve_dock: bool,
+    /// The Dock stays off screen until the pointer rests at the bottom edge.
+    pub dock_autohide: bool,
     /// "auto", "light" or "dark".
     pub appearance: String,
     /// Host the notification area so tray icons appear in the menu bar.
@@ -78,6 +80,7 @@ impl Default for Settings {
             magnify: true,
             hide_taskbar: true,
             reserve_dock: true,
+            dock_autohide: false,
             appearance: "auto".into(),
             tray_icons: true,
             banners: true,
@@ -143,6 +146,7 @@ pub fn load_settings() -> Settings {
             "version" => version = v.parse().unwrap_or(1),
             "hide_taskbar" => s.hide_taskbar = b,
             "reserve_dock_space" => s.reserve_dock = b,
+            "dock_autohide" => s.dock_autohide = b,
             "appearance" => s.appearance = v.to_string(),
             "tray_icons" => s.tray_icons = b,
             "banners" => s.banners = b,
@@ -199,6 +203,7 @@ pub fn save_settings(s: &Settings) {
     put("", "magnification", &s.magnify);
     put("", "hide_taskbar", &s.hide_taskbar);
     put("", "reserve_dock_space", &s.reserve_dock);
+    put("the Dock hides until the pointer rests at the bottom edge", "dock_autohide", &s.dock_autohide);
     put("auto | light | dark", "appearance", &s.appearance);
     put("", "tray_icons", &s.tray_icons);
     put("", "banners", &s.banners);
@@ -215,6 +220,18 @@ pub fn save_settings(s: &Settings) {
     put("", "hot_corner_bl", &s.hot_corners[2].name());
     put("", "hot_corner_br", &s.hot_corners[3].name());
     let _ = std::fs::write(settings_path(), text);
+}
+
+/// Persists one switch, leaving the rest of the user's file as it is.
+pub fn set_setting(key: &str, value: bool) {
+    let path = settings_path();
+    let text = match read_text(&path) {
+        Some(Ok(t)) => t,
+        None => String::new(),
+        // Unreadable for now: never overwrite it.
+        Some(Err(())) => return,
+    };
+    let _ = std::fs::write(path, crate::settings_logic::set_key(&text, key, if value { "true" } else { "false" }));
 }
 
 /// `None` when the file does not exist yet (first run).

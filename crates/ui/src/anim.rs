@@ -145,6 +145,10 @@ impl Tween {
         *self = Self { value: self.value, from: self.value, target, t: 0.0, duration: duration.max(1e-3), ease };
     }
 
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
     pub fn finish(&mut self) {
         self.snap(self.target);
     }

@@ -2,6 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod apps_logic;
+#[cfg(any(windows, test))]
+mod drop_logic;
 mod files_logic;
 #[cfg(any(windows, test))]
 mod hotcorners_logic;
@@ -13,6 +15,8 @@ mod icon_logic;
 mod net_logic;
 #[cfg(any(windows, test))]
 mod switcher_logic;
+#[cfg(any(windows, test))]
+mod settings_logic;
 mod wifi_logic;
 mod update_logic;
 #[cfg(any(windows, test))]
