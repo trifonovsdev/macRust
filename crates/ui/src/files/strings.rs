@@ -38,6 +38,25 @@ pub struct FileStrings {
     pub refresh: &'static str,
     pub open_in_explorer: &'static str,
     pub eject: &'static str,
+    pub new_folder_with_items: &'static str,
+    pub new_folder_with_selection: &'static str,
+    pub duplicate: &'static str,
+    /// The word in a duplicate's name.
+    pub copy_word: &'static str,
+    pub copy_as_path: &'static str,
+    pub undo: &'static str,
+    pub copy_here: &'static str,
+    pub move_here: &'static str,
+    pub cancel: &'static str,
+    pub op_failed: &'static str,
+    /// Followed by the number.
+    pub items_missing: &'static str,
+    pub ambiguous_name: &'static str,
+    pub eject_failed: &'static str,
+    pub undo_missing: &'static str,
+    pub undo_changed: &'static str,
+    pub undo_occupied: &'static str,
+    pub undo_no_trash: &'static str,
 }
 
 impl FileStrings {
@@ -79,6 +98,23 @@ impl FileStrings {
         refresh: "Обновить",
         open_in_explorer: "Открыть в Проводнике Windows",
         eject: "Извлечь",
+        new_folder_with_items: "Новая папка с объектами",
+        new_folder_with_selection: "Новая папка с выбранным",
+        duplicate: "Дублировать",
+        copy_word: "копия",
+        copy_as_path: "Скопировать путь",
+        undo: "Отменить действие",
+        copy_here: "Копировать сюда",
+        move_here: "Переместить сюда",
+        cancel: "Отменить",
+        op_failed: "Не удалось выполнить операцию",
+        items_missing: "Не найдено и пропущено объектов:",
+        ambiguous_name: "Имя заканчивается точкой или пробелом, и Windows может затронуть другой файл. Действие не выполнено",
+        eject_failed: "Не удалось извлечь диск. Возможно, его использует другая программа",
+        undo_missing: "Отмена невозможна: объекта больше нет",
+        undo_changed: "Отмена невозможна: объект изменился",
+        undo_occupied: "Отмена невозможна: на прежнем месте уже есть объект с таким именем",
+        undo_no_trash: "Отмена невозможна: на этом диске нет Корзины",
     };
 
     pub const EN: Self = Self {
@@ -118,6 +154,23 @@ impl FileStrings {
         refresh: "Refresh",
         open_in_explorer: "Open in Windows Explorer",
         eject: "Eject",
+        new_folder_with_items: "New Folder With Items",
+        new_folder_with_selection: "New Folder with Selection",
+        duplicate: "Duplicate",
+        copy_word: "copy",
+        copy_as_path: "Copy as Path",
+        undo: "Undo",
+        copy_here: "Copy Here",
+        move_here: "Move Here",
+        cancel: "Cancel",
+        op_failed: "The operation couldn't be completed",
+        items_missing: "Items not found and skipped:",
+        ambiguous_name: "The name ends with a dot or a space, so Windows could act on a different file. Nothing was done",
+        eject_failed: "The disk couldn't be ejected. Another program may be using it",
+        undo_missing: "Can't undo: the item is gone",
+        undo_changed: "Can't undo: the item has changed",
+        undo_occupied: "Can't undo: something with that name is already in the original place",
+        undo_no_trash: "Can't undo: this disk has no Recycle Bin",
     };
 
     pub fn column(&self, c: super::model::Column) -> &'static str {

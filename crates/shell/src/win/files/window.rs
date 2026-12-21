@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use macrust_ui::files::format::Civil;
 use macrust_ui::files::layout::View;
 use macrust_ui::files::model::{self, Column};
+use macrust_ui::files::refresh::Gate;
 use macrust_ui::files::view::{Load, vk};
 use macrust_ui::files::{Action, Browser, Hit};
 use macrust_ui::genie::Dir;
@@ -48,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP,
     GetForegroundWindow, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, NCCALCSIZE_PARAMS, SC_MINIMIZE,
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
@@ -70,11 +71,11 @@ use super::motion::{self, Geometry, TransitionFence};
 use super::pacer::{self, Pacer};
 use super::shellops::{self, Extra, Pick};
 use super::{APP_NAME, AUMID, Origin, Shared, trace, with_shared};
+use crate::files_logic;
 
 const CLASS: PCWSTR = w!("macRust.Files");
 const WM_APP_ENUM: u32 = WM_APP + 10;
 const WM_APP_CHANGED: u32 = WM_APP + 11;
-const WM_APP_OPDONE: u32 = WM_APP + 12;
 /// In Win32_UI_Controls, a feature we do not otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
@@ -109,6 +110,9 @@ struct Win {
     rx: Receiver<Batch>,
     watcher: Option<Watcher>,
     watched: u64,
+    listing: Gate,
+    /// Closed while operations still run for it: hidden until they end.
+    closing: bool,
     last_refresh: Option<Instant>,
     last_tick: Instant,
     timer_ms: u32,
@@ -674,6 +678,8 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         rx,
         watcher: None,
         watched: 0,
+        listing: Gate::default(),
+        closing: false,
         last_refresh: None,
         last_tick: Instant::now(),
         timer_ms: 0,
@@ -923,6 +929,16 @@ impl Win {
     // -- listing --------------------------------------------------------
 
     fn start_listing(&mut self, sh: &mut Shared, refresh: bool) {
+        if self.closing {
+            return;
+        }
+        if refresh {
+            if !self.listing.refresh() {
+                return;
+            }
+        } else {
+            self.listing.navigate();
+        }
         self.generation += 1;
         self.current.store(self.generation, Ordering::Relaxed);
         if !refresh {
@@ -934,7 +950,7 @@ impl Win {
             self.b.tz = tz;
         }
         self.last_refresh = Some(Instant::now());
-        fsenum::spawn(fsenum::Job {
+        let started = fsenum::spawn(fsenum::Job {
             path: self.b.path.clone(),
             generation: self.generation,
             refresh,
@@ -944,6 +960,28 @@ impl Win {
             notify: self.hwnd,
             msg: WM_APP_ENUM,
         });
+        if !started {
+            self.listing.finished();
+        }
+    }
+
+    /// After a complete listing: watch the folder, and run a waiting refresh.
+    fn listed(&mut self, ok: bool) {
+        if ok && self.watcher.is_none() {
+            self.watcher = Watcher::start(&self.b.path, self.generation, self.hwnd, WM_APP_CHANGED);
+            self.watched = self.generation;
+        }
+        if self.listing.finished() {
+            self.schedule_refresh();
+        }
+    }
+
+    /// Stops watching and listing, so no handle of ours is left on the folder.
+    fn release_folder(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.generation += 1;
+        self.current.store(self.generation, Ordering::Relaxed);
+        self.listing = Gate::default();
+        self.watcher.take().and_then(Watcher::close)
     }
 
     fn batches(&mut self, sh: &mut Shared) {
@@ -983,6 +1021,7 @@ impl Win {
                     Some(_) => {}
                 }
                 trace(format!("refresh: {n} items in {} ms", b.elapsed.as_millis()));
+                self.listed(b.error.is_none());
                 return;
             }
             self.b.loaded(b.entries, b.kinds, b.done, b.free);
@@ -1003,10 +1042,7 @@ impl Win {
                         t.elapsed().as_millis()
                     ));
                 }
-                if b.error.is_none() && self.watcher.is_none() {
-                    self.watcher = Watcher::start(&self.b.path, self.generation, self.hwnd, WM_APP_CHANGED);
-                    self.watched = self.generation;
-                }
+                self.listed(b.error.is_none());
                 sh.save_trace_later();
             }
         }
@@ -1040,12 +1076,31 @@ const ID_PREVIEW: u32 = 22;
 const ID_NEW_FOLDER: u32 = 30;
 const ID_REFRESH: u32 = 32;
 const ID_EXPLORER: u32 = 40;
+const ID_UNDO: u32 = 50;
+const ID_FOLDER_WITH: u32 = 51;
+const ID_DUPLICATE: u32 = 52;
+const ID_COPY_PATH: u32 = 53;
+
+fn item_extras(b: &Browser) -> Vec<Extra> {
+    let s = b.strings;
+    let item = |id, label: &str, key: &str| Extra::Item { id, label: format!("{label}{key}"), checked: false };
+    vec![
+        item(ID_FOLDER_WITH, s.new_folder_with_selection, ""),
+        item(ID_DUPLICATE, s.duplicate, "\tCtrl+D"),
+        item(ID_COPY_PATH, s.copy_as_path, "\tCtrl+Shift+C"),
+        Extra::Separator,
+    ]
+}
 
 fn background_extras(b: &Browser) -> Vec<Extra> {
     let s = b.strings;
     let sort = b.list.sort;
     let col = |c: Column, i: u32| Extra::Item { id: ID_SORT + i, label: s.column(c).into(), checked: sort.column == c };
-    vec![
+    let mut extras = Vec::new();
+    if !b.undo.is_empty() {
+        extras.push(Extra::Item { id: ID_UNDO, label: format!("{}\tCtrl+Z", s.undo), checked: false });
+    }
+    extras.extend([
         Extra::Item { id: ID_NEW_FOLDER, label: format!("{}\tCtrl+Shift+N", s.new_folder), checked: false },
         Extra::Separator,
         Extra::Item { id: ID_ICONS, label: format!("{}\tCtrl+1", s.view_icons), checked: b.view == View::Icons },
@@ -1068,7 +1123,8 @@ fn background_extras(b: &Browser) -> Vec<Extra> {
         Extra::Separator,
         Extra::Item { id: ID_EXPLORER, label: s.open_in_explorer.into(), checked: false },
         Extra::Separator,
-    ]
+    ]);
+    extras
 }
 
 fn own_command(b: &mut Browser, id: u32) -> Vec<Action> {
@@ -1090,6 +1146,10 @@ fn own_command(b: &mut Browser, id: u32) -> Vec<Action> {
         ID_PREVIEW => b.toggle_preview(),
         ID_PATHBAR => b.toggle_pathbar(),
         ID_NEW_FOLDER => b.new_folder(),
+        ID_UNDO => b.undo_last(),
+        ID_FOLDER_WITH => b.new_folder_with_selection(),
+        ID_DUPLICATE => b.duplicate(),
+        ID_COPY_PATH => b.copy_as_path(),
         ID_REFRESH => vec![Action::Refresh],
         ID_EXPLORER => {
             let p = b.path.clone();
@@ -1108,6 +1168,7 @@ fn own_command(b: &mut Browser, id: u32) -> Vec<Action> {
 /// Carries out what the browser asked for. Calls that run a modal loop
 /// (menus, drag and drop, dialogs) happen here, with nothing borrowed.
 fn perform(hwnd: HWND, actions: Vec<Action>) {
+    let Some(strings) = with_shared(|s| s.strings) else { return };
     for a in actions {
         match a {
             Action::Navigate(_) | Action::Refresh => {
@@ -1117,28 +1178,47 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
             Action::OpenFiles(paths) => {
                 trace(format!("open: {} files", paths.len()));
                 for p in paths.into_iter().take(16) {
+                    if files_logic::ambiguous(&p) {
+                        shellops::notify(hwnd, strings.ambiguous_name.into());
+                        continue;
+                    }
                     shellops::shell_open(p);
                 }
             }
             Action::NewWindow(p) => open(Some(p), None),
             Action::ShellOpen(p) => shellops::shell_open(p),
-            Action::Rename { path, to } => shellops::rename(hwnd, WM_APP_OPDONE, path, to),
-            Action::Delete { paths, permanent } => shellops::delete(hwnd, WM_APP_OPDONE, paths, permanent),
-            Action::NewFolder { path } => shellops::new_folder(hwnd, WM_APP_OPDONE, path),
+            Action::Rename { path, to } => shellops::rename(hwnd, strings, path, to),
+            Action::Delete { paths, permanent } => shellops::delete(hwnd, strings, paths, permanent),
+            Action::NewFolder { path } => shellops::new_folder(hwnd, strings, path),
+            Action::Duplicate(paths) => shellops::duplicate(hwnd, strings, paths),
+            Action::NewFolderWith { dir, name, paths } => shellops::new_folder_with(hwnd, strings, dir, name, paths),
+            Action::Undo(steps) => shellops::undo(hwnd, strings, steps),
+            Action::CopyAsPath(paths) => super::super::system::set_clipboard(hwnd, &paths.join("\r\n")),
             Action::Clipboard { paths, cut } => {
-                shellops::set_clipboard_files(hwnd, &paths, cut);
+                if paths.iter().any(|p| files_logic::ambiguous(p)) {
+                    shellops::notify(hwnd, strings.ambiguous_name.into());
+                } else {
+                    shellops::set_clipboard_files(hwnd, &paths, cut);
+                }
             }
             Action::Paste { into } => match shellops::clipboard_files(hwnd) {
-                Some((files, cut)) => {
+                Some((files, cut, seq)) => {
                     trace(format!("paste: {} items, {}", files.len(), if cut { "move" } else { "copy" }));
-                    shellops::transfer(hwnd, WM_APP_OPDONE, files, into, cut);
+                    shellops::transfer(hwnd, strings, files, into, cut, cut.then_some(seq));
                 }
                 None => trace("paste: no files on the clipboard"),
             },
             Action::ContextMenu { paths, x, y } => {
-                let Some((folder, extras)) = with_win(hwnd, |w, _| {
-                    let extras = if paths.is_empty() { background_extras(&w.b) } else { Vec::new() };
-                    (w.b.path.clone(), extras)
+                let Some((folder, extras, can_rename)) = with_win(hwnd, |w, _| {
+                    let on_item = w.b.menu_on_item();
+                    let extras = if paths.is_empty() {
+                        background_extras(&w.b)
+                    } else if on_item {
+                        item_extras(&w.b)
+                    } else {
+                        Vec::new()
+                    };
+                    (w.b.path.clone(), extras, on_item)
                 }) else {
                     continue;
                 };
@@ -1149,17 +1229,13 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
                 } else {
                     folder
                 };
-                match shellops::context_menu(hwnd, &folder, &paths, &extras, pt) {
+                match shellops::context_menu(hwnd, strings, &folder, &paths, &extras, pt, can_rename) {
                     Pick::Ours(id) => {
                         let more = with_win(hwnd, |w, _| own_command(&mut w.b, id)).unwrap_or_default();
                         perform(hwnd, more);
                     }
                     Pick::Rename => {
-                        with_win(hwnd, |w, _| {
-                            if let Some(p) = w.b.list.selected_positions().first().copied() {
-                                w.b.begin_rename(p);
-                            }
-                        });
+                        with_win(hwnd, |w, _| w.b.rename_menu_target());
                     }
                     Pick::Shell => {
                         // Shell commands (paste, new, delete) change the folder;
@@ -1175,9 +1251,16 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
                 }
                 shellops::drag_out(hwnd, &paths);
             }
-            Action::Eject(path) => {
-                shellops::invoke_verb(hwnd, &path, "eject");
-                with_shared(|s| s.refresh_drives());
+            Action::Eject(root) => {
+                // Our own watchers and listings would block the eject.
+                let watchers = all()
+                    .into_iter()
+                    .filter_map(|w| {
+                        let mut w = w.try_borrow_mut().ok()?;
+                        files_logic::under(&w.b.path, &root).then(|| w.release_folder()).flatten()
+                    })
+                    .collect();
+                shellops::eject(hwnd, strings, root, watchers);
             }
             Action::Close => unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1259,7 +1342,42 @@ pub fn drag_leave(hwnd: HWND) {
 }
 
 pub fn transfer(hwnd: HWND, sources: Vec<String>, into: String, mv: bool) {
-    shellops::transfer(hwnd, WM_APP_OPDONE, sources, into, mv);
+    let Some(strings) = with_shared(|s| s.strings) else { return };
+    shellops::transfer(hwnd, strings, sources, into, mv, None);
+}
+
+/// Operations reported back to the host window.
+pub fn operations_done() {
+    let done = shellops::take_done();
+    for d in &done {
+        let hwnd = hwnd_from_isize(d.owner);
+        with_win(hwnd, |w, _| {
+            if !d.ok {
+                w.b.forget_pending_select();
+            }
+            w.b.undo.push(d.undo.clone());
+        });
+    }
+    // Any window may show what changed, and an ejected volume needs its
+    // watcher back or its "not ready" state.
+    for w in all() {
+        let Some((hwnd, closing)) = w.try_borrow().ok().map(|w| (w.hwnd, w.closing)) else { continue };
+        if closing && shellops::running_for(hwnd) == 0 {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        } else if !closing && done.iter().any(|d| d.owner == hwnd_to_isize(hwnd) || w.try_borrow().is_ok_and(|w| w.watcher.is_none())) {
+            with_win(hwnd, |w, _| w.schedule_refresh());
+        }
+    }
+    with_shared(|s| s.refresh_drives());
+    maybe_quit();
+}
+
+fn maybe_quit() {
+    if files_logic::should_quit(WINDOWS.with(|m| m.borrow().len()), shellops::running()) {
+        unsafe { PostQuitMessage(0) };
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,10 +1572,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), T_REFRESH);
                     }
-                    let busy = with_win(hwnd, |w, _| w.b.load == Load::Loading).unwrap_or(true);
-                    if !busy {
-                        perform(hwnd, vec![Action::Refresh]);
-                    }
+                    perform(hwnd, vec![Action::Refresh]);
                 }
                 _ => {}
             }
@@ -1489,10 +1604,6 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     w.schedule_refresh();
                 }
             });
-            Some(LRESULT(0))
-        }
-        m if m == WM_APP_OPDONE => {
-            with_win(hwnd, |w, _| w.schedule_refresh());
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
@@ -1681,17 +1792,27 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             WINDOWS.with(|m| m.borrow_mut().remove(&hwnd_to_isize(hwnd)));
             with_shared(|s| s.save_options());
-            if WINDOWS.with(|m| m.borrow().is_empty()) {
-                unsafe { PostQuitMessage(0) };
-            }
+            maybe_quit();
             Some(LRESULT(0))
         }
         WM_CLOSE => {
             // DestroyWindow removes all timers as well as the alpha surface.
             stop_genie(hwnd, false);
             with_win(hwnd, |w, _| w.entrance = None);
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            // Windows' progress and conflict dialogs belong to this window.
+            if shellops::running_for(hwnd) > 0 {
+                with_win(hwnd, |w, _| {
+                    w.closing = true;
+                    w.stop_client_pacing();
+                    w.release_folder();
+                });
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            } else {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             Some(LRESULT(0))
         }

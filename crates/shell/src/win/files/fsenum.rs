@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use macrust_ui::files::model::Entry;
@@ -27,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
 
 use super::super::util::{from_wide, hwnd_from_isize, hwnd_to_isize, wide};
+use crate::files_logic;
 
 pub struct Batch {
     pub generation: u64,
@@ -61,7 +63,7 @@ fn kind_name(ext: &str) -> Option<String> {
 }
 
 fn free_space(path: &str) -> Option<u64> {
-    let w = wide(path);
+    let w = wide(&files_logic::verbatim(path));
     let mut free = 0u64;
     unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None).ok()? };
     Some(free)
@@ -85,11 +87,11 @@ pub struct Job {
     pub msg: u32,
 }
 
-/// Lists a folder on a new thread.
-pub fn spawn(job: Job) {
+/// Lists a folder on a new thread; false when none could be started.
+pub fn spawn(job: Job) -> bool {
     let Job { path, generation, refresh, current, known, tx, notify, msg } = job;
     let target = hwnd_to_isize(notify);
-    let _ = std::thread::Builder::new().name("files-enum".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("files-enum".into()).spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -106,7 +108,7 @@ pub fn spawn(job: Job) {
         let mut buf: Vec<Entry> = Vec::new();
         let mut first: Option<Duration> = None;
         let mut last_send = Instant::now();
-        let pattern = wide(&format!("{}\\*", path.trim_end_matches(['\\', '/'])));
+        let pattern = wide(&format!("{}\\*", files_logic::verbatim(&path).trim_end_matches(['\\', '/'])));
         let mut data = WIN32_FIND_DATAW::default();
         let handle = unsafe {
             FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoBasic, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH)
@@ -172,11 +174,20 @@ pub fn spawn(job: Job) {
         let free = free_space(&path);
         send(Batch { generation, entries: buf, kinds, done: true, refresh, free, error, elapsed: t0.elapsed(), first });
     });
+    spawned.is_ok()
 }
 
 /// Wakes the window when the folder changes. Dropping it stops the thread.
 pub struct Watcher {
     stop: Arc<Owned>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    /// Stops watching; join the result to know the folder handle is closed.
+    pub fn close(mut self) -> Option<JoinHandle<()>> {
+        self.thread.take()
+    }
 }
 
 struct Owned(HANDLE);
@@ -208,9 +219,9 @@ impl Watcher {
         let path = path.to_owned();
         let target = hwnd_to_isize(notify);
         let stop2 = stop.clone();
-        std::thread::Builder::new().name("files-watch".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("files-watch".into()).spawn(move || {
             let stop2 = stop2;
-            let w = wide(&path);
+            let w = wide(&files_logic::verbatim(&path));
             // Opening a network/cloud directory can block even with
             // overlapped I/O. Open it on the watcher, not on the UI.
             let dir = match unsafe {
@@ -273,7 +284,7 @@ impl Watcher {
                 }
             }
         }).ok()?;
-        Some(Watcher { stop })
+        Some(Watcher { stop, thread: Some(thread) })
     }
 }
 
