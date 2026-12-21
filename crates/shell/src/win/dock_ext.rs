@@ -1,5 +1,5 @@
-//! The Dock's Win32 side of dragging icons, auto-hiding and the Downloads
-//! stack.
+//! The Dock's Win32 side of dragging icons, auto-hiding, the Downloads stack
+//! and dropped files.
 
 use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -17,7 +17,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, KillTimer, SetTimer, WM_MOUSEMOVE, WM_TIMER,
 };
 
+use dock_drop::{DropTarget, Job};
+use windows::Win32::System::Ole::{OleInitialize, RegisterDragDrop};
+
 use super::*;
+use crate::drop_logic::{self, Target};
+
+#[path = "dock_drop.rs"]
+mod dock_drop;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const KEY_SEPARATOR: &str = "special:separator";
@@ -61,6 +68,8 @@ pub(super) struct DockExt {
     listing: u64,
     listed_tx: Sender<(u64, Vec<Listed>)>,
     listed_rx: Receiver<(u64, Vec<Listed>)>,
+    /// Files are being dragged over the Dock or its edge strip.
+    files_over: bool,
 }
 
 impl DockExt {
@@ -79,6 +88,7 @@ impl DockExt {
             listing: 0,
             listed_tx,
             listed_rx,
+            files_over: false,
         }
     }
 }
@@ -442,6 +452,97 @@ impl App {
         if self.settings.dock_autohide {
             self.dock.set_shown(false, false);
         }
+        self.register_drops();
+    }
+
+    fn register_drops(&mut self) {
+        // S_FALSE after the CoInitializeEx in main: both are apartment threaded.
+        if let Err(e) = unsafe { OleInitialize(None) } {
+            log(format!("dock: OleInitialize failed 0x{:08x}", e.code().0));
+            return;
+        }
+        for h in [self.dock_s.hwnd, self.ext.strip_s.hwnd] {
+            if let Err(e) = unsafe { RegisterDragDrop(h, &DropTarget::create(h, self.bar_s.hwnd)) } {
+                log(format!("dock: RegisterDragDrop failed 0x{:08x}", e.code().0));
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Dropped files
+
+    /// The Dock item at screen point `pt` and what it would do with files.
+    fn drop_item(&self, pt: (i32, i32)) -> Option<(String, Target)> {
+        let r = self.dock.window_rect();
+        let r = self.media_dock_rect.filter(|_| self.fullscreen).unwrap_or(r);
+        let key = self.dock.item_at((pt.0 - r.x) as f32, (pt.1 - r.y) as f32)?;
+        let t = self.targets.get(&key)?;
+        let kind = match t.special {
+            Special::Trash => Target::Trash,
+            Special::Downloads(_) => Target::Downloads,
+            Special::None if t.source.is_some() => Target::App,
+            Special::None => return None,
+        };
+        Some((key, kind))
+    }
+
+    fn downloads_path(&self) -> String {
+        match self.targets.get(KEY_DOWNLOADS).map(|t| &t.special) {
+            Some(Special::Downloads(p)) => p.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Returns the DROPEFFECT to offer and darkens the item that would take it.
+    fn files_over(&mut self, hwnd: HWND, pt: (i32, i32), sources: &[String], allowed: u32) -> u32 {
+        let entered = !std::mem::replace(&mut self.ext.files_over, true);
+        if hwnd == self.ext.strip_s.hwnd {
+            // Resting on the edge summons the Dock, as the pointer does.
+            if entered {
+                unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_DOCK_SHOW, SHOW_DWELL_MS, None) };
+            }
+            return drop_logic::NONE;
+        }
+        let downloads = self.downloads_path();
+        let (key, effect) = match self.drop_item(pt) {
+            Some((key, kind)) => {
+                let e = drop_logic::effect(kind, sources, &downloads, allowed);
+                ((e != drop_logic::NONE).then_some(key), e)
+            }
+            None => (None, drop_logic::NONE),
+        };
+        self.dock.set_drop_target(key.as_deref());
+        self.dock_s.dirty = true;
+        effect
+    }
+
+    fn files_left(&mut self) {
+        self.ext.files_over = false;
+        let _ = unsafe { KillTimer(Some(self.bar_s.hwnd), TIMER_DOCK_SHOW) };
+        self.dock.set_drop_target(None);
+        self.dock_s.dirty = true;
+        self.dock_hide_soon();
+    }
+
+    fn files_job(&mut self, hwnd: HWND, pt: (i32, i32)) -> Option<Job> {
+        if hwnd != self.dock_s.hwnd {
+            return None;
+        }
+        let (key, kind) = self.drop_item(pt)?;
+        Some(match kind {
+            Target::Trash => Job::Recycle,
+            Target::Downloads => Job::Move(self.downloads_path()),
+            Target::App => {
+                let t = self.targets.get(&key)?;
+                match t.source.clone()? {
+                    Source::Exe(p) => Job::Open { exe: Some(p), aumid: None },
+                    Source::Aumid(id) => {
+                        let exe = t.app.as_deref().and_then(|k| self.app_by_key(k)).map(|a| a.exe.clone());
+                        Job::Open { exe, aumid: Some(id) }
+                    }
+                }
+            }
+        })
     }
 
     /// Call whenever something that held the Dock up may be gone.
@@ -472,7 +573,7 @@ impl App {
             return;
         }
         // Each of these calls `dock_hide_soon` again when it ends.
-        if self.dock.captures() || self.stack_open() || matches!(self.menu_owner, Some(MenuOwner::Dock(_))) {
+        if self.dock.captures() || self.ext.files_over || self.stack_open() || matches!(self.menu_owner, Some(MenuOwner::Dock(_))) {
             return;
         }
         let mut pt = POINT::default();
