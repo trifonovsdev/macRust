@@ -146,6 +146,8 @@ const T_DOCK_UNPIN: u32 = 53;
 const T_DOCK_REVEAL: u32 = 54;
 const T_DOCK_QUIT: u32 = 55;
 const T_EMPTY_TRASH: u32 = 56;
+const T_DOCK_HIDING: u32 = 57;
+const T_DOCK_MAGNIFY: u32 = 58;
 const T_WINDOW_BASE: u32 = 1000;
 
 // Shared with the hook callbacks, which run on this thread but outside `App`.
@@ -608,9 +610,10 @@ impl App {
         app.extras_start();
         update::start(app.bar_s.hwnd, WM_APP_UPDATE);
         system::appbar_register(app.bar_s.hwnd);
-        if app.settings.reserve_dock {
+        if app.dock_reserves() {
             system::appbar_register(app.dock_s.hwnd);
         }
+        app.dock_ext_start();
         app.configure(true);
         app.refresh_windows();
         app.refresh_foreground();
@@ -659,7 +662,7 @@ impl App {
     fn place_appbars(&mut self) {
         self.last_appbar_place = Some(Instant::now());
         system::appbar_place(self.bar_s.hwnd, true, &self.screen, self.bar.height_px());
-        if self.settings.reserve_dock {
+        if self.dock_reserves() {
             system::appbar_place(self.dock_s.hwnd, false, &self.screen, self.dock.reserved_height());
         }
         unsafe {
@@ -673,7 +676,7 @@ impl App {
         if self.fullscreen {
             return;
         }
-        let bottom = if self.settings.reserve_dock { self.dock.reserved_height() } else { 0 };
+        let bottom = if self.dock_reserves() { self.dock.reserved_height() } else { 0 };
         let (wa, forced) = workarea::ensure(self.bar.height_px(), bottom);
         let moved = workarea::fit_maximized(wa);
         if forced || moved > 0 {
@@ -704,7 +707,7 @@ impl App {
             let _ = UnregisterHotKey(Some(self.bar_s.hwnd), HOTKEY_SEARCH);
         }
         system::appbar_remove(self.bar_s.hwnd);
-        if self.settings.reserve_dock {
+        if self.dock_reserves() {
             system::appbar_remove(self.dock_s.hwnd);
         }
         workarea::release();
@@ -1520,6 +1523,7 @@ impl App {
         }
         self.dock.set_menu_open(false);
         self.menu_owner = None;
+        self.dock_hide_soon();
         self.bar_s.dirty = true;
         self.dock_s.dirty = true;
         self.menu_s.dirty = true;
@@ -1671,6 +1675,8 @@ impl App {
                 _ => {}
             },
             T_CANCEL => {}
+            T_DOCK_HIDING => self.toggle_dock_autohide(),
+            T_DOCK_MAGNIFY => self.toggle_magnification(),
             T_QUIT_SHELL => self.quit(),
             T_REPORT => self.write_report(true),
             T_CHECK_UPDATES => update::check_now(),
@@ -2049,7 +2055,7 @@ impl App {
             }));
             match e {
                 DockEvent::Pins(keys) => self.dock_pins(&keys),
-                DockEvent::SeparatorMenu { .. } => {}
+                DockEvent::SeparatorMenu { x, y } => self.dock_separator_menu(x, y),
                 DockEvent::Click(key) => {
                     self.close_menu(true);
                     self.dock_click(&key);
@@ -2148,7 +2154,7 @@ impl App {
             self.stat("menu bar", t);
         }
         self.dock_ext_render();
-        let dock_rect = if self.fullscreen { self.media_dock_rect } else { Some(self.dock.window_rect()) };
+        let dock_rect = if self.fullscreen { self.media_dock_rect } else { (!self.dock.hidden()).then(|| self.dock.window_rect()) };
         if let Some(rect) = dock_rect
             && self.dock_s.dirty
         {
@@ -2208,6 +2214,7 @@ impl App {
             return;
         }
         self.fullscreen = on;
+        self.dock_fullscreen(on);
         if on {
             self.close_menu(false);
             self.bar_s.hide();
@@ -2318,7 +2325,7 @@ impl App {
                 system::hide_taskbar();
             }
             system::appbar_register(self.bar_s.hwnd);
-            if self.settings.reserve_dock {
+            if self.dock_reserves() {
                 system::appbar_register(self.dock_s.hwnd);
             }
             self.place_appbars();
@@ -2620,6 +2627,7 @@ impl App {
                 self.spot.set_reduce_motion(reduce);
                 self.spot_s.dirty = self.spot.shown();
                 self.x.set_reduce_motion(reduce);
+                self.dock.set_reduce_motion(reduce);
                 const SPI_SETDESKWALLPAPER: usize = 0x14;
                 // lParam is a string only for the wParam == 0 broadcasts.
                 let topic = if wp.0 == 0 && lp.0 != 0 {
