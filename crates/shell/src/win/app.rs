@@ -2740,7 +2740,7 @@ impl App {
                 };
                 if key == Key::Escape {
                     self.close_menu(true);
-                } else if self.menu.is_some() {
+                } else if self.menu.is_some() || self.m.waiting() {
                     self.menu_key(key);
                 }
             }

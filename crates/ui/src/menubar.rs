@@ -129,6 +129,8 @@ pub struct MenuBar {
     status: Status,
     items: Vec<Slot>,
     hover: Option<BarItem>,
+    /// Where the pointer was last reported.
+    last_x: Option<f32>,
     pressed: Option<BarItem>,
     open: Option<BarItem>,
     /// Highlighted without a menu: the volume indicator hangs under it.
@@ -146,6 +148,7 @@ impl MenuBar {
             status: Status::default(),
             items: Vec::new(),
             hover: None,
+            last_x: None,
             pressed: None,
             open: None,
             lit: None,
@@ -331,8 +334,12 @@ impl MenuBar {
     pub fn mouse_move(&mut self, x: f32, _y: f32) {
         let hit = self.item_at(x);
         self.hover = hit.map(|h| h.0);
+        // Windows repeats the last move when a window opens near the pointer: a
+        // pointer at rest must not take back the menu the arrow keys left.
+        let moved = self.last_x.replace(x) != Some(x);
         // While a menu is open, sliding across titles switches menus.
-        if let (Some(open), Some((item, ix))) = (self.open, hit)
+        if moved
+            && let (Some(open), Some((item, ix))) = (self.open, hit)
             && item.is_menu()
             && item != open
         {
@@ -549,6 +556,23 @@ mod tests {
 
     fn slot(bar: &MenuBar, item: BarItem) -> Slot {
         *bar.items.iter().find(|s| s.item == item).unwrap()
+    }
+
+    #[test]
+    fn a_resting_pointer_does_not_undo_the_arrow_keys() {
+        let (mut bar, _) = bar(1.0);
+        let logo = slot(&bar, BarItem::Logo);
+        let x = (logo.a + logo.b) / 2.0;
+        bar.mouse_move(x, 12.0);
+        bar.mouse_down(x, 12.0);
+        bar.step_menu(1);
+        let next = bar.open_item();
+        assert!(next.is_some() && next != Some(BarItem::Logo));
+        bar.events.clear();
+        bar.mouse_move(x, 12.0);
+        assert!(bar.events.is_empty() && bar.open_item() == next);
+        bar.mouse_move(x + 1.0, 12.0);
+        assert_eq!(bar.open_item(), Some(BarItem::Logo));
     }
 
     #[test]
