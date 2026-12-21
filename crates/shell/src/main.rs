@@ -7,6 +7,8 @@ mod fullscreen_logic;
 mod media_dock_logic;
 mod icon_logic;
 mod net_logic;
+#[cfg(any(windows, test))]
+mod switcher_logic;
 mod wifi_logic;
 mod update_logic;
 #[cfg(windows)]

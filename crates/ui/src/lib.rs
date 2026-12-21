@@ -19,6 +19,7 @@ pub mod control;
 pub mod notify;
 pub mod search;
 pub mod spotlight;
+pub mod switcher;
 pub mod strings;
 pub mod text;
 pub mod theme;
