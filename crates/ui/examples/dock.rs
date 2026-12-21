@@ -178,7 +178,7 @@ fn main() {
                     name: names[i % names.len()].into(),
                     path: format!("{i}"),
                     dir: i % names.len() == 3,
-                    icon: (i % 6 == 1).then(|| thumbnail()),
+                    icon: (i % 6 == 1).then(thumbnail),
                 })
                 .collect();
             let mut d = sc.dock();
