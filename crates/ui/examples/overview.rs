@@ -1,4 +1,5 @@
-//! Renders the app switcher over a mock desktop.
+//! Renders the app switcher over a mock desktop, and Mission Control layouts
+//! with plain plates standing in for the window thumbnails.
 //!
 //! cargo run --release -p macrust-ui --example overview -- <out dir>
 
@@ -6,6 +7,8 @@ use std::rc::Rc;
 
 use macrust_ui::Ctx;
 use macrust_ui::gfx::{self, Image, rgba};
+use macrust_ui::mission::{self, Motion};
+use macrust_ui::scale::Rect;
 use macrust_ui::strings::Strings;
 use macrust_ui::switcher::{Switcher, SwitcherItem};
 use macrust_ui::text::Text;
@@ -63,6 +66,49 @@ fn switcher(out: &str, name: &str, scale: f32, dark: bool, n: usize, selected: u
     screen.save_png(format!("{out}/{name}.png")).unwrap();
 }
 
+/// `p`: how far the opening has run.
+fn overview(out: &str, name: &str, scale: f32, dark: bool, n: usize, minimized: usize, frames: usize) {
+    let ctx = Ctx::new(Text::bundled(), Theme { dark }, &Strings::RU);
+    let (w, h) = (1440.0 * scale, 900.0 * scale);
+    let mut screen = wallpaper::procedural(w as u32, h as u32, dark);
+    let bar = 24.0 * scale;
+    gfx::fill_rect(&mut screen, 0.0, 0.0, w, bar, rgba(0, 0, 0, 0.25));
+    gfx::fill_rect(&mut screen, w * 0.25, h - 76.0 * scale, w * 0.5, 68.0 * scale, rgba(255, 255, 255, 0.35));
+    let window = |i: usize| {
+        let (ww, wh) = [(900.0, 640.0), (1440.0, 800.0), (480.0, 700.0), (760.0, 420.0), (320.0, 240.0)][i % 5];
+        Rect {
+            x: ((i * 397) % 900) as f32 * scale,
+            y: bar + ((i * 211) % 400) as f32 * scale,
+            w: ww * scale,
+            h: wh * scale,
+        }
+    };
+    let shown: Vec<Rect> = (0..n).map(window).collect();
+    let small: Vec<Rect> = (n..n + minimized).map(window).collect();
+    let area = Rect { x: 32.0 * scale, y: bar + 32.0 * scale, w: w - 64.0 * scale, h: h - bar - 80.0 * scale - 64.0 * scale };
+    let (a, b) = mission::arrange_expose(&shown, &small, area, 24.0 * scale);
+    let mut motion = Motion::new(false);
+    for _ in 0..frames {
+        motion.step(1.0 / 60.0);
+    }
+    let placed: Vec<Rect> = shown.iter().zip(&a).map(|(&r, &s)| motion.place(r, s)).chain(b.iter().copied()).collect();
+    for (i, r) in placed.iter().enumerate().rev() {
+        let p = gfx::squircle(r.x, r.y, r.w, r.h, 10.0 * scale).unwrap();
+        gfx::fill(&mut screen, &p, if dark { rgba(44, 44, 46, 1.0) } else { rgba(250, 250, 250, 1.0) });
+        gfx::stroke(&mut screen, &p, rgba(0, 0, 0, 0.3), 1.0);
+        let c = [rgba(40, 130, 240, 1.0), rgba(240, 180, 30, 1.0), rgba(240, 50, 80, 1.0)][i % 3];
+        gfx::fill_rect(&mut screen, r.x + r.w * 0.06, r.y + r.h * 0.08, r.w * 0.5, r.h * 0.06, c);
+    }
+    if !motion.animating() {
+        // The first and the last window hovered, to see both pill placements.
+        for i in [0, placed.len() - 1] {
+            let (rect, pm) = mission::hover(&ctx, placed[i], "Квартальный отчёт 2026 — черновик для согласования.docx", scale);
+            blit(&mut screen, &pm.unwrap(), rect.x, rect.y);
+        }
+    }
+    screen.save_png(format!("{out}/{name}.png")).unwrap();
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "out".into());
     std::fs::create_dir_all(&out).unwrap();
@@ -72,4 +118,11 @@ fn main() {
     }
     switcher(&out, "switcher_many", 1.0, false, 18, 17);
     switcher(&out, "switcher_long_name", 1.0, true, 6, 5);
+    for (scale, dark) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
+        let tag = format!("{}x_{}", scale as u32, if dark { "dark" } else { "light" });
+        overview(&out, &format!("mission_{tag}"), scale, dark, 6, 0, 60);
+    }
+    overview(&out, "mission_midway", 1.0, false, 6, 0, 4);
+    overview(&out, "mission_40", 1.0, true, 40, 0, 60);
+    overview(&out, "expose_minimized", 1.0, false, 3, 4, 60);
 }

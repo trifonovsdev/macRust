@@ -317,11 +317,12 @@ impl App {
                     }
                 }
             }
-            Cmd::CloseOverview => {}
+            Cmd::CloseOverview => self.mission_escape(),
         }
     }
 
     fn switcher_open(&mut self, back: bool) {
+        self.mission_abort();
         self.close_menu(false);
         if self.spot.is_visible() {
             self.hide_search();

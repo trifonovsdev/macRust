@@ -60,6 +60,8 @@ pub struct Settings {
     pub file_manager: bool,
     /// Alt+Tab opens the macOS-style app switcher instead of Windows'.
     pub app_switcher: bool,
+    /// Ctrl+Up and Ctrl+Down open Mission Control and App Exposé.
+    pub mission_keys: bool,
 }
 
 impl Default for Settings {
@@ -80,6 +82,7 @@ impl Default for Settings {
             minimize_effect: "scale".into(),
             file_manager: true,
             app_switcher: true,
+            mission_keys: true,
         }
     }
 }
@@ -142,6 +145,7 @@ pub fn load_settings() -> Settings {
             "minimize_effect" if matches!(v, "scale" | "genie") => s.minimize_effect = v.to_string(),
             "file_manager" => s.file_manager = v != "explorer",
             "app_switcher" => s.app_switcher = b,
+            "mission_control_keys" => s.mission_keys = b,
             _ => {}
         }
     }
@@ -160,8 +164,8 @@ pub fn load_settings() -> Settings {
         s.minimize_effect = "scale".into();
     }
     // Version 3 added `auto_update`, version 4 `animate_opening`, version 7
-    // `file_manager`, version 8 `app_switcher`; older files get them with their
-    // defaults.
+    // `file_manager`, version 8 `app_switcher` and `mission_control_keys`; older
+    // files get them with their defaults.
     if version < SETTINGS_VERSION {
         save_settings(&s);
     }
@@ -178,10 +182,12 @@ pub fn save_settings(s: &Settings) {
          # one brief launch hop; animate Finder's own windows\nanimate_opening = {}\nwindow_opening = {}\n\
          # legacy minimize_effect token; Dock uses adaptive per-window motion\nminimize_effect = {}\n\
          # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n\
-         # macOS-style Alt+Tab (app switcher)\napp_switcher = {}\n",
+         # macOS-style Alt+Tab (app switcher)\napp_switcher = {}\n\
+         # Ctrl+Up: Mission Control, Ctrl+Down: the front app's windows\nmission_control_keys = {}\n",
         SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
         s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" },
-        s.app_switcher
+        s.app_switcher,
+        s.mission_keys
     );
     let _ = std::fs::write(settings_path(), text);
 }

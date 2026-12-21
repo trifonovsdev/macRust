@@ -13,6 +13,7 @@ pub mod launch;
 pub mod glyphs;
 pub mod menu;
 pub mod menubar;
+pub mod mission;
 pub mod panel;
 pub mod scale;
 pub mod control;
