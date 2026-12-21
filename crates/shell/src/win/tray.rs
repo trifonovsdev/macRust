@@ -299,13 +299,19 @@ impl Tray {
             let tray = Tray { hwnd, child };
             tray.raise();
 
-            // Running apps re-add their icons, now to us.
+            tray.announce();
+            Some(tray)
+        }
+    }
+
+    /// Asks running apps to add their icons again, now to us.
+    pub fn announce(&self) {
+        unsafe {
             let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             if msg != 0 {
                 BROADCAST.with(|b| b.set(Some(Instant::now())));
                 let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
             }
-            Some(tray)
         }
     }
 

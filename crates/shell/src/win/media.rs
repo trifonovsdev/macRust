@@ -46,6 +46,8 @@ use super::util::{hwnd_from_isize, hwnd_to_isize, log};
 pub struct Snapshot {
     pub volume: Option<f32>,
     pub muted: bool,
+    /// Name of the output the volume belongs to.
+    pub device: String,
     pub wifi: Option<Wifi>,
     pub bluetooth: Option<bool>,
     pub brightness: Option<f32>,
@@ -157,6 +159,8 @@ struct Worker {
     current: Snapshot,
     logged: HashSet<String>,
     enumerator: Option<IMMDeviceEnumerator>,
+    /// Id and name of the default output.
+    device: (String, String),
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
     radio_access: bool,
     // Last track key and artwork fetch state.
@@ -176,6 +180,7 @@ impl Worker {
             current: Snapshot::default(),
             logged: HashSet::new(),
             enumerator: None,
+            device: Default::default(),
             manager: None,
             radio_access: false,
             track: None,
@@ -259,6 +264,7 @@ impl Worker {
             let (v, m) = self.read_volume();
             snap.volume = v;
             snap.muted = m;
+            snap.device = self.device.1.clone();
             due.volume = now + VOLUME_EVERY;
         }
         if force || now >= due.net {
@@ -311,6 +317,17 @@ impl Worker {
             };
             // The default device can change at any time, so it is looked up on every call.
             let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+            let raw = dev.GetId()?;
+            let id = raw.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as *const _));
+            if id != self.device.0 {
+                let name = dev
+                    .OpenPropertyStore(windows::Win32::System::Com::STGM_READ)
+                    .and_then(|s| s.GetValue(&windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName))
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                self.device = (id, name);
+            }
             dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
         })();
         match r {

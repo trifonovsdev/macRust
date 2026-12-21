@@ -12,6 +12,8 @@ use crate::{Ctx, WinRect, glyphs};
 pub enum BarItem {
     Logo,
     App,
+    /// A menu of the active app (File, Edit...), by its place in `Status::menus`.
+    Title(u8),
     Window,
     Lang,
     Battery,
@@ -29,7 +31,7 @@ pub enum BarItem {
 
 impl BarItem {
     pub fn is_menu(self) -> bool {
-        matches!(self, BarItem::Logo | BarItem::App | BarItem::Window)
+        matches!(self, BarItem::Logo | BarItem::App | BarItem::Title(_) | BarItem::Window)
     }
 }
 
@@ -57,6 +59,10 @@ pub struct TrayItem {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub app: String,
+    /// Titles of the active app's own menus.
+    pub menus: Vec<String>,
+    /// The app brings a Window menu itself.
+    pub own_window_menu: bool,
     pub lang: String,
     /// Charge percent and whether it is charging; `None` without a battery.
     pub battery: Option<(u8, bool)>,
@@ -74,6 +80,8 @@ const LOGO_X: f32 = 20.0;
 const LOGO: f32 = 14.0;
 /// Half the text-edge to text-edge gap between menu titles (21.5 pt).
 const TITLE_PAD: f32 = 10.75;
+/// Menus may take this much of the bar's width.
+const MENUS_SHARE: f32 = 0.62;
 /// The open-item capsule: content plus this per side, this tall.
 const CAPSULE_PAD: f32 = 10.0;
 const CAPSULE_H: f32 = 19.5;
@@ -123,6 +131,8 @@ pub struct MenuBar {
     hover: Option<BarItem>,
     pressed: Option<BarItem>,
     open: Option<BarItem>,
+    /// Highlighted without a menu: the volume indicator hangs under it.
+    lit: Option<BarItem>,
     dark_text: bool,
     tray: Vec<TrayItem>,
     pub events: Vec<BarEvent>,
@@ -138,6 +148,7 @@ impl MenuBar {
             hover: None,
             pressed: None,
             open: None,
+            lit: None,
             dark_text: true,
             tray: Vec::new(),
             events: Vec::new(),
@@ -203,8 +214,22 @@ impl MenuBar {
         };
     }
 
+    /// Left and Right move between open menus and wrap around.
+    pub fn step_menu(&mut self, dir: i32) {
+        let menus: Vec<BarItem> = self.items.iter().map(|sl| sl.item).filter(|i| i.is_menu()).collect();
+        let Some(at) = self.open.and_then(|o| menus.iter().position(|m| *m == o)) else { return };
+        let item = menus[(at as i32 + dir).rem_euclid(menus.len() as i32) as usize];
+        let x = self.capsule_left(item).unwrap_or(0.0);
+        self.open = Some(item);
+        self.events.push(BarEvent::Open { item, x, bottom: self.bottom() });
+    }
+
     pub fn set_open(&mut self, item: Option<BarItem>) {
         self.open = item;
+    }
+
+    pub fn set_lit(&mut self, item: Option<BarItem>) {
+        self.lit = item;
     }
 
     pub fn open_item(&self) -> Option<BarItem> {
@@ -228,7 +253,19 @@ impl MenuBar {
         if !self.status.app.is_empty() {
             title(BarItem::App, t.measure(&self.status.app, fs, Weight::Bold), &mut items);
         }
-        title(BarItem::Window, t.measure(ctx.strings.window, fs, Weight::Regular), &mut items);
+        // An app with many menus gives way to the status items on the right.
+        let window_w = t.measure(ctx.strings.window, fs, Weight::Regular) + 2.0 * TITLE_PAD * s;
+        let limit = self.width * MENUS_SHARE - if self.status.own_window_menu { 0.0 } else { window_w };
+        for (i, name) in self.status.menus.iter().enumerate().take(u8::MAX as usize) {
+            let w = t.measure(name, fs, Weight::Regular);
+            if items.last().map_or(0.0, |l| l.b) + w + 2.0 * TITLE_PAD * s > limit {
+                break;
+            }
+            title(BarItem::Title(i as u8), w, &mut items);
+        }
+        if !self.status.own_window_menu {
+            title(BarItem::Window, window_w - 2.0 * TITLE_PAD * s, &mut items);
+        }
 
         // Right: the clock's text ends 18.5 pt from the edge; every other
         // item is its ink width with 20 pt between neighbours.
@@ -371,7 +408,7 @@ impl MenuBar {
         let mid = base - ctx.text.cap_height(fs) / 2.0 + GLYPH_DROP * s;
         for sl in &self.items {
             let (item, x0, x1) = (sl.item, sl.c0, sl.c1);
-            let lit = self.open == Some(item) || (self.pressed == Some(item) && self.hover == Some(item));
+            let lit = self.open == Some(item) || self.lit == Some(item) || (self.pressed == Some(item) && self.hover == Some(item));
             let ch = (CAPSULE_H * s).round();
             let cy = ((h - ch) / 2.0).round();
             let pad = CAPSULE_PAD * s;
@@ -384,6 +421,10 @@ impl MenuBar {
                 BarItem::Logo => glyphs::logo(pm, x0, (mid - (x1 - x0) / 2.0).round(), x1 - x0, fg),
                 BarItem::App => {
                     ctx.text.draw(pm, &self.status.app, x0, base, fs, Weight::Bold, fg, None);
+                }
+                BarItem::Title(i) => {
+                    let name = self.status.menus.get(i as usize).map_or("", String::as_str);
+                    ctx.text.draw(pm, name, x0, base, fs, Weight::Regular, fg, None);
                 }
                 BarItem::Window => {
                     ctx.text.draw(pm, ctx.strings.window, x0, base, fs, Weight::Regular, fg, None);

@@ -189,6 +189,8 @@ fn desktop(sc: &Scene, out: &str, name: &str, with_menu: bool, with_spot: bool, 
     bar.set_status(
         Status {
             app: "Проводник".into(),
+            menus: ["Файл", "Правка", "Вид", "Переход"].map(String::from).to_vec(),
+            own_window_menu: false,
             lang: "RU".into(),
             battery: Some((82, false)),
             wifi: Some(true),
@@ -337,6 +339,8 @@ fn panels(sc: &Scene, out: &str, name: &str) {
     bar.set_status(
         Status {
             app: "Telegram".into(),
+            menus: vec!["Файл".into(), "Правка".into()],
+            own_window_menu: false,
             lang: "RU".into(),
             battery: Some((64, true)),
             wifi: Some(true),
@@ -657,6 +661,8 @@ fn bar_with(sc: &Scene, lang: &str, mic: bool, open: Option<BarItem>, tray_px: u
     bar.set_status(
         Status {
             app: "Проводник".into(),
+            menus: ["Файл", "Правка", "Вид", "Переход"].map(String::from).to_vec(),
+            own_window_menu: false,
             lang: lang.into(),
             battery: None,
             wifi: Some(true),
@@ -853,7 +859,7 @@ fn wifi_scenes(out: &str) {
         None => scene_on(flat_wall(2880, 1800, [62, 118, 170]), 2.0, false, strings),
     };
     let dark = |strings| scene_on(flat_wall(2880, 1800, [18, 18, 20]), 2.0, true, strings);
-    let on = |nets: Vec<Network>, scanning| WifiState { radio: Radio::On, networks: nets, scanning, unavailable: false };
+    let on = |nets: Vec<Network>, scanning| WifiState { radio: Radio::On, networks: nets, scanning, unavailable: false, needs_location: false };
     let others = vec![
         wifi_net(10, "MGTS_GPON_5G", 72, true, false, false),
         wifi_net(11, "TP-Link_3F20", 55, true, false, false),
@@ -878,11 +884,104 @@ fn wifi_scenes(out: &str) {
     wifi_menu(&ru_dark, out, "wifi-ru-dark-no-adapter", WifiState::default(), None, None);
 }
 
+/// An app menu with its submenu open, a menu taller than the screen, and the volume HUD.
+fn menu_scenes(out: &str) {
+    use macrust_ui::hud::VolumeHud;
+    use macrust_ui::menu::{MenuEvent, SUB_OVERLAP};
+    for (sc, name) in [(scene(1920, 1080, 1.0, true), "dark-1x"), (scene(2880, 1800, 2.0, false), "light-2x")] {
+        let s = sc.scale;
+        let mut screen = sc.wall.clone();
+        let mut bar = MenuBar::new();
+        bar.set_screen(sc.w, s, &sc.ctx);
+        bar.set_status(
+            Status {
+                app: "Notepad++".into(),
+                menus: ["Файл", "Правка", "Поиск", "Вид", "Кодировки", "Синтаксисы", "Опции"].map(String::from).to_vec(),
+                lang: "RU".into(),
+                wifi: Some(true),
+                clock: Strings::RU.clock(1, 21, 11, 14, 32),
+                ..Status::default()
+            },
+            &sc.ctx,
+        );
+        bar.update_contrast(&sc.ctx);
+        bar.set_open(Some(BarItem::Title(3)));
+        let br = bar.window_rect();
+        let mut bpm = pixmap_for(br);
+        bar.draw(&mut bpm, &sc.ctx);
+
+        let kids = vec![
+            MenuEntry::item("Слева", 10).shortcut("Win+←"),
+            MenuEntry::item("Справа", 11).shortcut("Win+→"),
+            MenuEntry::sep(),
+            MenuEntry::item("Сверху", 12).checked(true),
+            MenuEntry::item("Снизу", 13).enabled(false),
+        ];
+        let rows = vec![
+            MenuEntry::item("Свернуть", 1).shortcut("Win+↓"),
+            MenuEntry::item("Во весь экран", 2).checked(true).shortcut("F11"),
+            MenuEntry::sep(),
+            MenuEntry::item("Переместить и изменить размер", 0).submenu(kids),
+            MenuEntry::item("Масштаб", 0).submenu(vec![MenuEntry::item("100 %", 5)]),
+            MenuEntry::sep(),
+            MenuEntry::item("Показать все символы", 3).enabled(false),
+        ];
+        let mut menu = PopupMenu::new(rows, 0, s, &sc.ctx);
+        let (mx, my) = (bar.capsule_left(BarItem::Title(3)).unwrap(), bar.height_px() as f32);
+        let (ox, oy) = menu.body_offset();
+        let place = |m: &PopupMenu, x: f32, y: f32| {
+            let (w, h) = m.window_size();
+            WinRect { x: x as i32 - ox, y: y as i32 - oy, w, h }
+        };
+        let mr = place(&menu, mx, my);
+        menu.mouse_move(ox as f32 + 60.0 * s, oy as f32 + (5.0 + 44.0 + 10.0 + 11.0) * s);
+        let Some(MenuEvent::Submenu { row, y, .. }) = menu.events.pop() else { panic!("no submenu") };
+        let mut sub = PopupMenu::new(menu.entry(row).unwrap().children.clone(), 0, s, &sc.ctx);
+        let sr = place(&sub, mx + menu.body_size().0 - SUB_OVERLAP * s, mr.y as f32 + y - 5.0 * s);
+        sub.mouse_move(ox as f32 + 60.0 * s, oy as f32 + 38.0 * s);
+
+        let long = (0..70).map(|i| if i % 9 == 8 { MenuEntry::sep() } else { MenuEntry::item(format!("Язык {i}"), i) }).collect();
+        let mut tall = PopupMenu::new(long, 0, s, &sc.ctx);
+        tall.limit_height(sc.h * 0.6);
+        tall.wheel(-400.0);
+        let tr = place(&tall, sc.w * 0.45, my);
+
+        let mut hud = VolumeHud::new("Динамики (Realtek High Definition Audio)".into(), 0.44, false, s);
+        let mut mute = VolumeHud::new("Headphones".into(), 0.5, true, s);
+        let hr = hud.window_rect(sc.w - 160.0 * s, sc.w as i32, bar.height_px());
+        let mut qr = hr;
+        qr.y += (90.0 * s) as i32;
+        for h in [&mut hud, &mut mute] {
+            for _ in 0..60 {
+                h.update(1.0 / 60.0);
+            }
+        }
+        for (m, r) in [(&mut menu, mr), (&mut sub, sr), (&mut tall, tr)] {
+            m.set_backdrop(&crop(&screen, r.x, r.y, r.w as u32, r.h as u32));
+            let mut pm = pixmap_for(r);
+            m.draw(&mut pm, &sc.ctx);
+            blit(&mut screen, &pm, r);
+        }
+        for (h, r) in [(&mut hud, hr), (&mut mute, qr)] {
+            h.set_backdrop(&crop(&screen, r.x, r.y, r.w as u32, r.h as u32));
+            let mut pm = pixmap_for(r);
+            h.draw(&mut pm, &sc.ctx);
+            blit(&mut screen, &pm, r);
+        }
+        blit(&mut screen, &bpm, br);
+        screen.save_png(format!("{out}/menus-{name}.png")).unwrap();
+    }
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "out".into());
     std::fs::create_dir_all(&out).unwrap();
     if std::env::args().nth(2).as_deref() == Some("wifi") {
         wifi_scenes(&out);
+        return;
+    }
+    if std::env::args().nth(2).as_deref() == Some("menus") {
+        menu_scenes(&out);
         return;
     }
     // `preview <dir> tahoe` or `preview <dir> cc` renders only those scenes.

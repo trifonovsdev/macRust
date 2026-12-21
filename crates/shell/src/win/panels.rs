@@ -389,6 +389,15 @@ impl App {
     // -------------------------------------------------------------------
     // Control Center
 
+    /// Volume, muted and the name of the output.
+    pub(super) fn volume_now(&self) -> Option<(f32, bool, String)> {
+        Some((self.x.snap.volume?, self.x.snap.muted, self.x.snap.device.clone()))
+    }
+
+    pub(super) fn media_send(&mut self, c: Command) {
+        self.x.media.send(c);
+    }
+
     pub(super) fn on_media(&mut self) {
         let was_on = self.x.snap.wifi.as_ref().is_some_and(|w| w.on);
         self.x.snap = self.x.media.snapshot();
@@ -432,7 +441,7 @@ impl App {
                 connected: n.connected,
             })
             .collect();
-        WifiState { radio, networks, scanning: list.scanning || !list.ready, unavailable: list.ready && !list.service }
+        WifiState { radio, networks, scanning: list.scanning || !list.ready, unavailable: list.ready && !list.service, needs_location: list.denied }
     }
 
     pub(super) fn on_wifi(&mut self) {
@@ -483,6 +492,7 @@ impl App {
                 WifiEvent::Disconnect(_) => "disconnect".into(),
                 WifiEvent::Scan => "scan".into(),
                 WifiEvent::Hidden => "hidden".into(),
+                WifiEvent::Location => "location".into(),
                 WifiEvent::Settings => "settings".into(),
             }));
             match e {
@@ -500,6 +510,7 @@ impl App {
                 }
                 WifiEvent::Disconnect(_) => self.x.wifi_list.send(WifiCmd::Disconnect),
                 WifiEvent::Hidden => system::open("ms-availablenetworks:"),
+                WifiEvent::Location => system::open("ms-settings:privacy-location"),
                 WifiEvent::Settings => system::open("ms-settings:network-wifi"),
             }
         }

@@ -2,6 +2,7 @@
 //! freeze the shell.
 
 use macrust_ui::WinRect;
+use macrust_ui::appmenu::{Keys, vk};
 
 use crate::fullscreen_logic::{self, Cover, CoverKind};
 
@@ -9,7 +10,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, MonitorFromWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOP,
@@ -116,10 +118,42 @@ fn place(h: HWND, r: RECT) {
     }
 }
 
-pub fn tile(h: HWND, left: bool) {
+/// Left, right, top and bottom half, then the quarters from the top left.
+pub fn tile(h: HWND, part: u32) {
     let wa = work_area(h);
-    let mid = (wa.left + wa.right) / 2;
-    place(h, if left { RECT { right: mid, ..wa } } else { RECT { left: mid, ..wa } });
+    let (mx, my) = ((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
+    place(h, match part {
+        0 => RECT { right: mx, ..wa },
+        1 => RECT { left: mx, ..wa },
+        2 => RECT { bottom: my, ..wa },
+        3 => RECT { top: my, ..wa },
+        4 => RECT { right: mx, bottom: my, ..wa },
+        5 => RECT { left: mx, bottom: my, ..wa },
+        6 => RECT { right: mx, top: my, ..wa },
+        _ => RECT { left: mx, top: my, ..wa },
+    });
+}
+
+/// Types a shortcut into the active window.
+pub fn send_keys(k: Keys) {
+    let key = |vk: u16, up: bool| {
+        // Without the flag the arrows and Delete are those of the numeric pad.
+        let extended = matches!(vk, vk::LEFT..=vk::DOWN | vk::DELETE);
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, ..Default::default() } },
+        }
+    };
+    let mods: Vec<u16> =
+        [(k.ctrl, VK_CONTROL), (k.alt, VK_MENU), (k.shift, VK_SHIFT)].into_iter().filter(|m| m.0).map(|m| m.1.0).collect();
+    let down = mods.iter().map(|&m| key(m, false)).chain([key(k.vk, false), key(k.vk, true)]);
+    let inputs: Vec<INPUT> = down.chain(mods.iter().rev().map(|&m| key(m, true))).collect();
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
 pub fn center(h: HWND) {
