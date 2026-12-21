@@ -124,6 +124,7 @@ fn desktop(refdir: &str, out: &str) {
             running: true,
             section: Section::Apps,
             fallback: Fallback::App,
+            pinned: true,
         })
         .collect();
     dock.set_entries(entries);

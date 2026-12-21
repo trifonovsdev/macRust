@@ -86,6 +86,8 @@ pub const WM_APP_APPMENU: u32 = WM_APP + 30;
 mod menus;
 #[path = "volume.rs"]
 mod volume;
+#[path = "dock_ext.rs"]
+mod dock_ext;
 #[path = "panels.rs"]
 mod panels;
 #[path = "report.rs"]
@@ -157,6 +159,8 @@ const T_DOCK_UNPIN: u32 = 53;
 const T_DOCK_REVEAL: u32 = 54;
 const T_DOCK_QUIT: u32 = 55;
 const T_EMPTY_TRASH: u32 = 56;
+const T_DOCK_HIDING: u32 = 57;
+const T_DOCK_MAGNIFY: u32 = 58;
 const T_WINDOW_BASE: u32 = 1000;
 /// Eight tags, one per part of `winops::tile`.
 const T_TILE_BASE: u32 = 2000;
@@ -285,6 +289,8 @@ pub struct App {
     m: menus::Menus,
     /// Volume keys and their indicator (volume.rs).
     v: volume::Volume,
+    /// Drag, auto-hide, the Downloads stack and file drops (dock_ext.rs).
+    ext: dock_ext::DockExt,
     /// Minimize into and restore out of Dock icons: the Scale effect
     /// (scale.rs) or the Genie (genie.rs), by `minimize_effect`.
     use_scale: bool,
@@ -619,6 +625,7 @@ impl App {
             x: extras,
             m: menus::Menus::new(bar_s_hwnd),
             v: volume::Volume::new(),
+            ext: dock_ext::DockExt::new(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _)),
             use_scale,
             scale,
             genie,
@@ -638,9 +645,10 @@ impl App {
         app.extras_start();
         update::start(app.bar_s.hwnd, WM_APP_UPDATE);
         system::appbar_register(app.bar_s.hwnd);
-        if app.settings.reserve_dock {
+        if app.dock_reserves() {
             system::appbar_register(app.dock_s.hwnd);
         }
+        app.dock_ext_start();
         app.configure(true);
         app.refresh_windows();
         app.refresh_foreground();
@@ -696,7 +704,7 @@ impl App {
     fn place_appbars(&mut self) {
         self.last_appbar_place = Some(Instant::now());
         system::appbar_place(self.bar_s.hwnd, true, &self.screen, self.bar.height_px());
-        if self.settings.reserve_dock {
+        if self.dock_reserves() {
             system::appbar_place(self.dock_s.hwnd, false, &self.screen, self.dock.reserved_height());
         }
         unsafe {
@@ -710,7 +718,7 @@ impl App {
         if self.fullscreen || self.down {
             return;
         }
-        let bottom = if self.settings.reserve_dock { self.dock.reserved_height() } else { 0 };
+        let bottom = if self.dock_reserves() { self.dock.reserved_height() } else { 0 };
         let (wa, forced) = workarea::ensure(self.bar.height_px(), bottom);
         let moved = workarea::fit_maximized(wa);
         if forced || moved > 0 {
@@ -758,7 +766,7 @@ impl App {
             let _ = UnregisterHotKey(Some(self.bar_s.hwnd), HOTKEY_SEARCH);
         }
         system::appbar_remove(self.bar_s.hwnd);
-        if self.settings.reserve_dock {
+        if self.dock_reserves() {
             system::appbar_remove(self.dock_s.hwnd);
         }
         workarea::release();
@@ -884,6 +892,7 @@ impl App {
                 running: idx.is_some() || ling.is_some() || in_tray,
                 section: Section::Apps,
                 fallback: Fallback::App,
+                pinned: true,
             });
             targets.insert(
                 key,
@@ -915,6 +924,7 @@ impl App {
                 running: true,
                 section: Section::Apps,
                 fallback: Fallback::App,
+                pinned: false,
             });
             targets.insert(
                 a.key.clone(),
@@ -939,6 +949,7 @@ impl App {
                 running: false,
                 section: Section::Stacks,
                 fallback: Fallback::Folder,
+                pinned: true,
             });
             targets.insert(
                 KEY_DOWNLOADS.into(),
@@ -959,6 +970,7 @@ impl App {
             running: false,
             section: Section::Stacks,
             fallback: Fallback::Trash,
+            pinned: true,
         });
         targets.insert(
             KEY_TRASH.into(),
@@ -1071,7 +1083,7 @@ impl App {
         trace(format!("dock click {}: {}", report::file_name(key), n.unwrap_or_else(|| "not running".into())));
         let Some(t) = self.targets.get(key).cloned() else { return };
         match t.special {
-            Special::Downloads(p) => self.launch_target(key, &p),
+            Special::Downloads(p) => self.open_stack(p),
             Special::Trash => self.launch_target(key, "shell:RecycleBinFolder"),
             Special::None => {
                 let app = t.app.as_deref().and_then(|k| self.app_by_key(k)).cloned();
@@ -1570,6 +1582,7 @@ impl App {
         self.unhook_menu();
         self.close_panels(animated);
         self.end_subs(animated);
+        self.close_stack(animated);
         if let Some(m) = &mut self.menu {
             if animated {
                 m.close();
@@ -1581,6 +1594,7 @@ impl App {
         self.bar.set_open(None);
         self.dock.set_menu_open(false);
         self.menu_owner = None;
+        self.dock_hide_soon();
         self.bar_s.dirty = true;
         self.dock_s.dirty = true;
         self.menu_s.dirty = true;
@@ -1747,6 +1761,8 @@ impl App {
                 _ => {}
             },
             T_CANCEL => {}
+            T_DOCK_HIDING => self.toggle_dock_autohide(),
+            T_DOCK_MAGNIFY => self.toggle_magnification(),
             T_QUIT_SHELL => self.quit(),
             T_REPORT => self.write_report(true),
             T_CHECK_UPDATES => update::check_now(),
@@ -1814,7 +1830,11 @@ impl App {
     fn handle_dock_pick(&mut self, tag: u32, key: &str) {
         let Some(t) = self.targets.get(key).cloned() else { return };
         match tag {
-            T_DOCK_OPEN => self.dock_click(key),
+            // "Open" on Downloads is the folder itself, not its stack.
+            T_DOCK_OPEN => match &t.special {
+                Special::Downloads(p) => self.launch_target(key, p),
+                _ => self.dock_click(key),
+            },
             T_DOCK_NEW => {
                 if let Some(src) = &t.source {
                     self.launch(key, src);
@@ -2135,8 +2155,14 @@ impl App {
             trace(format!("dock: {}", match &e {
                 DockEvent::Click(k) => format!("click {}", report::file_name(k)),
                 DockEvent::Menu { key, .. } => format!("menu {}", report::file_name(key)),
+                DockEvent::SeparatorMenu { .. } => "separator menu".into(),
+                DockEvent::Pins(keys) => format!("drag: {} pinned", keys.len()),
             }));
             match e {
+                DockEvent::Pins(keys) => self.dock_pins(&keys),
+                DockEvent::SeparatorMenu { x, y } => self.dock_separator_menu(x, y),
+                // A second click on Downloads puts its stack away.
+                DockEvent::Click(key) if key == KEY_DOWNLOADS && self.stack_open() => self.close_menu(true),
                 DockEvent::Click(key) => {
                     self.close_menu(true);
                     self.dock_click(&key);
@@ -2168,6 +2194,7 @@ impl App {
             || self.v.animating()
             || self.switcher_animating()
             || self.mission_animating()
+            || self.ext.animating()
     }
 
     pub fn frame(&mut self) {
@@ -2201,6 +2228,7 @@ impl App {
         self.extras_update(dt);
         self.switcher_frame(dt);
         self.mission_frame(dt);
+        self.dock_ext_update(dt);
         if self.genie.animating() {
             let t = Instant::now();
             self.genie.step((self.screen.w, self.screen.h), self.x.capture.as_mut());
@@ -2241,7 +2269,8 @@ impl App {
             self.bar_s.present();
             self.stat("menu bar", t);
         }
-        let dock_rect = if self.fullscreen { self.media_dock_rect } else { Some(self.dock.window_rect()) };
+        self.dock_ext_render();
+        let dock_rect = if self.fullscreen { self.media_dock_rect } else { (!self.dock.hidden()).then(|| self.dock.window_rect()) };
         if let Some(rect) = dock_rect
             && self.dock_s.dirty
         {
@@ -2306,6 +2335,7 @@ impl App {
         self.switcher_fullscreen(on);
         self.mission_fullscreen(on);
         self.corners_fullscreen(on);
+        self.dock_fullscreen(on);
         if on {
             self.close_menu(false);
             self.bar_s.hide();
@@ -2409,6 +2439,9 @@ impl App {
             self.sub_mouse(hwnd, msg, wp, x, y);
             return Some(LRESULT(0));
         }
+        if let Some(r) = self.dock_ext_message(hwnd, msg, wp, lp) {
+            return Some(r);
+        }
         if msg == self.shell_msg && self.shell_msg != 0 {
             const HSHELL_GETMINRECT: usize = 5;
             return Some(if wp.0 == HSHELL_GETMINRECT { self.min_rect(lp) } else { LRESULT(0) });
@@ -2421,7 +2454,7 @@ impl App {
                 system::hide_taskbar();
             }
             system::appbar_register(self.bar_s.hwnd);
-            if self.settings.reserve_dock {
+            if self.dock_reserves() {
                 system::appbar_register(self.dock_s.hwnd);
             }
             self.place_appbars();
@@ -2663,7 +2696,7 @@ impl App {
             WM_APP_FOREGROUND => {
                 // Alt+Tab or a notification took the foreground: the open menu goes away.
                 let fg = unsafe { GetForegroundWindow() };
-                if (self.menu_owner.is_some() || self.m.waiting() || self.x.panel_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
+                if (self.menu_owner.is_some() || self.m.waiting() || self.x.panel_open() || self.stack_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
                     self.close_menu(true);
                 }
                 self.refresh_foreground();
@@ -2735,6 +2768,7 @@ impl App {
                 self.spot.set_reduce_motion(reduce);
                 self.spot_s.dirty = self.spot.shown();
                 self.x.set_reduce_motion(reduce);
+                self.dock.set_reduce_motion(reduce);
                 const SPI_SETDESKWALLPAPER: usize = 0x14;
                 // lParam is a string only for the wParam == 0 broadcasts.
                 let topic = if wp.0 == 0 && lp.0 != 0 {
@@ -2774,6 +2808,7 @@ impl App {
             || self.x.dirty()
             || self.m.dirty()
             || self.v.dirty()
+            || self.ext.dirty()
     }
 }
 
