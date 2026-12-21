@@ -6,8 +6,9 @@ use tiny_skia::{Color, GradientStop, LinearGradient, Pixmap, Point, SpreadMode, 
 use super::art::{self, Dir, PlaceIcon};
 use super::format;
 use super::layout::{self, Columns, Frame, Grid, Rect, View};
-use super::model::{self, Column, Entry};
+use super::model::{self, Column, Entry, Listing};
 use super::pixels;
+use super::view::columns::Child;
 use super::view::{Browser, Hit, IconSlot, Load, Section};
 use crate::Ctx;
 use crate::gfx::{self, Image, fade, rgba};
@@ -293,7 +294,7 @@ impl Browser {
             // Content scrolled under the toolbar gets an edge, as in Tahoe.
             gfx::fill_rect(pm, f.content.x, f.toolbar.bottom(), f.content.w, f.s.max(1.0).round(), p.separator);
         }
-        if f.preview.w > 0.0 || self.motion.inspector(false) > 0.0 {
+        if self.view != View::Columns && (f.preview.w > 0.0 || self.motion.inspector(false) > 0.0) {
             self.draw_inspector(pm, ctx, &f, &p);
         } else {
             self.preview_layer.borrow_mut().take();
@@ -548,6 +549,7 @@ impl Browser {
         match self.view {
             View::List => self.draw_list(pm, ctx, f, p, clip),
             View::Icons => self.draw_grid(pm, ctx, f, p, clip),
+            View::Columns => self.draw_columns(pm, ctx, f, p),
         }
         if self.drop_hover == Some(None) {
             let w = (2.0 * s).round();
@@ -677,6 +679,106 @@ impl Browser {
             }
         }
         self.draw_rename(pm, ctx, p, layout::ROW_FONT * s);
+    }
+
+    fn draw_columns(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let s = f.s;
+        let c = f.content;
+        let chain = self.column_paths();
+        let n = chain.len();
+        let child = self.child_column();
+        let hair = s.round().max(1.0);
+        let visible = |r: &Rect| r.right() > c.x && r.x < c.right();
+        for i in 0..=n {
+            let r = self.column_rect(i);
+            if !visible(&r) {
+                continue;
+            }
+            if i == n && child == Child::Preview {
+                let frame = Frame { preview: r, ..*f };
+                self.draw_preview(pm, ctx, &frame, p);
+                continue;
+            }
+            let clip = Some((r.x.max(c.x) as i32, c.y as i32, r.right().min(c.right()) as i32, c.bottom() as i32));
+            if i + 1 == n {
+                self.draw_column(pm, ctx, p, r, self.scroll_y(), &self.list, None, clip);
+                self.draw_rename(pm, ctx, p, layout::ROW_FONT * s);
+            } else {
+                let path = match &child {
+                    _ if i < n => chain.get(i),
+                    Child::Folder(path) => Some(path),
+                    _ => None,
+                };
+                let Some(path) = path else { continue };
+                if let Some(col) = self.column(path) {
+                    // The folder this column leads to.
+                    let next = chain.get(i + 1).map(|p| model::leaf(p));
+                    self.draw_column(pm, ctx, p, r, col.scroll.round(), &col.list, Some(next), clip);
+                    if col.failed && col.list.is_empty() {
+                        let fs = 13.0 * s;
+                        let m = ctx.text.ellipsize(self.strings.cannot_open, fs, Weight::Regular, r.w - 16.0 * s);
+                        let w = ctx.text.measure(&m, fs, Weight::Regular);
+                        ctx.text.draw(pm, &m, (r.x + (r.w - w) / 2.0).round(), baseline(&ctx.text, c.y + c.h * 0.42, fs), fs, Weight::Regular, p.tertiary, clip);
+                    }
+                }
+            }
+            gfx::fill_rect(pm, (r.right() - hair).round(), c.y, hair, c.h, p.separator);
+        }
+    }
+
+    /// Rows of one column. `trail` is None for the focused column, else the
+    /// name of the item that leads to the next one.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_column(
+        &self,
+        pm: &mut Pixmap,
+        ctx: &Ctx,
+        p: &Pal,
+        r: Rect,
+        sy: f32,
+        list: &Listing,
+        trail: Option<Option<&str>>,
+        clip: Option<(i32, i32, i32, i32)>,
+    ) {
+        let s = self.scale;
+        let rh = layout::ROW_H * s;
+        let fs = layout::ROW_FONT * s;
+        let renaming = trail.is_none().then(|| self.renaming().map(|r| r.0.to_string())).flatten();
+        for pos in layout::row_range(sy, sy + r.h, list.len(), s) {
+            let Some(e) = list.entry(pos) else { continue };
+            let y = (r.y + layout::row_y(pos, s) - sy).round();
+            let row = Rect::new(r.x + layout::ROW_INSET * s, y, r.w - 2.0 * layout::ROW_INSET * s, rh.round());
+            let selected = match trail {
+                None => list.is_selected(pos),
+                Some(next) => next.is_some_and(|n| e.name.eq_ignore_ascii_case(n) || e.lower == n.to_lowercase()),
+            };
+            if selected {
+                let color = if trail.is_none() { p.sel } else { p.tile };
+                // Clipped by hand: fills ignore the text clip.
+                if y + rh > r.y && y < r.bottom() {
+                    rounded(pm, row, 5.0 * s, color);
+                }
+            }
+            if trail.is_none() && self.drop_hover == Some(Some(pos)) {
+                rounded_stroke(pm, snap(row), 5.0 * s, p.accent, (2.0 * s).round());
+            }
+            let on_blue = selected && trail.is_none();
+            let fg = if on_blue { p.on_sel(self.active) } else { p.label };
+            let cy = y + rh / 2.0;
+            let ix = row.x + 6.0 * s;
+            let isz = (layout::LIST_ICON * s).round();
+            self.draw_icon(pm, e, ix, (cy - isz / 2.0).round(), isz, p.dark);
+            let tx = (ix + isz + 6.0 * s).round();
+            let right = row.right() - if e.dir { 16.0 * s } else { 4.0 * s };
+            if renaming.as_deref() != Some(e.name.as_str()) {
+                let name = ellipsize_middle(&ctx.text, &e.name, fs, Weight::Regular, right - tx);
+                ctx.text.draw(pm, &name, tx, baseline(&ctx.text, cy, fs), fs, Weight::Regular, fg, clip);
+            }
+            if e.dir {
+                let mark = if on_blue { fade(fg, 0.9) } else { p.tertiary };
+                art::chevron(pm, (row.right() - 8.0 * s).round(), cy, 7.0 * s, Dir::Right, mark, (1.3 * s).max(1.0));
+            }
+        }
     }
 
     fn draw_grid(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal, clip: Option<(i32, i32, i32, i32)>) {
@@ -829,13 +931,14 @@ impl Browser {
 
         // View switch.
         self.control(pm, ctx, f.view_seg, p);
-        let seg = f.view_seg.w / 2.0;
+        let seg = f.view_seg.w / 3.0;
         let inset = 3.0 * s;
         let moving_x = f.view_seg.x + inset + seg * self.motion.segment(self.view);
         let lens = Rect::new(moving_x, f.view_seg.y + inset, seg - 2.0 * inset, f.view_seg.h - 2.0 * inset);
         glass_fill(pm, lens, lens.h * 0.5, p.control_on, fade(p.control_on, 0.71));
         rounded_stroke(pm, lens, lens.h * 0.5, p.control_edge, s.max(1.0) * 0.6);
-        for (i, (hit, v)) in [(Hit::ViewIcons, View::Icons), (Hit::ViewList, View::List)].into_iter().enumerate() {
+        let views = [(Hit::ViewIcons, View::Icons), (Hit::ViewList, View::List), (Hit::ViewColumns, View::Columns)];
+        for (i, (hit, v)) in views.into_iter().enumerate() {
             let r = Rect::new(f.view_seg.x + i as f32 * seg, f.view_seg.y, seg, f.view_seg.h);
             let inset = 3.0 * s;
             let inner = snap(Rect::new(r.x + inset, r.y + inset, r.w - 2.0 * inset, r.h - 2.0 * inset));
@@ -843,10 +946,10 @@ impl Browser {
                 rounded(pm, inner, inner.h / 2.0, p.hover);
             }
             let (cx, cy) = ((r.x + r.w / 2.0).round(), (r.y + r.h / 2.0).round());
-            if v == View::Icons {
-                art::grid_glyph(pm, cx, cy, 15.0 * s, p.label, (1.3 * s).max(1.0));
-            } else {
-                art::list_glyph(pm, cx, cy, 15.0 * s, p.label, (1.4 * s).max(1.0));
+            match v {
+                View::Icons => art::grid_glyph(pm, cx, cy, 15.0 * s, p.label, (1.3 * s).max(1.0)),
+                View::List => art::list_glyph(pm, cx, cy, 15.0 * s, p.label, (1.4 * s).max(1.0)),
+                View::Columns => art::columns_glyph(pm, cx, cy, 15.0 * s, p.label, (1.3 * s).max(1.0)),
             }
         }
 

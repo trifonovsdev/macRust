@@ -172,6 +172,42 @@ fn kinds(ru: bool) -> Vec<(String, String)> {
     k.iter().map(|(e, r, en)| (e.to_string(), if ru { r } else { en }.to_string())).collect()
 }
 
+fn project() -> Vec<Entry> {
+    vec![
+        Entry::new("assets", true, 0, ft(1.0), 0),
+        Entry::new("src", true, 0, ft(0.2), 0),
+        Entry::new("Cargo.toml", false, 812, ft(2.0), 0),
+        Entry::new("Очень длинное название файла с описанием.docx", false, 40_000, ft(3.0), 0),
+    ]
+}
+
+/// Answers the folder listings the column view asks for, then settles.
+fn columns(b: &mut Browser, ctx: &Ctx) {
+    for _ in 0..2 {
+        for path in b.column_requests() {
+            let entries = if path.ends_with("Downloads") {
+                downloads(true)
+            } else if path.ends_with("assets") {
+                (1..30).map(|i| Entry::new(format!("icon_{i:02}.png"), false, i * 900, ft(1.0), 0)).collect()
+            } else {
+                vec![
+                    Entry::new("Desktop", true, 0, ft(1.0), 0),
+                    Entry::new("Documents", true, 0, ft(1.0), 0),
+                    Entry::new("Downloads", true, 0, ft(1.0), 0),
+                    Entry::new("anna", true, 0, ft(1.0), 0),
+                    Entry::new("Users", true, 0, ft(1.0), 0),
+                ]
+            };
+            b.column_loaded(&path, entries, kinds(true), false);
+        }
+    }
+    b.column_requests();
+    fill_icons(b, &ctx.text);
+    for _ in 0..90 {
+        b.tick(1.0 / 120.0);
+    }
+}
+
 fn fill_icons(b: &mut Browser, text: &Text) {
     for r in b.icon_requests() {
         let ext = r.key.rsplit(['.', ':']).next().unwrap_or("").to_string();
@@ -232,6 +268,18 @@ fn main() {
     for &(dark, tag) in &[(false, "light"), (true, "dark")] {
         for &scale in &[1.0f32, 2.0] {
             let sfx = format!("{tag}-{}x", scale as u32);
+            // A selected folder two levels deep, with its column to the right.
+            shot(&out, &format!("columns-{sfx}"), dark, scale, View::Columns, true, &|b, ctx| {
+                let _ = b.navigate("C:\\Users\\anna\\Downloads\\Проекты");
+                b.loaded(project(), kinds(true), true, None);
+                b.list.select_only(b.list.position_of("assets").unwrap());
+                columns(b, ctx);
+            });
+            // A selected file: the preview column.
+            shot(&out, &format!("columns-file-{sfx}"), dark, scale, View::Columns, true, &|b, ctx| {
+                b.list.select_only(b.list.position_of("IMG_2531.jpeg").unwrap());
+                columns(b, ctx);
+            });
             shot(&out, &format!("icons-{sfx}"), dark, scale, View::Icons, true, &|b, _| {
                 b.list.click(5, false, false);
                 b.list.click(7, true, false);
@@ -286,6 +334,11 @@ fn main() {
         b.mouse_down(f.content.x + 4.0, f.content.y + 4.0, Mods::default(), false, &ctx.text);
         let t = g.tile(g.cols + 2);
         b.mouse_move(f.content.x + t.x + 30.0, f.content.y + t.y + 40.0, &ctx.text);
+    });
+    shot(&out, "state-narrow-columns", false, 1.0, View::Columns, true, &|b, ctx| {
+        b.resize(640.0, 640.0, 1.0);
+        b.list.select_only(0);
+        columns(b, ctx);
     });
     shot(&out, "state-narrow-list", false, 1.0, View::List, true, &|b, _| {
         b.resize(640.0, 640.0, 1.0);

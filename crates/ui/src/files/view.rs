@@ -111,6 +111,9 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     None,
+    /// A column of the column view other than the focused one.
+    Column { col: usize, row: Option<usize> },
+    ViewColumns,
     /// Empty toolbar or sidebar space: the host reports a caption there.
     Caption,
     Light(usize),
@@ -144,6 +147,9 @@ pub struct IconRequest {
     pub size: u32,
     pub thumbnail: bool,
 }
+
+#[path = "columns.rs"]
+pub(super) mod columns;
 
 #[derive(Clone, Debug)]
 enum Press {
@@ -233,6 +239,7 @@ pub struct Browser {
     restore: Option<Visit>,
     select_when_seen: Option<(String, bool)>,
     pub undo: undo::Stack,
+    pub(super) miller: columns::Miller,
 }
 
 impl Browser {
@@ -294,6 +301,7 @@ impl Browser {
             restore: None,
             select_when_seen: None,
             undo: undo::Stack::default(),
+            miller: columns::Miller::default(),
         }
     }
 
@@ -306,6 +314,7 @@ impl Browser {
 
     pub fn finish_motion(&mut self) {
         self.scroll = self.target;
+        self.miller.scroll = self.miller.target;
         self.motion.finish();
         self.look_phase = if self.quick_look { 1.0 } else { 0.0 };
         self.dirty = true;
@@ -410,7 +419,7 @@ impl Browser {
                         let t = Grid::new(f.content.w, s).tile(p);
                         (f.content.x + t.x + t.w / 2.0, f.content.y + t.bottom() - sy)
                     }
-                    View::List => (f.content.x + 80.0 * s, f.content.y + layout::row_y(p, s) - sy + layout::ROW_H * s),
+                    View::List | View::Columns => (self.list_rect().x + 80.0 * s, f.content.y + layout::row_y(p, s) - sy + layout::ROW_H * s),
                 }
             }
             _ => (f.content.x + f.content.w / 2.0, f.content.y + f.content.h / 3.0),
@@ -484,6 +493,7 @@ impl Browser {
         let child_name = from_child.then(|| model::leaf(&self.path).to_string());
         self.quick_look = false;
         self.look_phase = 0.0;
+        self.leave_column();
         self.path = path.to_string();
         self.list.clear();
         self.load = Load::Loading;
@@ -498,6 +508,8 @@ impl Browser {
         self.menu_target = None;
         self.restore = restore;
         self.select_when_seen = child_name.map(|n| (n, false));
+        self.seed_column();
+        self.apply_pending_select();
         self.dirty = true;
         vec![Action::Navigate(path.to_string())]
     }
@@ -534,6 +546,7 @@ impl Browser {
     /// A batch of entries arrived; `done` ends the enumeration.
     pub fn loaded(&mut self, entries: Vec<Entry>, kinds: Vec<(String, String)>, done: bool, free: Option<u64>) {
         self.list.kinds.map.extend(kinds);
+        let entries = self.collect_seeded(entries, done);
         if !entries.is_empty() {
             self.list.extend(entries);
             if std::mem::take(&mut self.motion.reveal_next_listing) {
@@ -556,6 +569,7 @@ impl Browser {
             }
         }
         self.apply_pending_select();
+        self.apply_select_first();
         self.dirty = true;
     }
 
@@ -572,6 +586,7 @@ impl Browser {
         {
             self.rename = None;
         }
+        self.stale_columns();
         self.drop_stale_targets();
         self.apply_pending_select();
         self.clamp_scroll();
@@ -763,7 +778,7 @@ impl Browser {
         let f = self.frame();
         match self.view {
             View::Icons => Grid::new(f.content.w, self.scale).height(self.list.len()),
-            View::List => layout::list_height(self.list.len(), self.scale),
+            View::List | View::Columns => layout::list_height(self.list.len(), self.scale),
         }
     }
 
@@ -787,6 +802,12 @@ impl Browser {
         if self.quick_look {
             return;
         }
+        if self.view == View::Columns
+            && let Hit::Column { col, .. } = self.hover
+        {
+            self.wheel_column(col, dy);
+            return;
+        }
         let smooth = smooth && !self.reduce_motion;
         let origin = if smooth { self.target } else { self.scroll };
         self.target = (origin + dy).clamp(0.0, self.max_scroll());
@@ -807,7 +828,7 @@ impl Browser {
                 let c = g.cell(pos);
                 (c.y - g.pad.min(c.y), c.bottom())
             }
-            View::List => {
+            View::List | View::Columns => {
                 let y = layout::row_y(pos, self.scale);
                 (y - layout::LIST_PAD * self.scale, y + layout::ROW_H * self.scale + layout::LIST_PAD * self.scale)
             }
@@ -838,7 +859,7 @@ impl Browser {
         let y = f.content.y + inset + (track - h) * (self.scroll / (total - f.content.h)).clamp(0.0, 1.0);
         let wide = matches!(self.hover, Hit::Scrollbar) || matches!(self.press, Some(Press::Scrollbar { .. }));
         let w = if wide { layout::SCROLLBAR_WIDE } else { layout::SCROLLBAR_W } * s;
-        Some(Rect::new(f.content.right() - w - 3.0 * s, y, w, h))
+        Some(Rect::new(self.list_rect().right() - w - 3.0 * s, y, w, h))
     }
 
     pub fn scrollbar_alpha(&self) -> f32 {
@@ -858,7 +879,7 @@ impl Browser {
     /// sidebar, view, content and inspector tweens and sampled all of
     /// those at 80 ms (about two frames for a whole transition).
     pub fn frame_motion(&self) -> bool {
-        self.motion.animating() || self.look_moving() || self.scroll != self.target
+        self.motion.animating() || self.look_moving() || self.scroll != self.target || self.miller.scroll != self.miller.target
             || (0.0 < self.scrollbar_t && self.scrollbar_t <= 0.38)
             || matches!(self.press, Some(Press::Band { .. }))
     }
@@ -919,6 +940,14 @@ impl Browser {
                 self.scroll = self.target;
             }
             self.dirty |= prev != self.scroll_y();
+        }
+        if self.miller.scroll != self.miller.target {
+            let k = 1.0 - (-dt * 22.0).exp();
+            self.miller.scroll += (self.miller.target - self.miller.scroll) * k;
+            if (self.miller.target - self.miller.scroll).abs() <= 0.5 {
+                self.miller.scroll = self.miller.target;
+            }
+            self.dirty = true;
         }
         if self.scrollbar_t > 0.0 {
             let before = self.scrollbar_alpha();
@@ -1010,7 +1039,8 @@ impl Browser {
                 return if x < f.nav.x + f.nav.w / 2.0 { Hit::Back } else { Hit::Forward };
             }
             if f.view_seg.contains(x, y) {
-                return if x < f.view_seg.x + f.view_seg.w / 2.0 { Hit::ViewIcons } else { Hit::ViewList };
+                let seg = ((x - f.view_seg.x) / (f.view_seg.w / 3.0)) as usize;
+                return [Hit::ViewIcons, Hit::ViewList, Hit::ViewColumns][seg.min(2)];
             }
             if f.preview_button.contains(x, y) {
                 return Hit::Preview;
@@ -1034,6 +1064,9 @@ impl Browser {
             return Hit::None;
         }
         if f.content.contains(x, y) {
+            if self.view == View::Columns {
+                return self.column_hit(x, y);
+            }
             if let Some(t) = self.scrollbar()
                 && x >= t.x - 4.0 * s
             {
@@ -1046,7 +1079,7 @@ impl Browser {
                     let g = Grid::new(f.content.w, s);
                     g.hit(cx, cy, n, |i| self.label_size(i, &g, text))
                 }
-                View::List => layout::row_at(cy, n, s),
+                View::List | View::Columns => layout::row_at(cy, n, s),
             };
             return hit.map(Hit::Item).unwrap_or(Hit::Blank);
         }
@@ -1144,7 +1177,7 @@ impl Browser {
         if h != self.hover {
             // Moving across rows is not a visual change; the interaction
             // model still receives the exact hit for selection and dragging.
-            let paints = |hit| matches!(hit, Hit::Back | Hit::Forward | Hit::ViewIcons | Hit::ViewList | Hit::Preview
+            let paints = |hit| matches!(hit, Hit::Back | Hit::Forward | Hit::ViewIcons | Hit::ViewList | Hit::ViewColumns | Hit::Preview
                 | Hit::NewFolder | Hit::Place(..) | Hit::Eject(..) | Hit::Crumb(_) | Hit::Scrollbar);
             self.dirty |= paints(h) || paints(self.hover);
             self.hover = h;
@@ -1208,6 +1241,8 @@ impl Browser {
         let n = self.list.len();
         let inside: Vec<usize> = match self.view {
             View::Icons => Grid::new(f.content.w, self.scale).in_band(&band, n),
+            // Columns start no band.
+            View::Columns => return,
             View::List => {
                 let cols = Columns::new(f.content.w, self.scale);
                 let name = cols.cols[0];
@@ -1281,6 +1316,11 @@ impl Browser {
                 if double {
                     if !self.list.is_selected(pos) {
                         self.list.select_only(pos);
+                        // The first click may have shifted the columns: open
+                        // only what it selected.
+                        if self.view == View::Columns {
+                            return out;
+                        }
                     }
                     out.extend(self.open_selection(mods.ctrl));
                     self.press = None;
@@ -1305,7 +1345,7 @@ impl Browser {
                 if !(mods.ctrl || mods.shift) {
                     self.list.select_none();
                 }
-                if double {
+                if double || self.view == View::Columns {
                     return out;
                 }
                 self.press = Some(Press::Band { x0: cx, y0: cy, x1: cx, y1: cy, base });
@@ -1333,6 +1373,7 @@ impl Browser {
                     self.press = Some(Press::Text { rename: false });
                 }
             }
+            Hit::Column { col, row } => out.extend(self.focus_column(col, row, x, y)),
             Hit::Caption | Hit::None => {}
             other => self.press = Some(Press::Button(other)),
         }
@@ -1370,6 +1411,7 @@ impl Browser {
             Hit::Forward => self.forward(),
             Hit::ViewIcons => self.set_view(View::Icons),
             Hit::ViewList => self.set_view(View::List),
+            Hit::ViewColumns => self.set_view(View::Columns),
             Hit::Preview => self.toggle_preview(),
             Hit::NewFolder => self.new_folder(),
             Hit::SearchClear => {
@@ -1418,6 +1460,13 @@ impl Browser {
                 self.menu_target = self.list.entry(pos).map(|e| e.name.clone());
                 out.push(Action::ContextMenu { paths: self.selected_paths(), x, y });
             }
+            Hit::Column { col, row } => {
+                out.extend(self.focus_column(col, row, x, y));
+                self.press = None;
+                let paths = self.selected_paths();
+                self.menu_target = self.list.selected_entries().next().map(|e| e.name.clone());
+                out.push(Action::ContextMenu { paths, x, y });
+            }
             Hit::Blank => {
                 self.list.select_none();
                 out.push(Action::ContextMenu { paths: Vec::new(), x, y });
@@ -1442,7 +1491,8 @@ impl Browser {
                 let g = Grid::new(f.content.w, s);
                 cy > g.tile(pos).bottom() && g.hit(cx, cy, self.list.len(), |i| self.label_size(i, &g, text)) == Some(pos)
             }
-            View::List => {
+            View::List | View::Columns => {
+                let cx = x - self.list_rect().x;
                 let x0 = layout::ROW_INSET * s + (layout::COL_PAD + layout::LIST_ICON + 6.0) * s;
                 let w = self.list.entry(pos).map(|e| text.measure(&e.name, layout::ROW_FONT * s, Weight::Regular)).unwrap_or(0.0);
                 cx >= x0 && cx <= x0 + w
@@ -1473,11 +1523,17 @@ impl Browser {
         let s = self.scale;
         let sy = self.scroll_y();
         match self.view {
-            View::List => {
-                let x = f.content.x + layout::ROW_INSET * s + (layout::COL_PAD + layout::LIST_ICON + 3.0) * s;
+            View::List | View::Columns => {
+                let area = self.list_rect();
+                let x = area.x + layout::ROW_INSET * s + (layout::COL_PAD + layout::LIST_ICON + 3.0) * s;
                 let y = f.content.y + layout::row_y(pos, s) - sy;
-                let cols = Columns::new(f.content.w, s);
-                let max = cols.cols[0].1 + cols.cols[0].2 - (x - f.content.x) - 4.0 * s;
+                let name_end = if self.view == View::Columns {
+                    area.w - layout::ROW_INSET * s
+                } else {
+                    let cols = Columns::new(f.content.w, s);
+                    cols.cols[0].1 + cols.cols[0].2
+                };
+                let max = name_end - (x - area.x) - 4.0 * s;
                 let w = (width(&r.field.text()) + 12.0 * s).clamp(60.0 * s, max.max(60.0 * s));
                 Some(Rect::new(x, y + 1.0 * s, w, layout::ROW_H * s - 2.0 * s))
             }
@@ -1496,7 +1552,7 @@ impl Browser {
     }
 
     fn rename_font(&self) -> f32 {
-        let pt = if self.view == View::List { layout::ROW_FONT } else { layout::LABEL_FONT };
+        let pt = if self.view == View::Icons { layout::LABEL_FONT } else { layout::ROW_FONT };
         pt * self.scale
     }
 
@@ -1706,6 +1762,8 @@ impl Browser {
             vk::UP if ctrl_only => self.up(),
             vk::DOWN if ctrl_only => self.open_selection(false),
             vk::BACK if !mods.alt => self.back(),
+            vk::LEFT if self.view == View::Columns && !mods.alt && !mods.ctrl => self.up(),
+            vk::RIGHT if self.view == View::Columns && !mods.alt && !mods.ctrl => self.column_right(),
             vk::RETURN if mods.alt => return None,
             vk::RETURN => self.open_selection(mods.ctrl),
             vk::F2 => {
@@ -1745,6 +1803,7 @@ impl Browser {
             }
             vk::KEY_1 if ctrl_only => self.set_view(View::Icons),
             vk::KEY_2 if ctrl_only => self.set_view(View::List),
+            vk::KEY_3 if ctrl_only => self.set_view(View::Columns),
             vk::OEM_PERIOD if ctrl_only && mods.shift => self.toggle_hidden(),
             vk::ESCAPE => {
                 self.list.select_none();
@@ -1767,11 +1826,11 @@ impl Browser {
             return if matches!(key, vk::END | vk::UP | vk::LEFT) { n - 1 } else { 0 };
         };
         let page_rows = match self.view {
-            View::List => ((f.content.h / (layout::ROW_H * self.scale)) as usize).saturating_sub(1).max(1),
+            View::List | View::Columns => ((f.content.h / (layout::ROW_H * self.scale)) as usize).saturating_sub(1).max(1),
             View::Icons => ((f.content.h / (layout::CELL_H * self.scale)) as usize).max(1),
         };
         match self.view {
-            View::List => match key {
+            View::List | View::Columns => match key {
                 vk::HOME => 0,
                 vk::END => n - 1,
                 vk::UP => c.saturating_sub(1),
@@ -1837,6 +1896,10 @@ impl Browser {
     /// `x, y`: returns the folder a drop would go into.
     pub fn drag_over(&mut self, x: f32, y: f32, text: &Text) -> Option<String> {
         let (target, path) = match self.hit(x, y, text) {
+            Hit::Column { col, row } => (None, self.column_target(col, row).map(|(folder, item)| match item {
+                Some((name, true)) => model::join(&folder, &name),
+                _ => folder,
+            })),
             Hit::Item(pos) if self.list.entry(pos).is_some_and(|e| e.dir) => {
                 (Some(Some(pos)), self.list.entry(pos).map(|e| self.path_of(e)))
             }
@@ -1865,18 +1928,22 @@ impl Browser {
     /// The icon cache key of an entry at the current view size, and whether
     /// it wants a thumbnail. Folders use our own art (None).
     pub fn icon_key(&self, e: &Entry) -> Option<(String, u32, bool)> {
+        self.icon_key_in(&self.path, e)
+    }
+
+    pub(super) fn icon_key_in(&self, dir: &str, e: &Entry) -> Option<(String, u32, bool)> {
         if e.dir {
             return None;
         }
         let px = match self.view {
             View::Icons => layout::ICON,
-            View::List => layout::LIST_ICON,
+            View::List | View::Columns => layout::LIST_ICON,
         } * self.scale;
         let sizes: &[u32] = if self.view == View::Icons { &[48, 64, 96, 128, 256] } else { &[16, 20, 24, 32, 48] };
         let size = sizes.iter().copied().find(|&s| s as f32 >= px).unwrap_or(*sizes.last().unwrap_or(&256));
         let ext = e.ext.as_str();
         // Size and time in the key: a rewritten file gets a new picture.
-        let own = || format!("{}:{}:{}", e.modified, e.size, model::join(&self.path, &e.lower));
+        let own = || format!("{}:{}:{}", e.modified, e.size, model::join(dir, &e.lower));
         if self.view == View::Icons && THUMBS.contains(&ext) {
             let key = format!("t{size}:{}", own());
             if !matches!(self.icons.get(&key), Some(IconSlot::Missing)) {
@@ -1950,10 +2017,15 @@ impl Browser {
         let n = self.list.len();
         let range = match self.view {
             View::Icons => Grid::new(f.content.w, self.scale).range(sy, sy + f.content.h, n),
-            View::List => layout::row_range(sy, sy + f.content.h, n, self.scale),
+            View::List | View::Columns => layout::row_range(sy, sy + f.content.h, n, self.scale),
         };
         let look = self.quick_look || self.look_phase > 0.0;
-        (range, f.preview.w > 0.0 || self.motion.inspector(false) > 0.0 || look, look)
+        let pane = if self.view == View::Columns {
+            self.child_column() == columns::Child::Preview
+        } else {
+            f.preview.w > 0.0 || self.motion.inspector(false) > 0.0
+        };
+        (range, pane || look, look)
     }
 
     /// Icons the visible items need that nobody has asked for yet; they are
@@ -1970,13 +2042,14 @@ impl Browser {
             self.icons.remove(&previous);
             self.preview_fallback = None;
         }
-        let wanted: Vec<(String, IconRequest)> = range
+        let mut wanted: Vec<(String, IconRequest)> = range
             .filter_map(|pos| {
                 let e = self.list.entry(pos)?;
                 let (key, size, thumbnail) = self.icon_key(e)?;
                 Some((key.clone(), IconRequest { key, path: self.path_of(e), size, thumbnail }))
             })
             .collect();
+        wanted.extend(self.column_icons());
         self.visible_keys = wanted.iter().map(|w| w.0.clone()).collect();
         for (key, request) in wanted {
             if !self.icons.contains_key(&key) {

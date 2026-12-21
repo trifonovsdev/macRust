@@ -32,7 +32,7 @@ impl Default for Motion {
 
 impl Motion {
     pub fn layout(&mut self, old: View, new: View, animated: bool) {
-        let to = |v| f32::from(v == View::List);
+        let to = position;
         if animated {
             if self.segment.settled() {
                 self.segment.snap(to(old));
@@ -45,7 +45,7 @@ impl Motion {
     }
 
     pub fn segment(&self, view: View) -> f32 {
-        if self.segment.settled() { f32::from(view == View::List) } else { self.segment.value.clamp(0.0, 1.0) }
+        if self.segment.settled() { position(view) } else { self.segment.value.clamp(0.0, 2.0) }
     }
 
     pub fn navigate(&mut self, from: Option<f32>, to: Option<f32>, animated: bool) {
@@ -130,6 +130,15 @@ impl Motion {
         self.media.finish();
         self.contents.finish();
         self.reveal_next_listing = false;
+    }
+}
+
+/// The view's place in the toolbar's segmented control.
+fn position(v: View) -> f32 {
+    match v {
+        View::Icons => 0.0,
+        View::List => 1.0,
+        View::Columns => 2.0,
     }
 }
 
