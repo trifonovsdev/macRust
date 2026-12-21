@@ -84,6 +84,8 @@ pub const WM_APP_WIFI: u32 = WM_APP + 15;
 mod panels;
 #[path = "report.rs"]
 mod report;
+#[path = "switcher.rs"]
+mod switcher;
 
 /// Render time of one surface, for the diagnostic report.
 #[derive(Default)]
@@ -274,6 +276,7 @@ pub struct App {
     /// "SHELLHOOK": shell hook notices (HSHELL_GETMINRECT) to the menu bar window.
     shell_msg: u32,
     stats: std::collections::BTreeMap<&'static str, Stat>,
+    sw: switcher::State,
 }
 
 fn win_events_install() {
@@ -593,6 +596,7 @@ impl App {
             genie_glass: false,
             shell_msg: 0,
             stats: std::collections::BTreeMap::new(),
+            sw: Default::default(),
         };
 
         if app.settings.hide_taskbar {
@@ -611,6 +615,7 @@ impl App {
         app.refresh_foreground();
         win_events_install();
         app.genie_hooks_install();
+        app.switcher_start();
         unsafe {
             if RegisterHotKey(Some(app.bar_s.hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_err() {
                 log("Alt+Space is taken by another program; open search from the menu bar");
@@ -692,6 +697,7 @@ impl App {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DeregisterShellHookWindow(self.bar_s.hwnd);
             }
         }
+        self.switcher_stop();
         // Apps fall back to Explorer's tray, which got every icon forwarded.
         self.x.tray = None;
         self.unhook_menu();
@@ -795,6 +801,7 @@ impl App {
         let live: HashSet<isize> = self.running.iter().flat_map(|a| a.windows.iter().map(|w| w.0 as isize)).collect();
         self.genie.forget_except(&live);
         self.rebuild_dock();
+        self.switcher_windows_changed();
     }
 
     fn rebuild_dock(&mut self) {
@@ -939,6 +946,7 @@ impl App {
             let (exe, aumid) = tracker::identify(root);
             self.fg_name = exe.map(|e| tracker::app_name(&mut self.names, &e, aumid.as_deref())).unwrap_or_default();
         }
+        self.switcher_foreground();
         self.refresh_status();
     }
 
@@ -2065,6 +2073,7 @@ impl App {
             || self.spot.animating()
             || self.menu.as_ref().is_some_and(|m| m.animating())
             || self.x.animating()
+            || self.switcher_animating()
     }
 
     pub fn frame(&mut self) {
@@ -2094,6 +2103,7 @@ impl App {
             self.menu_s.dirty = true;
         }
         self.extras_update(dt);
+        self.switcher_frame(dt);
         if self.genie.animating() {
             let t = Instant::now();
             self.genie.step((self.screen.w, self.screen.h), self.x.capture.as_mut());
@@ -2194,6 +2204,7 @@ impl App {
             return;
         }
         self.fullscreen = on;
+        self.switcher_fullscreen(on);
         if on {
             self.close_menu(false);
             self.bar_s.hide();
@@ -2282,6 +2293,9 @@ impl App {
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR => return Some(LRESULT(0)),
                 _ => {}
             }
+        }
+        if self.switcher_msg(hwnd, msg, wp, lp) {
+            return Some(LRESULT(0));
         }
         if self.x.owns(hwnd) && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
             let (x, y) = lparam_point(lp);

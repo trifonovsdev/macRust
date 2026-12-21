@@ -58,6 +58,8 @@ pub struct Settings {
     /// Folders open in macRust's own file manager; false hands them to
     /// Windows Explorer.
     pub file_manager: bool,
+    /// Alt+Tab opens the macOS-style app switcher instead of Windows'.
+    pub app_switcher: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             window_opening: true,
             minimize_effect: "scale".into(),
             file_manager: true,
+            app_switcher: true,
         }
     }
 }
@@ -138,6 +141,7 @@ pub fn load_settings() -> Settings {
             "window_opening" => s.window_opening = b,
             "minimize_effect" if matches!(v, "scale" | "genie") => s.minimize_effect = v.to_string(),
             "file_manager" => s.file_manager = v != "explorer",
+            "app_switcher" => s.app_switcher = b,
             _ => {}
         }
     }
@@ -156,14 +160,15 @@ pub fn load_settings() -> Settings {
         s.minimize_effect = "scale".into();
     }
     // Version 3 added `auto_update`, version 4 `animate_opening`, version 7
-    // `file_manager`; older files get them with their defaults.
+    // `file_manager`, version 8 `app_switcher`; older files get them with their
+    // defaults.
     if version < SETTINGS_VERSION {
         save_settings(&s);
     }
     s
 }
 
-const SETTINGS_VERSION: u32 = 7;
+const SETTINGS_VERSION: u32 = 8;
 
 pub fn save_settings(s: &Settings) {
     let text = format!(
@@ -172,9 +177,11 @@ pub fn save_settings(s: &Settings) {
          # auto | light | dark\nappearance = {}\ntray_icons = {}\nbanners = {}\nauto_update = {}\n\
          # one brief launch hop; animate Finder's own windows\nanimate_opening = {}\nwindow_opening = {}\n\
          # legacy minimize_effect token; Dock uses adaptive per-window motion\nminimize_effect = {}\n\
-         # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n",
+         # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n\
+         # macOS-style Alt+Tab (app switcher)\napp_switcher = {}\n",
         SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
-        s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" }
+        s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" },
+        s.app_switcher
     );
     let _ = std::fs::write(settings_path(), text);
 }
