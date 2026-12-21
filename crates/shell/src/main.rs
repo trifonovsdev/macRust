@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod apps_logic;
 mod files_logic;
 #[cfg(any(windows, test))]
 mod hotcorners_logic;
