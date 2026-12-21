@@ -42,6 +42,8 @@ pub struct Settings {
     pub magnify: bool,
     pub hide_taskbar: bool,
     pub reserve_dock: bool,
+    /// The Dock stays off screen until the pointer rests at the bottom edge.
+    pub dock_autohide: bool,
     /// "auto", "light" or "dark".
     pub appearance: String,
     /// Host the notification area so tray icons appear in the menu bar.
@@ -69,6 +71,7 @@ impl Default for Settings {
             magnify: true,
             hide_taskbar: true,
             reserve_dock: true,
+            dock_autohide: false,
             appearance: "auto".into(),
             tray_icons: true,
             banners: true,
@@ -130,6 +133,7 @@ pub fn load_settings() -> Settings {
             "version" => version = v.parse().unwrap_or(1),
             "hide_taskbar" => s.hide_taskbar = b,
             "reserve_dock_space" => s.reserve_dock = b,
+            "dock_autohide" => s.dock_autohide = b,
             "appearance" => s.appearance = v.to_string(),
             "tray_icons" => s.tray_icons = b,
             "banners" => s.banners = b,
@@ -168,15 +172,27 @@ const SETTINGS_VERSION: u32 = 7;
 pub fn save_settings(s: &Settings) {
     let text = format!(
         "# macRust settings. Restart macRust after editing.\nversion = {}\n\
-         icon_size = {}\nmagnified_size = {}\nmagnification = {}\nhide_taskbar = {}\nreserve_dock_space = {}\n\
+         icon_size = {}\nmagnified_size = {}\nmagnification = {}\nhide_taskbar = {}\nreserve_dock_space = {}\ndock_autohide = {}\n\
          # auto | light | dark\nappearance = {}\ntray_icons = {}\nbanners = {}\nauto_update = {}\n\
          # one brief launch hop; animate Finder's own windows\nanimate_opening = {}\nwindow_opening = {}\n\
          # legacy minimize_effect token; Dock uses adaptive per-window motion\nminimize_effect = {}\n\
          # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n",
-        SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
+        SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.dock_autohide, s.appearance, s.tray_icons, s.banners,
         s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" }
     );
     let _ = std::fs::write(settings_path(), text);
+}
+
+/// Persists one switch, leaving the rest of the user's file as it is.
+pub fn set_setting(key: &str, value: bool) {
+    let path = settings_path();
+    let text = match read_text(&path) {
+        Some(Ok(t)) => t,
+        None => String::new(),
+        // Unreadable for now: never overwrite it.
+        Some(Err(())) => return,
+    };
+    let _ = std::fs::write(path, crate::settings_logic::set_key(&text, key, if value { "true" } else { "false" }));
 }
 
 /// `None` when the file does not exist yet (first run).

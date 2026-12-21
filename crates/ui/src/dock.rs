@@ -440,6 +440,11 @@ impl Dock {
         WinRect { x: x.round() as i32, y: self.screen_h as i32 - h, w: w.round() as i32, h }
     }
 
+    /// The pointer is over the Dock window.
+    pub fn pointer_inside(&self) -> bool {
+        self.mouse.is_some()
+    }
+
     /// A pointer here (screen px) keeps an auto-hidden Dock up.
     pub fn holds(&self, x: f32, y: f32) -> bool {
         let (bx, top, w) = self.rest_bar();
