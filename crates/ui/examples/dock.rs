@@ -1,0 +1,155 @@
+//! The Dock's interactions over a desktop: dragging icons, the auto-hide slide
+//! and files over an item, as PNGs in both appearances at 1x and 2x.
+//!
+//! cargo run -p macrust-ui --example dock -- out/
+
+use std::rc::Rc;
+
+use macrust_ui::dock::{Dock, DockConfig, DockEntry, Fallback, Section};
+use macrust_ui::gfx::{self, Image, rgba};
+use macrust_ui::strings::Strings;
+use macrust_ui::text::Text;
+use macrust_ui::theme::Theme;
+use macrust_ui::tiny_skia::{Pixmap, PixmapPaint, Transform};
+use macrust_ui::wallpaper::{self, Vibrancy};
+use macrust_ui::Ctx;
+
+const W: f32 = 900.0;
+const H: f32 = 420.0;
+
+fn icon(hue: usize) -> Rc<Image> {
+    const COLORS: [(u8, u8, u8); 6] =
+        [(60, 150, 250), (30, 180, 140), (240, 80, 110), (245, 180, 40), (90, 90, 100), (150, 100, 230)];
+    let (r, g, b) = COLORS[hue % COLORS.len()];
+    let mut pm = Pixmap::new(256, 256).unwrap();
+    let path = gfx::squircle(26.0, 26.0, 204.0, 204.0, 46.0).unwrap();
+    gfx::fill(&mut pm, &path, rgba(r, g, b, 1.0));
+    if let Some(c) = gfx::circle(128.0, 128.0, 40.0 + 6.0 * (hue % 3) as f32) {
+        gfx::stroke(&mut pm, &c, rgba(255, 255, 255, 0.95), 16.0);
+    }
+    Rc::new(Image::with_shadow(pm))
+}
+
+fn entries() -> Vec<DockEntry> {
+    let names = ["Проводник", "Браузер", "Почта", "Музыка", "Заметки", "Терминал"];
+    let mut out: Vec<DockEntry> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| DockEntry {
+            key: format!("app{i}"),
+            label: (*n).into(),
+            icon: Some(icon(i)),
+            running: i == 1 || i >= 4,
+            section: Section::Apps,
+            fallback: Fallback::App,
+            pinned: i < 4,
+        })
+        .collect();
+    for (key, label, fallback) in [("dl", "Загрузки", Fallback::Folder), ("trash", "Корзина", Fallback::Trash)] {
+        out.push(DockEntry {
+            key: key.into(),
+            label: label.into(),
+            icon: None,
+            running: false,
+            section: Section::Stacks,
+            fallback,
+            pinned: true,
+        });
+    }
+    out
+}
+
+struct Scene {
+    ctx: Ctx,
+    wall: Pixmap,
+    scale: f32,
+}
+
+impl Scene {
+    fn new(dark: bool, scale: f32) -> Self {
+        let (w, h) = ((W * scale) as u32, (H * scale) as u32);
+        let wall = wallpaper::procedural(w, h, dark);
+        let mut ctx = Ctx::new(Text::bundled(), Theme { dark }, &Strings::RU);
+        ctx.vibrancy = Some(Vibrancy::new(&wall));
+        Self { ctx, wall, scale }
+    }
+
+    fn dock(&self) -> Dock {
+        let mut d = Dock::new(DockConfig { magnify: true, ..DockConfig::default() });
+        d.set_screen(W * self.scale, H * self.scale, self.scale);
+        d.set_entries(entries());
+        d
+    }
+
+    /// Window point at the middle of `key`'s icon.
+    fn mid(&self, d: &Dock, key: &str) -> (f32, f32) {
+        let wr = d.window_rect();
+        let (x, y, w, h) = d.icon_rect(key).unwrap();
+        (x + w / 2.0 - wr.x as f32, y + h / 2.0 - wr.y as f32)
+    }
+
+    fn shot(&self, d: &Dock) -> Pixmap {
+        let mut screen = self.wall.clone();
+        let paint = PixmapPaint::default();
+        let wr = d.window_rect();
+        let mut pm = Pixmap::new(wr.w as u32, wr.h as u32).unwrap();
+        d.draw(&mut pm, &self.ctx);
+        screen.draw_pixmap(wr.x, wr.y, pm.as_ref(), &paint, Transform::identity(), None);
+        if let Some(r) = d.ghost_rect() {
+            let mut pm = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+            d.draw_ghost(&mut pm, &self.ctx);
+            screen.draw_pixmap(r.x, r.y, pm.as_ref(), &paint, Transform::identity(), None);
+        }
+        screen
+    }
+}
+
+fn run(d: &mut Dock, seconds: f32) {
+    for _ in 0..(seconds * 120.0).round() as usize {
+        d.update(1.0 / 120.0);
+    }
+}
+
+fn main() {
+    let out = std::env::args().nth(1).unwrap_or_else(|| "out".into());
+    std::fs::create_dir_all(&out).unwrap();
+    for (dark, scale) in [(true, 1.0), (false, 1.0), (true, 2.0), (false, 2.0)] {
+        let sc = Scene::new(dark, scale);
+        let tag = format!("{}-{}x", if dark { "dark" } else { "light" }, scale as u32);
+        let save = |name: &str, d: &Dock| sc.shot(d).save_png(format!("{out}/dock-{name}-{tag}.png")).unwrap();
+        let pick = |key: &str| {
+            let mut d = sc.dock();
+            let (x, y) = sc.mid(&d, key);
+            d.mouse_down(x, y);
+            d.mouse_move(x + 8.0 * scale, y);
+            d
+        };
+
+        // Carried among the others.
+        let mut d = pick("app0");
+        let (x, y) = sc.mid(&sc.dock(), "app2");
+        d.mouse_move(x, y - 30.0 * scale);
+        run(&mut d, 0.6);
+        save("drag", &d);
+        d.mouse_up(x, y - 30.0 * scale);
+        run(&mut d, 0.12);
+        save("drop", &d);
+
+        // Far enough above to be removed.
+        let mut d = pick("app2");
+        let (x, y) = sc.mid(&sc.dock(), "app2");
+        d.mouse_move(x + 40.0 * scale, y - 170.0 * scale);
+        run(&mut d, 0.6);
+        save("remove", &d);
+
+        let mut d = sc.dock();
+        d.set_shown(false, true);
+        run(&mut d, 0.1);
+        save("hiding", &d);
+
+        let mut d = sc.dock();
+        d.set_drop_target(Some("trash"));
+        run(&mut d, 0.3);
+        save("files-over", &d);
+    }
+}

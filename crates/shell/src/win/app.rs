@@ -80,6 +80,8 @@ pub const WM_APP_UPDATE: u32 = WM_APP + 14;
 pub const WM_APP_WIFI: u32 = WM_APP + 15;
 // WM_APP + 17 and + 18 are minbutton::WM_APP_PRESS / WM_APP_RELEASE, + 19 is scale::WM_APP_SCALE.
 
+#[path = "dock_ext.rs"]
+mod dock_ext;
 #[path = "panels.rs"]
 mod panels;
 #[path = "report.rs"]
@@ -264,6 +266,8 @@ pub struct App {
     own_pid: u32,
     /// Tray, Control Center, Notification Center, banners (panels.rs).
     x: panels::Extras,
+    /// Drag, auto-hide, the Downloads stack and file drops (dock_ext.rs).
+    ext: dock_ext::DockExt,
     /// Minimize into and restore out of Dock icons: the Scale effect
     /// (scale.rs) or the Genie (genie.rs), by `minimize_effect`.
     use_scale: bool,
@@ -587,6 +591,7 @@ impl App {
             taskbar_msg,
             own_pid: unsafe { GetCurrentProcessId() },
             x: extras,
+            ext: dock_ext::DockExt::new(),
             use_scale,
             scale,
             genie,
@@ -826,6 +831,7 @@ impl App {
                 running: idx.is_some() || ling.is_some() || in_tray,
                 section: Section::Apps,
                 fallback: Fallback::App,
+                pinned: true,
             });
             targets.insert(
                 key,
@@ -857,6 +863,7 @@ impl App {
                 running: true,
                 section: Section::Apps,
                 fallback: Fallback::App,
+                pinned: false,
             });
             targets.insert(
                 a.key.clone(),
@@ -881,6 +888,7 @@ impl App {
                 running: false,
                 section: Section::Stacks,
                 fallback: Fallback::Folder,
+                pinned: true,
             });
             targets.insert(
                 KEY_DOWNLOADS.into(),
@@ -901,6 +909,7 @@ impl App {
             running: false,
             section: Section::Stacks,
             fallback: Fallback::Trash,
+            pinned: true,
         });
         targets.insert(
             KEY_TRASH.into(),
@@ -2035,8 +2044,12 @@ impl App {
             trace(format!("dock: {}", match &e {
                 DockEvent::Click(k) => format!("click {}", report::file_name(k)),
                 DockEvent::Menu { key, .. } => format!("menu {}", report::file_name(key)),
+                DockEvent::SeparatorMenu { .. } => "separator menu".into(),
+                DockEvent::Pins(keys) => format!("drag: {} pinned", keys.len()),
             }));
             match e {
+                DockEvent::Pins(keys) => self.dock_pins(&keys),
+                DockEvent::SeparatorMenu { .. } => {}
                 DockEvent::Click(key) => {
                     self.close_menu(true);
                     self.dock_click(&key);
@@ -2134,6 +2147,7 @@ impl App {
             self.bar_s.present();
             self.stat("menu bar", t);
         }
+        self.dock_ext_render();
         let dock_rect = if self.fullscreen { self.media_dock_rect } else { Some(self.dock.window_rect()) };
         if let Some(rect) = dock_rect
             && self.dock_s.dirty
@@ -2288,6 +2302,9 @@ impl App {
             if self.panel_mouse(hwnd, msg, x, y).is_some() {
                 return Some(LRESULT(0));
             }
+        }
+        if let Some(r) = self.dock_ext_message(hwnd, msg, wp, lp) {
+            return Some(r);
         }
         if msg == self.shell_msg && self.shell_msg != 0 {
             const HSHELL_GETMINRECT: usize = 5;
