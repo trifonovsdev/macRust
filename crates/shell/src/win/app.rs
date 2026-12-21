@@ -90,6 +90,12 @@ mod volume;
 mod panels;
 #[path = "report.rs"]
 mod report;
+#[path = "hotcorners.rs"]
+mod hotcorners;
+#[path = "mission.rs"]
+mod mission;
+#[path = "switcher.rs"]
+mod switcher;
 
 /// Render time of one surface, for the diagnostic report.
 #[derive(Default)]
@@ -142,6 +148,8 @@ const T_MINIMIZE: u32 = 40;
 const T_ZOOM: u32 = 41;
 const T_CENTER: u32 = 44;
 const T_BRING_ALL: u32 = 45;
+const T_MISSION: u32 = 46;
+const T_APP_WINDOWS: u32 = 47;
 const T_DOCK_OPEN: u32 = 50;
 const T_DOCK_NEW: u32 = 51;
 const T_DOCK_PIN: u32 = 52;
@@ -287,6 +295,9 @@ pub struct App {
     /// "SHELLHOOK": shell hook notices (HSHELL_GETMINRECT) to the menu bar window.
     shell_msg: u32,
     stats: std::collections::BTreeMap<&'static str, Stat>,
+    sw: switcher::State,
+    mc: mission::State,
+    hc: hotcorners::State,
 }
 
 fn win_events_install() {
@@ -610,6 +621,9 @@ impl App {
             genie_glass: false,
             shell_msg: 0,
             stats: std::collections::BTreeMap::new(),
+            sw: Default::default(),
+            mc: Default::default(),
+            hc: Default::default(),
         };
 
         if app.settings.hide_taskbar {
@@ -628,6 +642,8 @@ impl App {
         app.refresh_foreground();
         win_events_install();
         app.genie_hooks_install();
+        app.switcher_start();
+        app.mission_hotkeys(true);
         unsafe {
             if RegisterHotKey(Some(app.bar_s.hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_err() {
                 log("Alt+Space is taken by another program; open search from the menu bar");
@@ -649,7 +665,9 @@ impl App {
 
     /// Screen size, scale, wallpaper material and app-bar reservations.
     fn configure(&mut self, reload_wallpaper: bool) {
+        self.mission_invalidate();
         self.screen = system::primary_screen();
+        self.corners_sync();
         let (w, h, s) = (self.screen.w as f32, self.screen.h as f32, self.screen.scale);
         self.bar.set_screen(w, s, &self.ctx);
         self.dock.set_screen(w, h, s);
@@ -725,6 +743,9 @@ impl App {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DeregisterShellHookWindow(self.bar_s.hwnd);
             }
         }
+        self.switcher_stop();
+        self.mission_abort();
+        self.mission_hotkeys(false);
         // Apps fall back to Explorer's tray, which got every icon forwarded.
         self.x.tray = None;
         self.unhook_menu();
@@ -826,6 +847,8 @@ impl App {
         let live: HashSet<isize> = self.running.iter().flat_map(|a| a.windows.iter().map(|w| w.0 as isize)).collect();
         self.genie.forget_except(&live);
         self.rebuild_dock();
+        self.switcher_windows_changed();
+        self.mission_windows_changed();
     }
 
     fn rebuild_dock(&mut self) {
@@ -971,6 +994,9 @@ impl App {
             self.fg_name = exe.map(|e| tracker::app_name(&mut self.names, &e, aumid.as_deref())).unwrap_or_default();
         }
         self.foreground_menus();
+        self.switcher_foreground();
+        self.mission_foreground();
+        self.corners_raise();
         self.refresh_status();
     }
 
@@ -1599,6 +1625,11 @@ impl App {
                     self.tile_menu(has_fg),
                     MenuEntry::sep(),
                     MenuEntry::item(s.bring_all, T_BRING_ALL).enabled(has_fg),
+                    MenuEntry::sep(),
+                    MenuEntry::item("Mission Control", T_MISSION).shortcut(if self.settings.mission_keys { "Ctrl+↑" } else { "" }),
+                    MenuEntry::item(s.app_windows, T_APP_WINDOWS)
+                        .enabled(has_fg)
+                        .shortcut(if self.settings.mission_keys { "Ctrl+↓" } else { "" }),
                 ];
                 self.menu_windows = self.fg_app().map(|a| a.windows.clone()).unwrap_or_default();
                 if !self.menu_windows.is_empty() {
@@ -1746,6 +1777,8 @@ impl App {
                     }
                 }
             }
+            T_MISSION => self.open_mission_control(),
+            T_APP_WINDOWS => self.open_app_windows(),
             T_BRING_ALL => {
                 for &w in fg_windows.iter().rev() {
                     winops::raise(w);
@@ -1821,6 +1854,8 @@ impl App {
     // Search
 
     fn show_search(&mut self) {
+        // Typing is held back under Mission Control.
+        self.mission_abort();
         self.close_menu(false);
         self.spot.set_reduce_motion(!system::animation_effects_enabled());
         let resuming = self.spot.shown();
@@ -2127,6 +2162,8 @@ impl App {
             || self.x.animating()
             || self.m.animating()
             || self.v.animating()
+            || self.switcher_animating()
+            || self.mission_animating()
     }
 
     pub fn frame(&mut self) {
@@ -2158,6 +2195,8 @@ impl App {
         self.subs_update(dt);
         self.hud_update(dt);
         self.extras_update(dt);
+        self.switcher_frame(dt);
+        self.mission_frame(dt);
         if self.genie.animating() {
             let t = Instant::now();
             self.genie.step((self.screen.w, self.screen.h), self.x.capture.as_mut());
@@ -2260,6 +2299,9 @@ impl App {
             return;
         }
         self.fullscreen = on;
+        self.switcher_fullscreen(on);
+        self.mission_fullscreen(on);
+        self.corners_fullscreen(on);
         if on {
             self.close_menu(false);
             self.bar_s.hide();
@@ -2348,6 +2390,9 @@ impl App {
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR => return Some(LRESULT(0)),
                 _ => {}
             }
+        }
+        if self.switcher_msg(hwnd, msg, wp, lp) || self.mission_msg(msg, wp, lp) || self.corners_msg(hwnd, msg, wp, lp) {
+            return Some(LRESULT(0));
         }
         if self.x.owns(hwnd) && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
             let (x, y) = lparam_point(lp);

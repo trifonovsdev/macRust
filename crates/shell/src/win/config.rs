@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use super::util::data_dir;
+use crate::hotcorners_logic::Action;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -60,6 +61,12 @@ pub struct Settings {
     pub file_manager: bool,
     /// The volume keys show macRust's indicator instead of the Windows one.
     pub volume_hud: bool,
+    /// Alt+Tab opens the macOS-style app switcher instead of Windows'.
+    pub app_switcher: bool,
+    /// Ctrl+Up and Ctrl+Down open Mission Control and App Exposé.
+    pub mission_keys: bool,
+    /// Top left, top right, bottom left, bottom right.
+    pub hot_corners: [Action; 4],
 }
 
 impl Default for Settings {
@@ -80,6 +87,9 @@ impl Default for Settings {
             minimize_effect: "scale".into(),
             file_manager: true,
             volume_hud: true,
+            app_switcher: true,
+            mission_keys: true,
+            hot_corners: [Action::None; 4],
         }
     }
 }
@@ -142,6 +152,12 @@ pub fn load_settings() -> Settings {
             "minimize_effect" if matches!(v, "scale" | "genie") => s.minimize_effect = v.to_string(),
             "volume_hud" => s.volume_hud = b,
             "file_manager" => s.file_manager = v != "explorer",
+            "app_switcher" => s.app_switcher = b,
+            "mission_control_keys" => s.mission_keys = b,
+            "hot_corner_tl" | "hot_corner_tr" | "hot_corner_bl" | "hot_corner_br" => {
+                let i = ["tl", "tr", "bl", "br"].iter().position(|c| k.ends_with(c)).unwrap_or(0);
+                s.hot_corners[i] = Action::parse(v).unwrap_or(s.hot_corners[i]);
+            }
             _ => {}
         }
     }
@@ -160,7 +176,8 @@ pub fn load_settings() -> Settings {
         s.minimize_effect = "scale".into();
     }
     // Version 3 added `auto_update`, version 4 `animate_opening`, version 7
-    // `file_manager`, version 8 `volume_hud`; older files get them with their defaults.
+    // `file_manager`, version 8 the volume indicator, the app switcher, Mission
+    // Control keys and hot corners; older files get them with their defaults.
     if version < SETTINGS_VERSION {
         save_settings(&s);
     }
@@ -170,18 +187,33 @@ pub fn load_settings() -> Settings {
 const SETTINGS_VERSION: u32 = 8;
 
 pub fn save_settings(s: &Settings) {
-    let text = format!(
-        "# macRust settings. Restart macRust after editing.\nversion = {}\n\
-         icon_size = {}\nmagnified_size = {}\nmagnification = {}\nhide_taskbar = {}\nreserve_dock_space = {}\n\
-         # auto | light | dark\nappearance = {}\ntray_icons = {}\nbanners = {}\nauto_update = {}\n\
-         # one brief launch hop; animate Finder's own windows\nanimate_opening = {}\nwindow_opening = {}\n\
-         # legacy minimize_effect token; Dock uses adaptive per-window motion\nminimize_effect = {}\n\
-         # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n\
-         # volume keys show macRust's indicator\nvolume_hud = {}\n",
-        SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
-        s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" },
-        s.volume_hud
-    );
+    let mut text = format!("# macRust settings. Restart macRust after editing.\nversion = {SETTINGS_VERSION}\n");
+    let mut put = |note: &str, key: &str, value: &dyn std::fmt::Display| {
+        if !note.is_empty() {
+            text.push_str(&format!("# {note}\n"));
+        }
+        text.push_str(&format!("{key} = {value}\n"));
+    };
+    put("", "icon_size", &s.icon_size);
+    put("", "magnified_size", &s.magnified);
+    put("", "magnification", &s.magnify);
+    put("", "hide_taskbar", &s.hide_taskbar);
+    put("", "reserve_dock_space", &s.reserve_dock);
+    put("auto | light | dark", "appearance", &s.appearance);
+    put("", "tray_icons", &s.tray_icons);
+    put("", "banners", &s.banners);
+    put("", "auto_update", &s.auto_update);
+    put("one brief launch hop", "animate_opening", &s.launch_bounce);
+    put("animate Finder's own windows", "window_opening", &s.window_opening);
+    put("legacy token; Dock uses adaptive per-window motion", "minimize_effect", &s.minimize_effect);
+    put("macrust (our Finder) | explorer (Windows Explorer opens folders)", "file_manager", if s.file_manager { &"macrust" } else { &"explorer" });
+    put("the volume keys show macRust's indicator", "volume_hud", &s.volume_hud);
+    put("macOS-style Alt+Tab (app switcher)", "app_switcher", &s.app_switcher);
+    put("Ctrl+Up: Mission Control, Ctrl+Down: the front app's windows", "mission_control_keys", &s.mission_keys);
+    put("hot corners: none | mission | app_windows | desktop | lock | notifications", "hot_corner_tl", &s.hot_corners[0].name());
+    put("", "hot_corner_tr", &s.hot_corners[1].name());
+    put("", "hot_corner_bl", &s.hot_corners[2].name());
+    put("", "hot_corner_br", &s.hot_corners[3].name());
     let _ = std::fs::write(settings_path(), text);
 }
 
