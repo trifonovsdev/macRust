@@ -682,8 +682,9 @@ impl App {
             match u {
                 Update::Initial(v) => self.x.toasts = v,
                 Update::New(v) => {
+                    let quiet = system::banners_unwelcome();
                     for t in v {
-                        if self.settings.banners && !self.fullscreen && self.x.nc.is_none() && self.x.queue.len() < 3 {
+                        if self.settings.banners && !quiet && !self.fullscreen && self.x.nc.is_none() && self.x.queue.len() < 3 {
                             self.x.queue.push_back(t.clone());
                         }
                         self.x.toasts.insert(0, t);

@@ -65,8 +65,30 @@ impl Ord for Version {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(b),
+            (Some(a), Some(b)) => cmp_pre(a, b),
         })
+    }
+}
+
+/// Semver order of pre-release suffixes: dot-separated parts, numbers by
+/// value (`test.9` < `test.10`) and below words, a longer suffix above its prefix.
+fn cmp_pre(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let o = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => x.cmp(y),
+            },
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
     }
 }
 
@@ -136,9 +158,16 @@ pub struct Release {
     pub sha: Url,
 }
 
-/// The highest non-draft release (pre-releases included) that carries both
-/// assets on allowed URLs. `Ok(None)` when there is none.
-pub fn select_release(json: &str) -> Result<Option<Release>, String> {
+/// Whether a running `current` may move to `next`. Test builds (`0.9.0-test.2`)
+/// go only to people who already run one; GitHub's pre-release flag says
+/// nothing here, every macRust release carries it.
+pub fn on_channel(current: &Version, next: &Version) -> bool {
+    next.pre.is_none() || current.pre.is_some()
+}
+
+/// The highest non-draft release for the channel of `current` that carries
+/// both assets on allowed URLs and is not in `skip`. `Ok(None)` when there is none.
+pub fn select_release(json: &str, current: &Version, skip: &[Version]) -> Result<Option<Release>, String> {
     let root = Json::parse(json)?;
     let Json::Arr(list) = root else { return Err("releases: not an array".into()) };
     let mut best: Option<Release> = None;
@@ -147,7 +176,7 @@ pub fn select_release(json: &str) -> Result<Option<Release>, String> {
             continue;
         }
         let Some(version) = rel.get("tag_name").and_then(Json::as_str).and_then(Version::parse) else { continue };
-        if best.as_ref().is_some_and(|b| b.version >= version) {
+        if best.as_ref().is_some_and(|b| b.version >= version) || !on_channel(current, &version) || skip.contains(&version) {
             continue;
         }
         let Some(Json::Arr(assets)) = rel.get("assets") else { continue };
@@ -164,6 +193,54 @@ pub fn select_release(json: &str) -> Result<Option<Release>, String> {
         }
     }
     Ok(best)
+}
+
+// ---------------------------------------------------------------------------
+// Probation of a freshly installed version
+
+/// Starts without a minute of healthy running before the previous version returns.
+pub const MAX_STARTS: u32 = 3;
+
+/// Written at the swap (`<version> <starts>`), removed once the version proved itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probation {
+    pub version: Version,
+    pub starts: u32,
+}
+
+impl Probation {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut p = text.split_whitespace();
+        Some(Self { version: Version::parse(p.next()?)?, starts: p.next()?.parse().ok()? })
+    }
+}
+
+impl std::fmt::Display for Probation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.version, self.starts)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartAction {
+    /// Nothing pending.
+    Run,
+    /// Run and count this start.
+    Count(Probation),
+    /// Every start so far ended early: bring the previous version back.
+    RollBack,
+    /// The installed file reports another version than its release tag. It
+    /// would be downloaded and installed again after every start.
+    WrongTag,
+}
+
+pub fn at_start(saved: Option<Probation>, current: &Version) -> StartAction {
+    match saved {
+        None => StartAction::Run,
+        Some(p) if p.version != *current => StartAction::WrongTag,
+        Some(p) if p.starts >= MAX_STARTS => StartAction::RollBack,
+        Some(p) => StartAction::Count(Probation { starts: p.starts + 1, ..p }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +463,47 @@ mod tests {
     }
 
     #[test]
+    fn numbered_test_builds_sort_by_number() {
+        assert!(v("0.8.3-test.10") > v("0.8.3-test.9"));
+        assert!(v("0.8.3-test") < v("0.8.3-test.1"));
+        assert!(v("0.8.3-1") < v("0.8.3-test"));
+        assert_eq!(v("0.8.3-test.5").cmp(&v("0.8.3-test.5")), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_builds_reach_only_testers_and_skipped_versions_nobody() {
+        let rel = |tag: &str| {
+            let url = |f: &str| format!("https://github.com/trifonovsdev/macRust/releases/download/{tag}/{f}");
+            format!(
+                r#"{{"tag_name":"{tag}","draft":false,"prerelease":true,"assets":[{{"name":"macrust.exe","browser_download_url":"{}"}},{{"name":"macrust.exe.sha256","browser_download_url":"{}"}}]}}"#,
+                url("macrust.exe"),
+                url("macrust.exe.sha256")
+            )
+        };
+        let json = format!("[{},{},{}]", rel("v0.9.1-test.2"), rel("v0.9.0"), rel("v0.8.2"));
+        let pick = |cur: &str, skip: &[Version]| select_release(&json, &v(cur), skip).unwrap().map(|r| r.version.to_string());
+        assert_eq!(pick("0.8.2", &[]).as_deref(), Some("0.9.0"));
+        assert_eq!(pick("0.8.3-test.5", &[]).as_deref(), Some("0.9.1-test.2"));
+        assert_eq!(pick("0.8.2", &[v("0.9.0")]).as_deref(), Some("0.8.2"));
+    }
+
+    #[test]
+    fn a_version_that_never_stays_up_is_rolled_back() {
+        let cur = v("0.9.0");
+        let mut saved = Some(Probation { version: cur.clone(), starts: 0 });
+        for n in 1..=MAX_STARTS {
+            let StartAction::Count(p) = at_start(saved.clone(), &cur) else { panic!("start {n}") };
+            assert_eq!(p.starts, n);
+            saved = Probation::parse(&p.to_string());
+        }
+        assert_eq!(at_start(saved.clone(), &cur), StartAction::RollBack);
+        // The previous version, or a file published under a wrong tag.
+        assert_eq!(at_start(saved, &v("0.8.2")), StartAction::WrongTag);
+        assert_eq!(at_start(None, &cur), StartAction::Run);
+        assert_eq!(Probation::parse("garbage"), None);
+    }
+
+    #[test]
     fn update_file_names() {
         let ver = v("0.4.0");
         assert_eq!(update_file_name(&ver), "macrust-0.4.0.exe");
@@ -473,7 +591,7 @@ mod tests {
     #[test]
     fn picks_highest_non_draft_with_assets() {
         let json = format!("[{},{},{},{}]", rel("v0.3.0", false), rel("v0.10.0", false), rel("v0.11.0", true), rel("v0.9.0", false));
-        let r = select_release(&json).unwrap().unwrap();
+        let r = select_release(&json, &v("0.1.0-rc1"), &[]).unwrap().unwrap();
         assert_eq!(r.version, v("0.10.0"));
         assert_eq!(r.exe.path, "/trifonovsdev/macRust/releases/download/v0.10.0/macrust.exe");
         assert_eq!(r.sha.host, "github.com");
@@ -489,10 +607,10 @@ mod tests {
             &[("macrust.exe", "https://evil.com/macrust.exe"), ("macrust.exe.sha256", "https://github.com/a/b")],
         );
         let json = format!("[{none},{only_exe},{evil},{},{{\"tag_name\":\"nightly\",\"assets\":[]}}]", rel("v0.3.0", false));
-        assert_eq!(select_release(&json).unwrap().unwrap().version, v("0.3.0"));
-        assert_eq!(select_release("[]").unwrap(), None);
-        assert!(select_release("{}").is_err());
-        assert!(select_release("[").is_err());
+        assert_eq!(select_release(&json, &v("0.1.0-rc1"), &[]).unwrap().unwrap().version, v("0.3.0"));
+        assert_eq!(select_release("[]", &v("0.1.0"), &[]).unwrap(), None);
+        assert!(select_release("{}", &v("0.1.0"), &[]).is_err());
+        assert!(select_release("[", &v("0.1.0"), &[]).is_err());
     }
 
     #[test]

@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
 
 use super::net;
-use super::util::{hwnd_from_isize, hwnd_to_isize, known_folder, log};
-use crate::update_logic::{self as logic, Release, Version, allowed_url};
+use super::util::{data_dir, hwnd_from_isize, hwnd_to_isize, known_folder, log};
+use crate::update_logic::{self as logic, Probation, Release, StartAction, Version, allowed_url};
 
 const RELEASES_URL: &str = "https://api.github.com/repos/trifonovsdev/macRust/releases?per_page=10";
 const USER_AGENT: &str = "macRust-updater";
@@ -153,11 +153,13 @@ fn check_once(post: &dyn Fn()) -> Result<(), String> {
     })?;
     let text = String::from_utf8(body).map_err(|_| "releases: invalid utf-8")?;
     let current = current_version();
-    let Some(release) = logic::select_release(&text)? else {
+    let Some(release) = logic::select_release(&text, &current, &skipped())? else {
         log("update: no usable release found");
+        withdraw(None);
         set_status(Status::UpToDate);
         return Ok(());
     };
+    withdraw(Some(&release.version));
     if release.version <= current {
         log(format!("update: latest is {}, running {current}", release.version));
         set_status(Status::UpToDate);
@@ -165,7 +167,7 @@ fn check_once(post: &dyn Fn()) -> Result<(), String> {
     }
     log(format!("update: {} is available, running {current}", release.version));
     if let Some(r) = find_ready(&current)
-        && r.version >= release.version
+        && r.version == release.version
     {
         log(format!("update: {} is already downloaded", logic::update_file_name(&r.version)));
         if let Ok(mut g) = SHARED.lock() {
@@ -183,6 +185,103 @@ fn check_once(post: &dyn Fn()) -> Result<(), String> {
     }
     set_status(Status::Idle);
     Ok(())
+}
+
+/// Deletes downloaded updates the feed no longer offers.
+fn withdraw(offered: Option<&Version>) {
+    let current = current_version();
+    while let Some(r) = find_ready(&current).filter(|r| Some(&r.version) != offered) {
+        remove_ready(&r);
+        if r.path.exists() {
+            log("update: cannot remove a withdrawn update");
+            return;
+        }
+        log(format!("update: {} is no longer offered, removed", r.version));
+        if let Ok(mut g) = SHARED.lock()
+            && g.ready.as_ref().is_some_and(|x| x.version == r.version)
+        {
+            g.ready = None;
+        }
+    }
+}
+
+// Both files sit next to the settings, out of `tidy_update_dir`'s way.
+fn probation_file() -> PathBuf {
+    data_dir().join("update-probation.txt")
+}
+
+fn skipped_file() -> PathBuf {
+    data_dir().join("update-skipped.txt")
+}
+
+/// Versions that did not start here, or whose file reports another version.
+fn skipped() -> Vec<Version> {
+    std::fs::read_to_string(skipped_file()).unwrap_or_default().lines().filter_map(Version::parse).collect()
+}
+
+fn skip(v: &Version) {
+    let mut all = skipped();
+    if !all.contains(v) {
+        all.push(v.clone());
+        let _ = std::fs::write(skipped_file(), all.iter().map(|v| format!("{v}\n")).collect::<String>());
+    }
+}
+
+fn probation() -> Option<Probation> {
+    Probation::parse(&std::fs::read_to_string(probation_file()).ok()?)
+}
+
+/// Mutex held, nothing shown yet. `true` when the previous version was put
+/// back and started, so this process should exit.
+pub fn check_probation() -> bool {
+    match logic::at_start(probation(), &current_version()) {
+        StartAction::Run => {}
+        StartAction::Count(p) => {
+            let _ = std::fs::write(probation_file(), p.to_string());
+        }
+        StartAction::WrongTag => {
+            if let Some(p) = probation() {
+                log(format!("update: the file of release {} is version {}, not offered again", p.version, current_version()));
+                skip(&p.version);
+            }
+            let _ = std::fs::remove_file(probation_file());
+        }
+        StartAction::RollBack => {
+            // Whatever happens next, never try twice.
+            let _ = std::fs::remove_file(probation_file());
+            skip(&current_version());
+            match roll_back() {
+                Ok(exe) => {
+                    log(format!("update: {} did not start {} times, the previous version is back", current_version(), logic::MAX_STARTS));
+                    return spawn_new(&exe, &current_version().to_string());
+                }
+                Err(e) => log(format!("update: cannot bring the previous version back: {e}")),
+            }
+        }
+    }
+    false
+}
+
+fn roll_back() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (dir, stem) = (exe.parent().ok_or("exe has no folder")?, exe.file_stem().and_then(|s| s.to_str()).ok_or("exe has no name")?);
+    let old = dir.join(format!("{stem}.old.exe"));
+    if !old.is_file() {
+        return Err("it is no longer there".into());
+    }
+    // `clean_old_files` recognises the numbered name.
+    let bad = dir.join(format!("{stem}.old.{}.exe", std::process::id()));
+    std::fs::rename(&exe, &bad).map_err(|e| format!("rename current exe: {e}"))?;
+    if let Err(e) = std::fs::rename(&old, &exe) {
+        let _ = std::fs::rename(&bad, &exe);
+        return Err(format!("rename previous exe: {e}"));
+    }
+    Ok(exe)
+}
+
+/// This version works: a minute has passed or the user quit it normally.
+pub fn confirm_healthy() {
+    let _ = std::fs::remove_file(probation_file());
 }
 
 /// Downloads the exe and its checksum; the final file name appears only after
@@ -241,11 +340,12 @@ fn sidecar(exe: &Path) -> PathBuf {
 fn find_ready(current: &Version) -> Option<Ready> {
     let dir = update_dir()?;
     let mut best: Option<Ready> = None;
+    let skip = skipped();
     for e in std::fs::read_dir(&dir).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(version) = logic::parse_update_file_name(&name) else { continue };
         let path = e.path();
-        if version <= *current || !sidecar(&path).is_file() || best.as_ref().is_some_and(|b| b.version >= version) {
+        if version <= *current || skip.contains(&version) || !logic::on_channel(current, &version) || !sidecar(&path).is_file() || best.as_ref().is_some_and(|b| b.version >= version) {
             continue;
         }
         best = Some(Ready { version, path });
@@ -305,6 +405,7 @@ fn swap(exe: &Path, ready: &Ready) -> Result<(), String> {
             let back = std::fs::rename(&old, exe);
             return Err(format!("move new exe into place: {e}; rollback {}", if back.is_ok() { "ok" } else { "FAILED" }));
         }
+        let _ = std::fs::write(probation_file(), Probation { version: ready.version.clone(), starts: 0 }.to_string());
         Ok(())
     })();
     if result.is_err() {
@@ -378,12 +479,15 @@ fn spawn_new(exe: &Path, from: &str) -> bool {
     }
 }
 
-/// Removes leftovers of earlier updates. The old exe can stay locked for a
-/// moment (the watchdog copy of it exits only after its parent), so retry.
+/// Removes leftovers of earlier updates once this version has run for a
+/// minute: until then the old exe is what `check_probation` falls back to. It
+/// can also stay locked for a moment (the watchdog copy of it exits only
+/// after its parent), so retry.
 pub fn cleanup_later() {
     let _ = std::thread::Builder::new().name("update-cleanup".into()).spawn(|| {
-        for delay in [0u64, 5, 30, 300] {
+        for delay in [60u64, 5, 30, 300] {
             std::thread::sleep(Duration::from_secs(delay));
+            confirm_healthy();
             if clean_old_files() {
                 break;
             }
@@ -1086,7 +1190,7 @@ mod windows_release_check {
             {{"name":"macrust.exe","browser_download_url":"https://github.com/trifonovsdev/macRust/releases/download/v{candidate_version}/macrust.exe"}},
             {{"name":"macrust.exe.sha256","browser_download_url":"https://github.com/trifonovsdev/macRust/releases/download/v{candidate_version}/macrust.exe.sha256"}}
         ]}}]"#);
-        assert_eq!(logic::select_release(&release).unwrap().unwrap().version, candidate_version);
+        assert_eq!(logic::select_release(&release, &candidate_version, &[]).unwrap().unwrap().version, candidate_version);
 
         let dir = runner.join(format!("macrust-upgrade-smoke-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("fresh, disposable test directory");
