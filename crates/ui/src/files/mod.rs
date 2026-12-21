@@ -8,6 +8,7 @@ mod motion;
 mod pixels;
 pub mod cache;
 pub mod refresh;
+pub mod search;
 pub mod undo;
 pub mod field;
 pub mod format;

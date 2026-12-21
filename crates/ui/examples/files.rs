@@ -11,6 +11,7 @@ use macrust_ui::files::format::Civil;
 use macrust_ui::files::layout::{Grid, View};
 use macrust_ui::files::model::{ATTR_HIDDEN, Column, Entry, Sort};
 use macrust_ui::files::strings::FileStrings;
+use macrust_ui::files::view::deep::SearchCommand;
 use macrust_ui::files::{Browser, Place, Section};
 use macrust_ui::gfx::{self, Image, rgba};
 use macrust_ui::strings::Strings;
@@ -335,6 +336,37 @@ fn main() {
         let t = g.tile(g.cols + 2);
         b.mouse_move(f.content.x + t.x + 30.0, f.content.y + t.y + 40.0, &ctx.text);
     });
+    for (dark, tag) in [(false, "light"), (true, "dark")] {
+        for scale in [1.0f32, 2.0] {
+            shot(&out, &format!("search-{tag}-{}x", scale as u32), dark, scale, View::List, true, &|b, ctx| {
+                b.key(0x46, Mods { ctrl: true, ..Mods::default() });
+                for c in "scan".chars() {
+                    b.char(c);
+                }
+                let f = b.frame();
+                let [_, sub] = macrust_ui::files::layout::scope_buttons(f.scope, b.scale);
+                b.mouse_down(sub.x + 5.0, sub.y + 5.0, Mods::default(), false, &ctx.text);
+                b.mouse_up(sub.x + 5.0, sub.y + 5.0, &ctx.text);
+                let Some(SearchCommand::Start { id, .. }) = b.search_command() else { return };
+                let found = [
+                    "Scan_001.pdf",
+                    "Проекты\\Scan_cover.png",
+                    "Проекты\\assets\\scanner-setup.txt",
+                    "Фото с отпуска\\2026\\очень длинная папка с поездкой\\scan of the passport.jpeg",
+                ]
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut e = Entry::new(*p, false, 40_000 * (i as u64 + 1), ft(i as f64), 0);
+                    e.ext = p.rsplit('.').next().unwrap_or("").to_string();
+                    e
+                })
+                .collect();
+                b.search_results(id, found, kinds(true), Some(false));
+                b.list.select_only(1);
+            });
+        }
+    }
     shot(&out, "state-narrow-columns", false, 1.0, View::Columns, true, &|b, ctx| {
         b.resize(640.0, 640.0, 1.0);
         b.list.select_only(0);

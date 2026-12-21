@@ -114,6 +114,8 @@ pub enum Hit {
     /// A column of the column view other than the focused one.
     Column { col: usize, row: Option<usize> },
     ViewColumns,
+    ScopeFolder,
+    ScopeSubfolders,
     /// Empty toolbar or sidebar space: the host reports a caption there.
     Caption,
     Light(usize),
@@ -148,6 +150,8 @@ pub struct IconRequest {
     pub thumbnail: bool,
 }
 
+#[path = "deep.rs"]
+pub mod deep;
 #[path = "columns.rs"]
 pub(super) mod columns;
 
@@ -237,9 +241,14 @@ pub struct Browser {
     pub(super) art: Rc<Art>,
     pub dirty: bool,
     restore: Option<Visit>,
+    /// Name to select once listed, and whether to rename it.
     select_when_seen: Option<(String, bool)>,
+    /// For a rename: the old name, which must be gone first. A rename that
+    /// failed on a name collision must not select the other file.
+    select_after_gone: Option<String>,
     pub undo: undo::Stack,
     pub(super) miller: columns::Miller,
+    pub(super) deep: deep::Deep,
 }
 
 impl Browser {
@@ -300,8 +309,10 @@ impl Browser {
             dirty: true,
             restore: None,
             select_when_seen: None,
+            select_after_gone: None,
             undo: undo::Stack::default(),
             miller: columns::Miller::default(),
+            deep: deep::Deep::default(),
         }
     }
 
@@ -335,7 +346,9 @@ impl Browser {
     }
 
     pub fn frame(&self) -> Frame {
-        layout::frame(self.w, self.h, self.scale, self.view, self.show_pathbar).with_preview(self.show_preview)
+        layout::frame(self.w, self.h, self.scale, self.view, self.show_pathbar)
+            .with_scope(self.scope_shown())
+            .with_preview(self.show_preview)
     }
 
     pub fn resize(&mut self, w: f32, h: f32, scale: f32) {
@@ -396,6 +409,7 @@ impl Browser {
     /// After `navigate`: select `name` once the listing has it (an
     /// "open folder and select" request).
     pub fn select_when_listed(&mut self, name: &str) {
+        self.select_after_gone = None;
         self.select_when_seen = Some((name.to_string(), false));
     }
 
@@ -494,6 +508,10 @@ impl Browser {
         self.quick_look = false;
         self.look_phase = 0.0;
         self.leave_column();
+        // Leaving search results goes back to the column view they replaced.
+        if std::mem::take(&mut self.deep).columns && self.view == View::List {
+            self.view = View::Columns;
+        }
         self.path = path.to_string();
         self.list.clear();
         self.load = Load::Loading;
@@ -507,6 +525,7 @@ impl Browser {
         self.slow_rename = None;
         self.menu_target = None;
         self.restore = restore;
+        self.select_after_gone = None;
         self.select_when_seen = child_name.map(|n| (n, false));
         self.seed_column();
         self.apply_pending_select();
@@ -575,6 +594,10 @@ impl Browser {
 
     /// A live refresh: the whole folder again, selection kept by name.
     pub fn replaced(&mut self, entries: Vec<Entry>, kinds: Vec<(String, String)>, free: Option<u64>) {
+        // A folder refresh must not overwrite search results.
+        if self.searching_deep() {
+            return;
+        }
         self.list.kinds.map.extend(kinds);
         self.list.set_entries(entries);
         if free.is_some() {
@@ -611,6 +634,9 @@ impl Browser {
 
     fn apply_pending_select(&mut self) {
         let Some((name, rename)) = self.select_when_seen.clone() else { return };
+        if self.select_after_gone.as_deref().is_some_and(|old| self.list.position_of(old).is_some()) {
+            return;
+        }
         if let Some(p) = self.list.position_of(&name) {
             self.select_when_seen = None;
             self.list.select_only(p);
@@ -622,6 +648,11 @@ impl Browser {
     }
 
     pub fn set_view(&mut self, v: View) -> Vec<Action> {
+        // Choosing columns leaves a search with subfolders.
+        if v == View::Columns && self.searching_deep() {
+            self.deep.wanted = false;
+        }
+        self.deep.columns = false;
         if self.view == v {
             return Vec::new();
         }
@@ -641,6 +672,8 @@ impl Browser {
     pub fn toggle_hidden(&mut self) -> Vec<Action> {
         let on = !self.list.show_hidden;
         self.list.set_show_hidden(on);
+        // The walk decides what hidden folders it enters.
+        self.search_again();
         self.clamp_scroll();
         self.dirty = true;
         vec![Action::SaveOptions]
@@ -718,10 +751,11 @@ impl Browser {
     }
 
     pub fn new_folder(&mut self) -> Vec<Action> {
-        if self.load != Load::Done {
+        if self.load != Load::Done || self.searching_deep() {
             return Vec::new();
         }
         let name = self.new_folder_name();
+        self.select_after_gone = None;
         self.select_when_seen = Some((name.clone(), true));
         vec![Action::NewFolder { path: self.path_of(&Entry::new(name, true, 0, 0, 0)) }]
     }
@@ -736,10 +770,11 @@ impl Browser {
 
     pub fn new_folder_with_selection(&mut self) -> Vec<Action> {
         let paths = self.selected_paths();
-        if paths.is_empty() || self.load != Load::Done {
+        if paths.is_empty() || self.load != Load::Done || self.searching_deep() {
             return Vec::new();
         }
         let name = self.free_name(self.strings.new_folder_with_items);
+        self.select_after_gone = None;
         self.select_when_seen = Some((name.clone(), true));
         vec![Action::NewFolderWith { dir: self.path.clone(), name, paths }]
     }
@@ -1053,6 +1088,13 @@ impl Browser {
                 return if clear { Hit::SearchClear } else { Hit::Search };
             }
             return Hit::Caption;
+        }
+        if f.scope.contains(x, y) {
+            return match layout::scope_buttons(f.scope, s).iter().position(|r| r.contains(x, y)) {
+                Some(0) => Hit::ScopeFolder,
+                Some(_) => Hit::ScopeSubfolders,
+                None => Hit::None,
+            };
         }
         if f.header.h > 0.0 && f.header.contains(x, y) {
             return Columns::new(f.content.w, s).at(x - f.content.x).map(Hit::Header).unwrap_or(Hit::Blank);
@@ -1412,11 +1454,21 @@ impl Browser {
             Hit::ViewIcons => self.set_view(View::Icons),
             Hit::ViewList => self.set_view(View::List),
             Hit::ViewColumns => self.set_view(View::Columns),
+            Hit::ScopeFolder => {
+                self.set_scope(false);
+                Vec::new()
+            }
+            Hit::ScopeSubfolders => {
+                self.set_scope(true);
+                Vec::new()
+            }
             Hit::Preview => self.toggle_preview(),
             Hit::NewFolder => self.new_folder(),
             Hit::SearchClear => {
                 self.search = Field::default();
-                self.list.set_filter("");
+                if !self.searching_deep() {
+                    self.list.set_filter("");
+                }
                 self.search_focus = true;
                 self.caret_since = self.time;
                 self.clamp_scroll();
@@ -1463,6 +1515,11 @@ impl Browser {
             Hit::Column { col, row } => {
                 out.extend(self.focus_column(col, row, x, y));
                 self.press = None;
+                // A blank spot: the folder's menu, not an item's.
+                if row.is_none() {
+                    self.list.select_none();
+                    self.select_when_seen = None;
+                }
                 let paths = self.selected_paths();
                 self.menu_target = self.list.selected_entries().next().map(|e| e.name.clone());
                 out.push(Action::ContextMenu { paths, x, y });
@@ -1559,8 +1616,9 @@ impl Browser {
     pub fn begin_rename(&mut self, pos: usize) {
         let Some(e) = self.list.entry(pos) else { return };
         let name = e.name.clone();
-        let mut field = Field::new(&name);
-        let stem = if e.dir { field.len() } else { model::stem_len(&name) };
+        let own = model::leaf(&name);
+        let mut field = Field::new(own);
+        let stem = if e.dir { field.len() } else { model::stem_len(own) };
         field.select(0, stem);
         self.rename = Some(Rename { name, field });
         self.search_focus = false;
@@ -1574,11 +1632,11 @@ impl Browser {
         self.dirty = true;
         let typed = r.field.text();
         let to = typed.trim().to_string();
-        if typed == r.name || to == r.name || !valid_name(&to) {
+        let own = model::leaf(&r.name);
+        if typed == own || to == own || !valid_name(&to) {
             return Vec::new();
         }
-        self.select_when_seen = Some((to.clone(), false));
-        vec![Action::Rename { path: model::join(&self.path, &r.name), to }]
+        self.rename_action(&r.name, to)
     }
 
     pub fn cancel_rename(&mut self) {
@@ -1589,7 +1647,10 @@ impl Browser {
 
     fn filter_changed(&mut self) {
         let t = self.search.text();
-        self.list.set_filter(&t);
+        // Search results are not filtered again: the walk matched them.
+        if !self.searching_deep() {
+            self.list.set_filter(&t);
+        }
         self.target = 0.0;
         self.scroll = 0.0;
         if !self.list.is_empty() && self.list.selected_count() == 0 && !t.is_empty() {
@@ -2580,6 +2641,20 @@ mod tests {
             b.replaced(v, Vec::new(), None);
             assert_eq!(b.selected_paths(), target);
         })
+    }
+
+    #[test]
+    fn a_rename_onto_an_existing_name_does_not_select_that_file() {
+        let mut b = browser();
+        b.list.select_only(4);
+        b.begin_rename(4);
+        for c in "file7".chars() {
+            b.char(c);
+        }
+        assert_eq!(b.key(vk::RETURN, Mods::default()).map(|a| a.len()), Some(1));
+        let same = b.list.entries.clone();
+        b.replaced(same, Vec::new(), None);
+        assert_eq!(b.list.selected_entries().next().unwrap().name, "file4.txt");
     }
 
     #[test]
