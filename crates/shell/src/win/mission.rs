@@ -456,6 +456,7 @@ impl App {
         // The Dock and the menu bar stay above.
         self.dock_s.raise();
         self.bar_s.raise();
+        self.corners_raise();
         OVERVIEW.store(true, Ordering::Relaxed);
         trace(format!("mission: open {kind:?}, {} of {wanted} windows", items.len()));
         let front = unsafe { GetForegroundWindow() };

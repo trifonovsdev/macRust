@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use super::util::data_dir;
+use crate::hotcorners_logic::Action;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -62,6 +63,8 @@ pub struct Settings {
     pub app_switcher: bool,
     /// Ctrl+Up and Ctrl+Down open Mission Control and App Exposé.
     pub mission_keys: bool,
+    /// Top left, top right, bottom left, bottom right.
+    pub hot_corners: [Action; 4],
 }
 
 impl Default for Settings {
@@ -83,6 +86,7 @@ impl Default for Settings {
             file_manager: true,
             app_switcher: true,
             mission_keys: true,
+            hot_corners: [Action::None; 4],
         }
     }
 }
@@ -146,6 +150,10 @@ pub fn load_settings() -> Settings {
             "file_manager" => s.file_manager = v != "explorer",
             "app_switcher" => s.app_switcher = b,
             "mission_control_keys" => s.mission_keys = b,
+            "hot_corner_tl" | "hot_corner_tr" | "hot_corner_bl" | "hot_corner_br" => {
+                let i = ["tl", "tr", "bl", "br"].iter().position(|c| k.ends_with(c)).unwrap_or(0);
+                s.hot_corners[i] = Action::parse(v).unwrap_or(s.hot_corners[i]);
+            }
             _ => {}
         }
     }
@@ -164,8 +172,8 @@ pub fn load_settings() -> Settings {
         s.minimize_effect = "scale".into();
     }
     // Version 3 added `auto_update`, version 4 `animate_opening`, version 7
-    // `file_manager`, version 8 `app_switcher` and `mission_control_keys`; older
-    // files get them with their defaults.
+    // `file_manager`, version 8 `app_switcher`, `mission_control_keys` and
+    // the hot corners; older files get them with their defaults.
     if version < SETTINGS_VERSION {
         save_settings(&s);
     }
@@ -183,11 +191,17 @@ pub fn save_settings(s: &Settings) {
          # legacy minimize_effect token; Dock uses adaptive per-window motion\nminimize_effect = {}\n\
          # macrust (our Finder) | explorer (Windows Explorer opens folders)\nfile_manager = {}\n\
          # macOS-style Alt+Tab (app switcher)\napp_switcher = {}\n\
-         # Ctrl+Up: Mission Control, Ctrl+Down: the front app's windows\nmission_control_keys = {}\n",
+         # Ctrl+Up: Mission Control, Ctrl+Down: the front app's windows\nmission_control_keys = {}\n\
+         # hot corners: none | mission | app_windows | desktop | lock | notifications\n\
+         hot_corner_tl = {}\nhot_corner_tr = {}\nhot_corner_bl = {}\nhot_corner_br = {}\n",
         SETTINGS_VERSION, s.icon_size, s.magnified, s.magnify, s.hide_taskbar, s.reserve_dock, s.appearance, s.tray_icons, s.banners,
         s.auto_update, s.launch_bounce, s.window_opening, s.minimize_effect, if s.file_manager { "macrust" } else { "explorer" },
         s.app_switcher,
-        s.mission_keys
+        s.mission_keys,
+        s.hot_corners[0].name(),
+        s.hot_corners[1].name(),
+        s.hot_corners[2].name(),
+        s.hot_corners[3].name()
     );
     let _ = std::fs::write(settings_path(), text);
 }
