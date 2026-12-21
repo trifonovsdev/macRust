@@ -162,7 +162,11 @@ impl App {
             self.m.waiting = Some((seq, item, x, bottom));
             if !self.m.worker.ask(Request::Items { window, at, seq }) {
                 self.close_menu(false);
+                return;
             }
+            // Keys typed before the answer belong to the menu, not to the app.
+            super::ESC_ONLY.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.hook_menu();
             return;
         }
         let Some(items) = self.m.builtin.get(i).map(|t| t.items.clone()) else {
@@ -382,7 +386,7 @@ impl App {
     pub(super) fn menu_key(&mut self, key: Key) {
         let deepest = self.m.subs.len();
         let at = (0..=deepest).rev().find(|&n| self.level(n).is_some_and(|m| m.selected())).unwrap_or(0);
-        let from_bar = matches!(self.menu_owner, Some(MenuOwner::Bar(_)));
+        let from_bar = self.m.waiting() || matches!(self.menu_owner, Some(MenuOwner::Bar(_)));
         match key {
             Key::Left if at > 0 => {
                 self.close_subs(at - 1);

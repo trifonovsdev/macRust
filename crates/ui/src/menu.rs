@@ -417,6 +417,11 @@ impl PopupMenu {
     }
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
+        // A repeat of the last move (Windows sends them) must not take the row
+        // back from the arrow keys.
+        if self.hover.is_some() && self.last == (x, y) {
+            return;
+        }
         if self.flash.is_none() && self.closing.is_none() {
             self.scrolling = self.arrow_at(x, y).map(|d| (d, self.scrolling.map_or(0.0, |s| s.1)));
             if !self.heading_to_sub(x, y) {

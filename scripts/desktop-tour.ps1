@@ -110,7 +110,7 @@ try {
     [void](New-Object -ComObject WScript.Shell).AppActivate($regedit.Id); Start-Sleep 1
     Shot 'regedit-active'
     Click $title 12; Keys @($RIGHT); Shot 'regedit-file'
-    Keys @($RIGHT); Keys @($DOWN); Shot 'regedit-edit'
+    Keys @($RIGHT); Start-Sleep 1; Keys @($DOWN); Shot 'regedit-edit'
     Keys @($RIGHT); Shot 'regedit-submenu'
     Keys @($ESC)
   }
