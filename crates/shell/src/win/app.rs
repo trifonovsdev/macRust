@@ -84,6 +84,8 @@ pub const WM_APP_WIFI: u32 = WM_APP + 15;
 mod panels;
 #[path = "report.rs"]
 mod report;
+#[path = "mission.rs"]
+mod mission;
 #[path = "switcher.rs"]
 mod switcher;
 
@@ -277,6 +279,7 @@ pub struct App {
     shell_msg: u32,
     stats: std::collections::BTreeMap<&'static str, Stat>,
     sw: switcher::State,
+    mc: mission::State,
 }
 
 fn win_events_install() {
@@ -597,6 +600,7 @@ impl App {
             shell_msg: 0,
             stats: std::collections::BTreeMap::new(),
             sw: Default::default(),
+            mc: Default::default(),
         };
 
         if app.settings.hide_taskbar {
@@ -616,6 +620,7 @@ impl App {
         win_events_install();
         app.genie_hooks_install();
         app.switcher_start();
+        app.mission_hotkeys(true);
         unsafe {
             if RegisterHotKey(Some(app.bar_s.hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_err() {
                 log("Alt+Space is taken by another program; open search from the menu bar");
@@ -634,6 +639,7 @@ impl App {
 
     /// Screen size, scale, wallpaper material and app-bar reservations.
     fn configure(&mut self, reload_wallpaper: bool) {
+        self.mission_invalidate();
         self.screen = system::primary_screen();
         let (w, h, s) = (self.screen.w as f32, self.screen.h as f32, self.screen.scale);
         self.bar.set_screen(w, s, &self.ctx);
@@ -698,6 +704,8 @@ impl App {
             }
         }
         self.switcher_stop();
+        self.mission_abort();
+        self.mission_hotkeys(false);
         // Apps fall back to Explorer's tray, which got every icon forwarded.
         self.x.tray = None;
         self.unhook_menu();
@@ -802,6 +810,7 @@ impl App {
         self.genie.forget_except(&live);
         self.rebuild_dock();
         self.switcher_windows_changed();
+        self.mission_windows_changed();
     }
 
     fn rebuild_dock(&mut self) {
@@ -947,6 +956,7 @@ impl App {
             self.fg_name = exe.map(|e| tracker::app_name(&mut self.names, &e, aumid.as_deref())).unwrap_or_default();
         }
         self.switcher_foreground();
+        self.mission_foreground();
         self.refresh_status();
     }
 
@@ -1772,6 +1782,8 @@ impl App {
     // Search
 
     fn show_search(&mut self) {
+        // Typing is held back under Mission Control.
+        self.mission_abort();
         self.close_menu(false);
         self.spot.set_reduce_motion(!system::animation_effects_enabled());
         let resuming = self.spot.shown();
@@ -2074,6 +2086,7 @@ impl App {
             || self.menu.as_ref().is_some_and(|m| m.animating())
             || self.x.animating()
             || self.switcher_animating()
+            || self.mission_animating()
     }
 
     pub fn frame(&mut self) {
@@ -2104,6 +2117,7 @@ impl App {
         }
         self.extras_update(dt);
         self.switcher_frame(dt);
+        self.mission_frame(dt);
         if self.genie.animating() {
             let t = Instant::now();
             self.genie.step((self.screen.w, self.screen.h), self.x.capture.as_mut());
@@ -2205,6 +2219,7 @@ impl App {
         }
         self.fullscreen = on;
         self.switcher_fullscreen(on);
+        self.mission_fullscreen(on);
         if on {
             self.close_menu(false);
             self.bar_s.hide();
@@ -2294,7 +2309,7 @@ impl App {
                 _ => {}
             }
         }
-        if self.switcher_msg(hwnd, msg, wp, lp) {
+        if self.switcher_msg(hwnd, msg, wp, lp) || self.mission_msg(msg, wp, lp) {
             return Some(LRESULT(0));
         }
         if self.x.owns(hwnd) && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
