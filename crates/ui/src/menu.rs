@@ -56,6 +56,8 @@ const LEFT_CHECK: f32 = 26.0;
 const RIGHT: f32 = 14.0;
 const SHORTCUT_GAP: f32 = 24.0;
 const SEP_INSET: f32 = 14.0;
+/// Longer labels (window titles of browsers) end in an ellipsis.
+const MAX_W: f32 = 480.0;
 const FONT: f32 = 13.0;
 const RADIUS: f32 = 12.5;
 const SEL_RADIUS: f32 = 5.0;
@@ -143,7 +145,7 @@ impl PopupMenu {
         }
         let left = if entries.iter().any(|e| e.checked) { LEFT_CHECK } else { LEFT };
         let gap = if short_w > 0.0 { SHORTCUT_GAP * s } else { 0.0 };
-        let body_w = (left * s + text_w + gap + short_w + RIGHT * s).max(170.0 * s).ceil();
+        let body_w = (left * s + text_w + gap + short_w + RIGHT * s).clamp(170.0 * s, MAX_W * s).ceil();
         Self { entries, scale, hover: None, closing: None, left, flash: None, body_w, body_h: h.ceil(), backdrop: None, owner, events: Vec::new() }
     }
 

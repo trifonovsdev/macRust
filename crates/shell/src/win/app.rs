@@ -260,6 +260,8 @@ pub struct App {
     media_dock_rect: Option<WinRect>,
     media_dock_timer: bool,
     taskbar_hidden: bool,
+    /// `shutdown` has run.
+    down: bool,
     taskbar_msg: u32,
     own_pid: u32,
     /// Tray, Control Center, Notification Center, banners (panels.rs).
@@ -584,6 +586,7 @@ impl App {
             media_dock_rect: None,
             media_dock_timer: false,
             taskbar_hidden: false,
+            down: false,
             taskbar_msg,
             own_pid: unsafe { GetCurrentProcessId() },
             x: extras,
@@ -665,7 +668,7 @@ impl App {
     /// Makes sure maximized windows end under the menu bar and above the Dock,
     /// whether or not Explorer applied our app bars (see `workarea`).
     fn check_work_area(&mut self, why: &str) {
-        if self.fullscreen {
+        if self.fullscreen || self.down {
             return;
         }
         let bottom = if self.settings.reserve_dock { self.dock.reserved_height() } else { 0 };
@@ -685,6 +688,19 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.down, true) {
+            return;
+        }
+        unsafe {
+            for t in [TIMER_CLOCK, TIMER_STATUS, TIMER_WINDOWS, TIMER_BACKDROP, TIMER_WORKAREA, TIMER_FULLSCREEN, TIMER_MEDIA_DOCK] {
+                let _ = KillTimer(Some(self.bar_s.hwnd), t);
+            }
+        }
+        // First of all: at log-off Windows may end the process at any moment.
+        if self.taskbar_hidden {
+            system::restore_taskbar();
+            self.taskbar_hidden = false;
+        }
         self.scale.shutdown();
         self.genie.shutdown();
         if self.shell_msg != 0 {
@@ -703,10 +719,6 @@ impl App {
             system::appbar_remove(self.dock_s.hwnd);
         }
         workarea::release();
-        if self.taskbar_hidden {
-            system::restore_taskbar();
-            self.taskbar_hidden = false;
-        }
         // Explorer re-reserves its taskbar asynchronously.
         std::thread::sleep(std::time::Duration::from_millis(300));
         workarea::fit_maximized(workarea::current());
@@ -774,7 +786,8 @@ impl App {
             let exe = a.exe.clone();
             a.pids.retain(|&p| tracker::process_alive(p, &exe));
         }
-        lingering.retain(|a| !a.pids.is_empty());
+        // Explorer and the UWP host outlive every window they show.
+        lingering.retain(|a| !a.pids.is_empty() && !matches!(report::file_name(&a.exe).to_lowercase().as_str(), "explorer.exe" | "applicationframehost.exe"));
         self.lingering = lingering;
         let live: HashSet<&str> = self.running.iter().chain(&self.lingering).map(|a| a.key.as_str()).collect();
         self.order.retain(|k| live.contains(k.as_str()));
@@ -1470,7 +1483,7 @@ impl App {
             Anchor::Below(x, y) => (x, y),
             Anchor::Above(cx, bottom) => (cx - bw / 2.0, bottom - bh),
         };
-        let bx = bx.clamp(4.0 * s, self.screen.w as f32 - bw - 4.0 * s).round() as i32;
+        let bx = bx.min(self.screen.w as f32 - bw - 4.0 * s).max(4.0 * s).round() as i32;
         let by = by.max(0.0).round() as i32;
         let r = WinRect { x: bx - ox, y: by - oy, w, h };
         if let Some(behind) = system::capture(r) {
@@ -2622,7 +2635,11 @@ impl App {
                 }
             }
             WM_POWERBROADCAST => self.refresh_status(),
-            WM_ENDSESSION if wp.0 != 0 => self.shutdown(),
+            // Every surface gets it; the session ends once.
+            WM_ENDSESSION if wp.0 != 0 && is_bar => {
+                self.shutdown();
+                unsafe { PostQuitMessage(0) };
+            }
             _ => return None,
         }
         Some(LRESULT(0))

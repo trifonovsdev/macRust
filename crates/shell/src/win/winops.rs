@@ -111,7 +111,7 @@ fn place(h: HWND, r: RECT) {
             r.top - t,
             (r.right - r.left) + l + rr,
             (r.bottom - r.top) + t + b,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -266,6 +266,9 @@ fn fullscreen_window(h: HWND, display: WinRect, own_pid: u32) -> Option<Cover<Wi
     }
     let pid = super::tracker::window_pid(h);
     if pid == 0 || pid == own_pid || super::files::owns_window(h) {
+        return None;
+    }
+    if super::tracker::is_system_cover(&super::tracker::class_name(h)) {
         return None;
     }
     let mut cloaked = 0u32;

@@ -566,6 +566,11 @@ pub fn restore_taskbar() {
         return;
     };
     let bars = taskbars();
+    if bars.is_empty() {
+        // Explorer is not up yet (autostart) or is restarting: keep the saved
+        // state, or the auto-hide we set would become the "previous" one.
+        return;
+    }
     unsafe {
         if let Some(&tray) = bars.first() {
             let mut abd = appbar_data(tray);

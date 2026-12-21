@@ -9,6 +9,8 @@ mod icon_logic;
 mod net_logic;
 mod wifi_logic;
 mod update_logic;
+#[cfg(any(windows, test))]
+mod workarea_logic;
 #[cfg(windows)]
 mod win;
 

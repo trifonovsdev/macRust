@@ -221,6 +221,10 @@ impl App {
         if t < self.x.backdrop_next {
             return;
         }
+        let glass = [&self.dock_s, &self.menu_s, &self.x.cc_s, &self.x.nc_s, &self.x.wifi_s, &self.x.banner_s];
+        if !glass.iter().any(|s| s.shown) {
+            return; // A game or a film covers the screen: copy nothing.
+        }
         let Some(cap) = &mut self.x.capture else { return };
         if !cap.poll() {
             return;
@@ -995,6 +999,10 @@ impl App {
             if self.x.wifi.take().is_some() {
                 self.x.wifi_s.hide();
             }
+        }
+        if was_open && self.menu.is_none() {
+            // Else the hook would swallow the next Esc of another app.
+            self.unhook_menu();
         }
         if was_open && matches!(self.bar.open_item(), Some(BarItem::Control | BarItem::Clock | BarItem::Wifi)) {
             self.bar.set_open(None);
