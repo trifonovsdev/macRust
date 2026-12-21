@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::NetworkManagement::WiFi::{
     DOT11_SSID, L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS,
     WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces,
@@ -47,6 +47,8 @@ pub struct Snapshot {
     pub service: bool,
     pub interfaces: usize,
     pub networks: Vec<Seen>,
+    /// Windows refused the list: this app may not use the location.
+    pub denied: bool,
     pub scanning: bool,
 }
 
@@ -209,7 +211,10 @@ impl Worker {
             let (guid, n) = self.interface(h);
             snap.interfaces = n;
             if let Some(guid) = guid {
-                snap.networks = self.networks(h, &guid);
+                match self.networks(h, &guid) {
+                    Ok(n) => snap.networks = n,
+                    Err(rc) => snap.denied = rc == ERROR_ACCESS_DENIED.0,
+                }
             }
         }
         if snap != self.snap {
@@ -217,14 +222,14 @@ impl Worker {
         }
     }
 
-    fn networks(&mut self, h: HANDLE, guid: &GUID) -> Vec<Seen> {
+    fn networks(&mut self, h: HANDLE, guid: &GUID) -> Result<Vec<Seen>, u32> {
         unsafe {
             let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
             let rc = WlanGetAvailableNetworkList(h, guid, 0, None, &mut list);
             if rc != 0 || list.is_null() {
                 // Also the answer while the radio is off.
                 self.log_once("list", format!("WlanGetAvailableNetworkList failed ({rc})"));
-                return Vec::new();
+                return Err(rc);
             }
             let n = (*list).dwNumberOfItems as usize;
             let items = std::slice::from_raw_parts((*list).Network.as_ptr(), n);
@@ -241,7 +246,7 @@ impl Worker {
             });
             let out = wifi_logic::merge(seen.collect::<Vec<_>>());
             WlanFreeMemory(list as *const _);
-            out
+            Ok(out)
         }
     }
 

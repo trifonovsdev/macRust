@@ -81,7 +81,7 @@ fn card_h(ctx: &Ctx, n: &NoteView, s: f32) -> f32 {
 /// backdrop (or a plain fill without one) and the lit 1 pt rim. No outer ring
 /// or shadow: none shows around Tahoe's widgets.
 #[allow(clippy::too_many_arguments)]
-fn plate(pm: &mut Pixmap, ctx: &Ctx, bd: Option<&Backdrop>, x: f32, y: f32, w: f32, h: f32, r: f32, s: f32) {
+pub(crate) fn plate(pm: &mut Pixmap, ctx: &Ctx, bd: Option<&Backdrop>, x: f32, y: f32, w: f32, h: f32, r: f32, s: f32) {
     let dark = ctx.theme.dark;
     let shape = Shape { x, y, w, h, r };
     match bd {

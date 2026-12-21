@@ -41,6 +41,8 @@ pub struct WifiState {
     pub scanning: bool,
     /// The WLAN service cannot be reached: no list, only the switch.
     pub unavailable: bool,
+    /// Windows 11 24H2 lists networks only to apps allowed to use the location.
+    pub needs_location: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +54,8 @@ pub enum WifiEvent {
     Scan,
     /// "Other…": join a hidden network.
     Hidden,
+    /// Windows' location permission page.
+    Location,
     Settings,
 }
 
@@ -122,6 +126,7 @@ enum Msg {
     None,
     NoAdapter,
     Unavailable,
+    NeedsLocation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,6 +138,7 @@ enum Row {
     Net(usize),
     OtherHead,
     Message(Msg),
+    Location,
     Hidden,
     Settings,
 }
@@ -149,7 +155,7 @@ impl Row {
     }
 
     fn hoverable(self) -> bool {
-        matches!(self, Row::Net(_) | Row::OtherHead | Row::Hidden | Row::Settings)
+        matches!(self, Row::Net(_) | Row::OtherHead | Row::Location | Row::Hidden | Row::Settings)
     }
 }
 
@@ -227,6 +233,7 @@ impl WifiMenu {
             Radio::Missing => r.extend([Row::Message(Msg::NoAdapter), Row::Sep]),
             Radio::Off => {}
             Radio::On if self.state.unavailable => r.extend([Row::Message(Msg::Unavailable), Row::Sep]),
+            Radio::On if self.state.needs_location => r.extend([Row::Message(Msg::NeedsLocation), Row::Location, Row::Sep]),
             Radio::On => {
                 if self.known_n > 0 {
                     r.push(Row::KnownLabel);
@@ -429,6 +436,10 @@ impl WifiMenu {
                     self.events.push(WifiEvent::Scan);
                 }
             }
+            Row::Location => {
+                self.events.push(WifiEvent::Location);
+                self.close();
+            }
             Row::Hidden => {
                 self.events.push(WifiEvent::Hidden);
                 self.close();
@@ -523,9 +534,11 @@ impl WifiMenu {
                         Msg::None => st.wifi_none,
                         Msg::NoAdapter => st.wifi_no_adapter,
                         Msg::Unavailable => st.wifi_unavailable,
+                        Msg::NeedsLocation => st.wifi_needs_location,
                     };
                     text(pm, t, TEXT_X, FONT, Weight::Regular, menu::disabled(dark), bw - 2.0 * TEXT_X * s);
                 }
+                Row::Location => text(pm, ctx.strings.wifi_allow_location, TEXT_X, FONT, Weight::Regular, primary, bw),
                 Row::Hidden => text(pm, ctx.strings.wifi_hidden, TEXT_X, FONT, Weight::Regular, primary, bw),
                 Row::Settings => text(pm, ctx.strings.wifi_settings, TEXT_X, FONT, Weight::Regular, primary, bw),
             }
@@ -622,7 +635,7 @@ mod tests {
     }
 
     fn on(nets: Vec<Network>) -> WifiState {
-        WifiState { radio: Radio::On, networks: nets, scanning: false, unavailable: false }
+        WifiState { radio: Radio::On, networks: nets, scanning: false, unavailable: false, needs_location: false }
     }
 
     /// Screen point (window px) inside row `i` at body x `bx` pt.
@@ -724,5 +737,16 @@ mod tests {
         assert!(m.animating() && !m.finished());
         m.update(0.11);
         assert!(m.finished());
+    }
+
+    #[test]
+    fn a_missing_location_permission_offers_its_page() {
+        let st = WifiState { needs_location: true, radio: Radio::On, networks: Vec::new(), scanning: false, unavailable: false };
+        let mut m = WifiMenu::new(st, 1.0);
+        assert_eq!(m.rows(), vec![Row::Header, Row::Sep, Row::Message(Msg::NeedsLocation), Row::Location, Row::Sep, Row::Settings]);
+        let (x, y) = at(&m, Row::Location, 40.0);
+        m.mouse_move(x, y);
+        m.mouse_up(x, y);
+        assert_eq!(m.events, vec![WifiEvent::Location]);
     }
 }

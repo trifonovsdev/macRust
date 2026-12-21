@@ -3,6 +3,7 @@
 //! Windows host only moves pixels to layered windows and feeds input back.
 
 pub mod anim;
+pub mod appmenu;
 pub mod dock;
 pub mod extras;
 pub mod files;
@@ -11,6 +12,7 @@ pub mod gfx;
 pub mod glass;
 pub mod launch;
 pub mod glyphs;
+pub mod hud;
 pub mod menu;
 pub mod menubar;
 pub mod panel;

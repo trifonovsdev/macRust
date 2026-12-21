@@ -1,6 +1,7 @@
 //! Windows host for the macRust shell.
 
 mod app;
+mod appmenu;
 mod capture;
 mod catalog;
 mod config;

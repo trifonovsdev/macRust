@@ -1,0 +1,40 @@
+name: Desktop tour (no publication)
+
+# Runs macRust on a hosted Windows desktop and keeps screenshots of every surface.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["qa/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p macrust --release
+      - name: Drive the shell
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./scripts/desktop-tour.ps1 -Exe (Resolve-Path target/release/macrust.exe) -Out tour
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tour
+          path: tour
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macrust-not-a-release
+          path: target/release/macrust.exe
+          retention-days: 5

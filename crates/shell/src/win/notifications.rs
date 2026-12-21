@@ -110,6 +110,10 @@ enum Mode {
     Copy,
 }
 
+fn copy_path() -> PathBuf {
+    std::env::temp_dir().join("macRust").join("wpndatabase.db")
+}
+
 fn open(db: &Path, mode: Mode) -> Result<Connection, String> {
     let conn = match mode {
         Mode::Direct => {
@@ -121,9 +125,10 @@ fn open(db: &Path, mode: Mode) -> Result<Connection, String> {
             })
         }
         Mode::Copy => {
-            let dir = std::env::temp_dir().join("macRust");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let dst = dir.join("wpndatabase.db");
+            let dst = copy_path();
+            if let Some(dir) = dst.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
             std::fs::copy(db, &dst).map_err(|e| e.to_string())?;
             let wal_dst = with_suffix(&dst, "-wal");
             match std::fs::copy(with_suffix(db, "-wal"), &wal_dst) {
@@ -167,7 +172,14 @@ fn run(tx: Sender<Update>, hwnd: isize, msg: u32) {
     loop {
         let st = stamp(&db);
         if last_max.is_none() || st != last_stamp {
-            match poll(&db, &mut mode, &mut last_max, &mut known) {
+            let polled = poll(&db, &mut mode, &mut last_max, &mut known);
+            if mode == Mode::Copy {
+                // Other people's messages must not stay behind in the temp folder.
+                for f in [copy_path(), with_suffix(&copy_path(), "-wal"), with_suffix(&copy_path(), "-shm")] {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            match polled {
                 Ok(updates) => {
                     logged = false;
                     last_stamp = st;

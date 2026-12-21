@@ -12,7 +12,8 @@ use macrust_ui::dock::{Dock, DockConfig, DockEntry, DockEvent, Fallback, Section
 use macrust_ui::genie::{Path as GeniePath, Rect as GenieRect};
 use macrust_ui::scale::{Path as ScalePath, Rect as ScaleRect};
 use macrust_ui::gfx::Image;
-use macrust_ui::menu::{MenuEntry, MenuEvent, PopupMenu};
+use macrust_ui::appmenu;
+use macrust_ui::menu::{MenuEntry, PopupMenu};
 use macrust_ui::menubar::{BarEvent, BarItem, MenuBar, Status};
 use macrust_ui::search::{self, Index, Kind};
 use macrust_ui::spotlight::{Glyph, Row, SpotEvent, Spotlight};
@@ -78,8 +79,13 @@ pub const WM_APP_MEDIA: u32 = WM_APP + 12;
 pub const WM_APP_NOTES: u32 = WM_APP + 13;
 pub const WM_APP_UPDATE: u32 = WM_APP + 14;
 pub const WM_APP_WIFI: u32 = WM_APP + 15;
+pub const WM_APP_APPMENU: u32 = WM_APP + 30;
 // WM_APP + 17 and + 18 are minbutton::WM_APP_PRESS / WM_APP_RELEASE, + 19 is scale::WM_APP_SCALE.
 
+#[path = "menus.rs"]
+mod menus;
+#[path = "volume.rs"]
+mod volume;
 #[path = "panels.rs"]
 mod panels;
 #[path = "report.rs"]
@@ -104,6 +110,7 @@ const TIMER_BACKDROP: usize = 7;
 const TIMER_WORKAREA: usize = 8;
 const TIMER_FULLSCREEN: usize = 9;
 const TIMER_MEDIA_DOCK: usize = 10;
+const TIMER_HUD: usize = 20;
 /// Live glass refresh: 30 Hz is smooth enough for what moves behind glass.
 const BACKDROP_MS: u32 = 33;
 const HOTKEY_SEARCH: i32 = 1;
@@ -133,8 +140,6 @@ const T_SHOW_ALL: u32 = 32;
 const T_QUIT_APP: u32 = 33;
 const T_MINIMIZE: u32 = 40;
 const T_ZOOM: u32 = 41;
-const T_LEFT: u32 = 42;
-const T_RIGHT: u32 = 43;
 const T_CENTER: u32 = 44;
 const T_BRING_ALL: u32 = 45;
 const T_DOCK_OPEN: u32 = 50;
@@ -145,6 +150,8 @@ const T_DOCK_REVEAL: u32 = 54;
 const T_DOCK_QUIT: u32 = 55;
 const T_EMPTY_TRASH: u32 = 56;
 const T_WINDOW_BASE: u32 = 1000;
+/// Eight tags, one per part of `winops::tile`.
+const T_TILE_BASE: u32 = 2000;
 
 // Shared with the hook callbacks, which run on this thread but outside `App`.
 static WINDOWS_PENDING: AtomicBool = AtomicBool::new(false);
@@ -266,6 +273,10 @@ pub struct App {
     own_pid: u32,
     /// Tray, Control Center, Notification Center, banners (panels.rs).
     x: panels::Extras,
+    /// Menus of the active app and submenus (menus.rs).
+    m: menus::Menus,
+    /// Volume keys and their indicator (volume.rs).
+    v: volume::Volume,
     /// Minimize into and restore out of Dock icons: the Scale effect
     /// (scale.rs) or the Genie (genie.rs), by `minimize_effect`.
     use_scale: bool,
@@ -343,7 +354,7 @@ fn writable(p: *const core::ffi::c_void, len: usize) -> bool {
 
 fn in_menu(p: POINT) -> bool {
     let r: Vec<i32> = MENU_RECT.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    p.x >= r[0] && p.x < r[2] && p.y >= r[1] && p.y < r[3]
+    (p.x >= r[0] && p.x < r[2] && p.y >= r[1] && p.y < r[3]) || menus::in_submenu(p)
 }
 
 /// While a menu is open: a click anywhere else closes it (the menu window never
@@ -367,7 +378,7 @@ unsafe extern "system" fn ll_keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     if code >= 0 && matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let vk = VIRTUAL_KEY(info.vkCode as u16);
-        let wanted = if ESC_ONLY.load(Ordering::Relaxed) { vk == VK_ESCAPE } else { matches!(vk, VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE) };
+        let wanted = if ESC_ONLY.load(Ordering::Relaxed) { vk == VK_ESCAPE } else { matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN | VK_ESCAPE) };
         if wanted {
             notify(WM_APP_MENUKEY, vk.0 as usize);
             return LRESULT(1);
@@ -535,6 +546,7 @@ impl App {
         let use_scale = true;
         let genie = Genie::new(dock_s.hwnd, extras.capture.is_some(), false);
         let scale = Scale::new(dock_s.hwnd, bar_s.hwnd, use_scale);
+        let bar_s_hwnd = bar_s.hwnd;
         let mut app = Self {
             ctx,
             settings,
@@ -590,6 +602,8 @@ impl App {
             taskbar_msg,
             own_pid: unsafe { GetCurrentProcessId() },
             x: extras,
+            m: menus::Menus::new(bar_s_hwnd),
+            v: volume::Volume::new(),
             use_scale,
             scale,
             genie,
@@ -624,6 +638,9 @@ impl App {
             if app.x.capture.is_some() {
                 SetTimer(Some(app.bar_s.hwnd), TIMER_BACKDROP, BACKDROP_MS, None);
             }
+        }
+        if app.settings.volume_hud {
+            app.v.grab(app.bar_s.hwnd);
         }
         app.schedule_clock();
         app.observe_fullscreen(true);
@@ -692,7 +709,7 @@ impl App {
             return;
         }
         unsafe {
-            for t in [TIMER_CLOCK, TIMER_STATUS, TIMER_WINDOWS, TIMER_BACKDROP, TIMER_WORKAREA, TIMER_FULLSCREEN, TIMER_MEDIA_DOCK] {
+            for t in [TIMER_CLOCK, TIMER_STATUS, TIMER_WINDOWS, TIMER_BACKDROP, TIMER_WORKAREA, TIMER_FULLSCREEN, TIMER_MEDIA_DOCK, TIMER_HUD] {
                 let _ = KillTimer(Some(self.bar_s.hwnd), t);
             }
         }
@@ -711,6 +728,7 @@ impl App {
         // Apps fall back to Explorer's tray, which got every icon forwarded.
         self.x.tray = None;
         self.unhook_menu();
+        self.v.release(self.bar_s.hwnd);
         unsafe {
             let _ = UnregisterHotKey(Some(self.bar_s.hwnd), HOTKEY_SEARCH);
         }
@@ -952,6 +970,7 @@ impl App {
             let (exe, aumid) = tracker::identify(root);
             self.fg_name = exe.map(|e| tracker::app_name(&mut self.names, &e, aumid.as_deref())).unwrap_or_default();
         }
+        self.foreground_menus();
         self.refresh_status();
     }
 
@@ -960,7 +979,10 @@ impl App {
         let lang_window = self.fg.unwrap_or_else(|| unsafe { GetForegroundWindow() });
         self.net_tick += 1;
         let wifi = if self.net_tick % 5 == 1 { self.net.connected() } else { self.bar.status().wifi };
+        let menus = self.menu_titles();
         let st = Status {
+            own_window_menu: appmenu::has_window_menu(&menus),
+            menus,
             app: self.fg_name.clone(),
             lang: system::input_language(lang_window),
             battery: system::battery(),
@@ -1475,7 +1497,13 @@ impl App {
 
     fn open_menu(&mut self, entries: Vec<MenuEntry>, owner: MenuOwner, anchor: Anchor) {
         let s = self.screen.scale;
+        self.close_subs(0);
         let mut m = PopupMenu::new(entries, 0, s, &self.ctx);
+        let bar_h = self.bar.height_px() as f32;
+        m.limit_height(match anchor {
+            Anchor::Below(_, y) => self.menu_floor() as f32 - y,
+            Anchor::Above(_, bottom) => bottom - bar_h,
+        });
         let (w, h) = m.window_size();
         let (ox, oy) = m.body_offset();
         let (bw, bh) = m.body_size();
@@ -1511,6 +1539,7 @@ impl App {
     fn close_menu(&mut self, animated: bool) {
         self.unhook_menu();
         self.close_panels(animated);
+        self.end_subs(animated);
         if let Some(m) = &mut self.menu {
             if animated {
                 m.close();
@@ -1519,9 +1548,7 @@ impl App {
                 self.menu_s.hide();
             }
         }
-        if matches!(self.menu_owner, Some(MenuOwner::Bar(_)) | Some(MenuOwner::Confirm(_))) {
-            self.bar.set_open(None);
-        }
+        self.bar.set_open(None);
         self.dock.set_menu_open(false);
         self.menu_owner = None;
         self.bar_s.dirty = true;
@@ -1529,9 +1556,10 @@ impl App {
         self.menu_s.dirty = true;
     }
 
-    fn bar_menu(&self, item: BarItem) -> Vec<MenuEntry> {
+    fn bar_menu(&mut self, item: BarItem) -> Vec<MenuEntry> {
         let s = self.ctx.strings;
-        let app = self.fg_name.as_str();
+        let app = self.fg_name.clone();
+        let app = app.as_str();
         let has_fg = self.fg.is_some();
         match item {
             BarItem::Logo => vec![
@@ -1562,16 +1590,25 @@ impl App {
                 MenuEntry::sep(),
                 MenuEntry::item(s.with_app(s.quit, app), T_QUIT_APP).enabled(has_fg).shortcut("Alt+F4"),
             ],
-            _ => vec![
-                MenuEntry::item(s.minimize, T_MINIMIZE).enabled(has_fg).shortcut("Win+↓"),
-                MenuEntry::item(s.zoom, T_ZOOM).enabled(has_fg),
-                MenuEntry::sep(),
-                MenuEntry::item(s.tile_left, T_LEFT).enabled(has_fg).shortcut("Win+←"),
-                MenuEntry::item(s.tile_right, T_RIGHT).enabled(has_fg).shortcut("Win+→"),
-                MenuEntry::item(s.center, T_CENTER).enabled(has_fg),
-                MenuEntry::sep(),
-                MenuEntry::item(s.bring_all, T_BRING_ALL).enabled(has_fg),
-            ],
+            _ => {
+                let mut e = vec![
+                    MenuEntry::item(s.minimize, T_MINIMIZE).enabled(has_fg).shortcut("Win+↓"),
+                    MenuEntry::item(s.zoom, T_ZOOM).enabled(has_fg),
+                    MenuEntry::item(s.center, T_CENTER).enabled(has_fg),
+                    MenuEntry::sep(),
+                    self.tile_menu(has_fg),
+                    MenuEntry::sep(),
+                    MenuEntry::item(s.bring_all, T_BRING_ALL).enabled(has_fg),
+                ];
+                self.menu_windows = self.fg_app().map(|a| a.windows.clone()).unwrap_or_default();
+                if !self.menu_windows.is_empty() {
+                    e.push(MenuEntry::sep());
+                }
+                for (i, &w) in self.menu_windows.iter().enumerate() {
+                    e.push(MenuEntry::item(tracker::title(w), T_WINDOW_BASE + i as u32).checked(self.fg == Some(w)));
+                }
+                e
+            }
         }
     }
 
@@ -1697,7 +1734,7 @@ impl App {
                 }
             }
             T_QUIT_APP => fg_windows.iter().for_each(|&w| winops::close(w)),
-            T_MINIMIZE | T_ZOOM | T_LEFT | T_RIGHT | T_CENTER => {
+            T_MINIMIZE | T_ZOOM | T_CENTER => {
                 if let Some(w) = self.fg {
                     match tag {
                         T_MINIMIZE => match self.dock_key_of(w) {
@@ -1705,8 +1742,6 @@ impl App {
                             None => winops::minimize(w),
                         },
                         T_ZOOM => winops::toggle_zoom(w),
-                        T_LEFT => winops::tile(w, true),
-                        T_RIGHT => winops::tile(w, false),
                         _ => winops::center(w),
                     }
                 }
@@ -1719,10 +1754,23 @@ impl App {
                     winops::activate(w);
                 }
             }
+            t if t >= menus::T_COMMAND_BASE => self.run_command(t),
+            t if (T_TILE_BASE..T_TILE_BASE + 8).contains(&t) => {
+                if let Some(w) = self.fg {
+                    winops::tile(w, t - T_TILE_BASE);
+                }
+            }
+            t if t >= T_WINDOW_BASE && matches!(owner, Some(MenuOwner::Bar(_))) => self.pick_window(t),
             _ => {
                 let Some(MenuOwner::Dock(key)) = owner else { return };
                 self.handle_dock_pick(tag, &key);
             }
+        }
+    }
+
+    fn pick_window(&self, tag: u32) {
+        if let Some(&w) = self.menu_windows.get((tag - T_WINDOW_BASE) as usize) {
+            winops::activate(w);
         }
     }
 
@@ -1764,11 +1812,7 @@ impl App {
                     let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
                 });
             }
-            t if t >= T_WINDOW_BASE => {
-                if let Some(&w) = self.menu_windows.get((t - T_WINDOW_BASE) as usize) {
-                    winops::activate(w);
-                }
-            }
+            t if t >= T_WINDOW_BASE => self.pick_window(t),
             _ => {}
         }
     }
@@ -2035,8 +2079,12 @@ impl App {
                 BarEvent::Open { item, x, bottom } => {
                     self.close_menu(false);
                     self.bar.set_open(Some(item));
-                    let entries = self.bar_menu(item);
-                    self.open_menu(entries, MenuOwner::Bar(item), Anchor::Below(x, bottom));
+                    if let BarItem::Title(i) = item {
+                        self.open_title(i as usize, item, x, bottom);
+                    } else {
+                        let entries = self.bar_menu(item);
+                        self.open_menu(entries, MenuOwner::Bar(item), Anchor::Below(x, bottom));
+                    }
                 }
                 BarEvent::CloseMenus => self.close_menu(true),
                 BarEvent::Click(item) => self.bar_click(item),
@@ -2064,8 +2112,7 @@ impl App {
             }
         }
         self.pump_search_events();
-        let picks: Vec<MenuEvent> = self.menu.as_mut().map(|m| std::mem::take(&mut m.events)).unwrap_or_default();
-        for MenuEvent::Pick(tag) in picks {
+        if let Some(tag) = self.take_menu_events() {
             let owner = self.menu_owner.clone();
             self.close_menu(true);
             self.handle_pick(tag, owner);
@@ -2078,6 +2125,8 @@ impl App {
             || self.spot.animating()
             || self.menu.as_ref().is_some_and(|m| m.animating())
             || self.x.animating()
+            || self.m.animating()
+            || self.v.animating()
     }
 
     pub fn frame(&mut self) {
@@ -2106,6 +2155,8 @@ impl App {
             m.update(dt);
             self.menu_s.dirty = true;
         }
+        self.subs_update(dt);
+        self.hud_update(dt);
         self.extras_update(dt);
         if self.genie.animating() {
             let t = Instant::now();
@@ -2173,6 +2224,8 @@ impl App {
             panels::clear_rows(&mut self.menu_s.pm, self.bar.height_px() - r.y);
             self.menu_s.present();
         }
+        self.subs_render();
+        self.hud_render();
         self.extras_render();
     }
 
@@ -2302,6 +2355,11 @@ impl App {
                 return Some(LRESULT(0));
             }
         }
+        if self.m.owns(hwnd) && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL) {
+            let (x, y) = lparam_point(lp);
+            self.sub_mouse(hwnd, msg, wp, x, y);
+            return Some(LRESULT(0));
+        }
         if msg == self.shell_msg && self.shell_msg != 0 {
             const HSHELL_GETMINRECT: usize = 5;
             return Some(if wp.0 == HSHELL_GETMINRECT { self.min_rect(lp) } else { LRESULT(0) });
@@ -2320,6 +2378,8 @@ impl App {
             self.place_appbars();
             if let Some(t) = &self.x.tray {
                 t.keep_on_top();
+                // The new Explorer was in front for a moment and got the icons.
+                t.announce();
             }
             return Some(LRESULT(0));
         }
@@ -2421,6 +2481,12 @@ impl App {
                     m.mouse_up(x, y);
                 }
             }
+            WM_MOUSEWHEEL if is_menu => {
+                if let Some(m) = &mut self.menu {
+                    m.wheel(((wp.0 >> 16) & 0xffff) as u16 as i16 as f32);
+                    self.menu_s.dirty = true;
+                }
+            }
             WM_MOUSEWHEEL if is_spot => {
                 let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32;
                 self.spot.wheel(delta);
@@ -2491,6 +2557,7 @@ impl App {
                     self.show_search();
                 }
             }
+            WM_HOTKEY if self.volume_key(wp.0 as i32) => {}
             WM_TIMER => match wp.0 {
                 TIMER_CLOCK => {
                     self.refresh_status();
@@ -2516,6 +2583,7 @@ impl App {
                 TIMER_FULLSCREEN if is_bar => self.observe_fullscreen(false),
                 TIMER_MEDIA_DOCK if is_bar => self.sample_media_dock(),
                 TIMER_CARET => self.spot_s.dirty = self.spot.shown(),
+                TIMER_HUD => self.hud_timer(),
                 TIMER_BANNER => self.banner_timer(),
                 TIMER_BACKDROP => self.backdrop_tick(),
                 TIMER_WORKAREA => {
@@ -2546,7 +2614,7 @@ impl App {
             WM_APP_FOREGROUND => {
                 // Alt+Tab or a notification took the foreground: the open menu goes away.
                 let fg = unsafe { GetForegroundWindow() };
-                if (self.menu_owner.is_some() || self.x.panel_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
+                if (self.menu_owner.is_some() || self.m.waiting() || self.x.panel_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
                     self.close_menu(true);
                 }
                 self.refresh_foreground();
@@ -2568,6 +2636,7 @@ impl App {
                 }
             }
             WM_APP_ICON => self.icons_arrived(),
+            WM_APP_APPMENU => self.on_app_menus(),
             WM_APP_TRAY => self.on_tray(),
             WM_APP_MEDIA => self.on_media(),
             WM_APP_NOTES => self.on_notes(),
@@ -2582,14 +2651,15 @@ impl App {
                 let key = match VIRTUAL_KEY(wp.0 as u16) {
                     VK_UP => Key::Up,
                     VK_DOWN => Key::Down,
+                    VK_LEFT => Key::Left,
+                    VK_RIGHT => Key::Right,
                     VK_RETURN => Key::Enter,
                     _ => Key::Escape,
                 };
                 if key == Key::Escape {
                     self.close_menu(true);
-                } else if let Some(m) = &mut self.menu {
-                    m.key(key);
-                    self.menu_s.dirty = true;
+                } else if self.menu.is_some() {
+                    self.menu_key(key);
                 }
             }
             WM_APPBAR => {
@@ -2653,6 +2723,8 @@ impl App {
             || self.spot_s.shown != self.spot.shown()
             || (self.spot_s.dirty && self.spot.shown())
             || self.x.dirty()
+            || self.m.dirty()
+            || self.v.dirty()
     }
 }
 
