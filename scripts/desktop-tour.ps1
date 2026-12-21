@@ -79,6 +79,12 @@ $data = Join-Path $env:APPDATA 'macRust'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 "version = 8`nauto_update = false" | Set-Content (Join-Path $data 'settings.txt')
 
+# Something for the Downloads stack and Finder to show.
+$dl = Join-Path $env:USERPROFILE 'Downloads'
+New-Item -ItemType Directory -Force -Path $dl, "$dl\Photos" | Out-Null
+'one', 'two', 'three' | ForEach-Object { $_ | Set-Content "$dl\$_.txt" }
+Copy-Item "$env:WINDIR\Web\Wallpaper\Windows\*.jpg" $dl -ErrorAction Continue
+
 # Win32 menus (charmap has none, so the registry editor and the event viewer).
 Start-Process regedit.exe
 Start-Process mspaint.exe -ErrorAction Continue
@@ -114,6 +120,25 @@ try {
   Keys @($ESC)
   Point ([int]($W / 2)) 400
 
+  # Eight apps, the separator, Downloads and the Trash, 55 px each.
+  $tile = { param($i) [int]($W / 2 - 260 + 54.8 * $i + $(if ($i -gt 7) { 20 } else { 0 })) }
+  Click (& $tile 8) ($H - 40); Shot 'stack' 2500
+  Click (& $tile 8) ($H - 40); Point ([int]($W / 2)) 400; Shot 'stack-closed'
+
+  Point (& $tile 1) ($H - 40)
+  [Desk]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+  foreach ($k in 1..20) { Point ([int]((& $tile 1) + 9.5 * $k)) ($H - 40 - 2 * $k) }
+  Shot 'dock-drag'
+  [Desk]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+  Point ([int]($W / 2)) 400; Shot 'dock-dropped'
+
+  $sep = [int](((& $tile 7) + (& $tile 8)) / 2)
+  Click $sep ($H - 40) -Right; Shot 'separator-menu'
+  Click ($sep) ($H - 125); Point ([int]($W / 2)) 400; Shot 'dock-hidden' 1500
+  Point ([int]($W / 2)) ($H - 1); Shot 'dock-revealed' 1200
+  Click $sep ($H - 40) -Right; Start-Sleep -Milliseconds 500; Click ($sep) ($H - 125)
+  Point ([int]($W / 2)) 400; Shot 'dock-back' 1200
+
   Click ($W - 60) 12; Shot 'notification-center' 1200
   Keys @($ESC); Start-Sleep 1
 
@@ -133,6 +158,7 @@ try {
 
   Start-Process $Exe -ArgumentList '--files' -ErrorAction Continue
   Start-Sleep 4; Shot 'finder'
+  Start-Process $Exe -ArgumentList '--files', "`"$dl`"" -ErrorAction Continue; Start-Sleep 4
   foreach ($v in 0x32, 0x33, 0x31) { Keys @($CTRL, $v); Shot ('finder-view-{0}' -f ($v - 0x30)) }
 }
 finally {
