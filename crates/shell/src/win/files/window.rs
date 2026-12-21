@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
 };
@@ -76,6 +76,7 @@ use crate::files_logic;
 const CLASS: PCWSTR = w!("macRust.Files");
 const WM_APP_ENUM: u32 = WM_APP + 10;
 const WM_APP_CHANGED: u32 = WM_APP + 11;
+const WM_APP_COLUMN: u32 = WM_APP + 13;
 /// In Win32_UI_Controls, a feature we do not otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
@@ -111,6 +112,11 @@ struct Win {
     watcher: Option<Watcher>,
     watched: u64,
     listing: Gate,
+    /// Listings for the other columns of the column view, by request number.
+    columns: HashMap<u64, String>,
+    column_tx: Sender<Batch>,
+    column_rx: Receiver<Batch>,
+    column_next: u64,
     /// Closed while operations still run for it: hidden until they end.
     closing: bool,
     last_refresh: Option<Instant>,
@@ -658,6 +664,7 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
     b.root_names = roots;
     b.list.kinds.map = kinds;
     let (tx, rx) = channel();
+    let (column_tx, column_rx) = channel();
     let win = Win {
         hwnd,
         b,
@@ -679,6 +686,10 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         watcher: None,
         watched: 0,
         listing: Gate::default(),
+        columns: HashMap::new(),
+        column_tx,
+        column_rx,
+        column_next: 0,
         closing: false,
         last_refresh: None,
         last_tick: Instant::now(),
@@ -907,6 +918,9 @@ impl Win {
                 if unsafe { SetTimer(Some(self.hwnd), T_ANIM, interval, None) } != 0 { interval } else { 0 }
             };
         }
+        if !self.closing {
+            self.list_columns(sh);
+        }
         let title = self.b.title();
         (title != self.title).then(|| {
             self.title = title.to_string();
@@ -1048,6 +1062,39 @@ impl Win {
         }
     }
 
+    fn list_columns(&mut self, sh: &mut Shared) {
+        for path in self.b.column_requests() {
+            self.column_next += 1;
+            let id = self.column_next;
+            let started = fsenum::spawn(fsenum::Job {
+                path: path.clone(),
+                generation: id,
+                // A column arrives whole, in one batch.
+                refresh: true,
+                current: Arc::new(AtomicU64::new(id)),
+                known: fsenum::known_kinds(&sh.kinds),
+                tx: self.column_tx.clone(),
+                notify: self.hwnd,
+                msg: WM_APP_COLUMN,
+            });
+            if started {
+                self.columns.insert(id, path);
+            } else {
+                self.b.column_loaded(&path, Vec::new(), Vec::new(), true);
+            }
+        }
+    }
+
+    fn column_batches(&mut self, sh: &mut Shared) {
+        while let Ok(b) = self.column_rx.try_recv() {
+            let Some(path) = self.columns.remove(&b.generation) else { continue };
+            for (k, v) in &b.kinds {
+                sh.kinds.insert(k.clone(), v.clone());
+            }
+            self.b.column_loaded(&path, b.entries, b.kinds, b.error.is_some());
+        }
+    }
+
     fn schedule_refresh(&mut self) {
         let since = self.last_refresh.map(|t| t.elapsed().as_millis()).unwrap_or(u128::MAX);
         let wait = if since >= REFRESH_MIN_MS { 200 } else { (REFRESH_MIN_MS - since).max(200) as u32 };
@@ -1068,6 +1115,7 @@ fn client_to_screen(hwnd: HWND, x: f32, y: f32) -> POINT {
 
 const ID_ICONS: u32 = 1;
 const ID_LIST: u32 = 2;
+const ID_COLUMNS: u32 = 3;
 const ID_SORT: u32 = 10;
 const ID_FOLDERS_FIRST: u32 = 14;
 const ID_HIDDEN: u32 = 20;
@@ -1105,6 +1153,7 @@ fn background_extras(b: &Browser) -> Vec<Extra> {
         Extra::Separator,
         Extra::Item { id: ID_ICONS, label: format!("{}\tCtrl+1", s.view_icons), checked: b.view == View::Icons },
         Extra::Item { id: ID_LIST, label: format!("{}\tCtrl+2", s.view_list), checked: b.view == View::List },
+        Extra::Item { id: ID_COLUMNS, label: format!("{}\tCtrl+3", s.view_columns), checked: b.view == View::Columns },
         Extra::Sub {
             label: s.sort_by.into(),
             items: vec![
@@ -1131,6 +1180,7 @@ fn own_command(b: &mut Browser, id: u32) -> Vec<Action> {
     match id {
         ID_ICONS => b.set_view(View::Icons),
         ID_LIST => b.set_view(View::List),
+        ID_COLUMNS => b.set_view(View::Columns),
         i if (ID_SORT..ID_SORT + 4).contains(&i) => {
             let c = [Column::Name, Column::Modified, Column::Size, Column::Kind][(i - ID_SORT) as usize];
             b.sort_by(c)
@@ -1598,6 +1648,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        m if m == WM_APP_COLUMN => {
+            with_win(hwnd, |w, sh| w.column_batches(sh));
+            finish(hwnd);
+            Some(LRESULT(0))
+        }
         m if m == WM_APP_CHANGED => {
             with_win(hwnd, |w, _| {
                 if wp.0 as u64 == w.watched {
@@ -1661,9 +1716,25 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // A notch (120) animates; a precision touchpad sends small
             // deltas that apply at once so the content tracks the fingers.
             let smooth = delta as i32 % 120 == 0;
+            let sideways = mods().shift;
             with_win(hwnd, |w, _| {
                 let line = 20.0 * w.b.scale;
-                w.b.wheel(-delta / 120.0 * lines.clamp(1, 20) as f32 * line, smooth);
+                let by = -delta / 120.0 * lines.clamp(1, 20) as f32 * line;
+                if sideways {
+                    w.b.hwheel(by, smooth);
+                } else {
+                    w.b.wheel(by, smooth);
+                }
+            });
+            finish(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_MOUSEHWHEEL => {
+            // Positive means right.
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32;
+            with_win(hwnd, |w, _| {
+                let step = 60.0 * w.b.scale;
+                w.b.hwheel(delta / 120.0 * step, delta as i32 % 120 == 0);
             });
             finish(hwnd);
             Some(LRESULT(0))

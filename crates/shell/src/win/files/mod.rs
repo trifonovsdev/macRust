@@ -118,7 +118,13 @@ fn load_options() -> Options {
         let (k, v) = (k.trim(), v.trim());
         let b = matches!(v, "1" | "true" | "on" | "yes");
         match k {
-            "view" => o.view = if v == "list" { View::List } else { View::Icons },
+            "view" => {
+                o.view = match v {
+                    "list" => View::List,
+                    "columns" => View::Columns,
+                    _ => View::Icons,
+                }
+            }
             "sort" => {
                 o.sort.column = match v {
                     "modified" => Column::Modified,
@@ -149,7 +155,11 @@ fn write_options(path: &Path, o: &Options) {
     };
     let text = format!(
         "# macRust file manager. Ctrl+Shift+. shows hidden files.\nview = {}\nsort = {col}\nascending = {}\nfolders_first = {}\nshow_hidden = {}\npath_bar = {}\npreview = {}\nwidth = {}\nheight = {}\n",
-        if o.view == View::List { "list" } else { "icons" },
+        match o.view {
+            View::Icons => "icons",
+            View::List => "list",
+            View::Columns => "columns",
+        },
         o.sort.ascending,
         o.sort.folders_first,
         o.hidden,

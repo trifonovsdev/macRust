@@ -218,6 +218,18 @@ pub fn grid_glyph(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, c: Color, lw: f32) 
 }
 
 /// Three rows with bullets: list view.
+/// Three columns in a rounded frame.
+pub fn columns_glyph(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, c: Color, lw: f32) {
+    let (w, h) = (s, s * 0.82);
+    let (x, y) = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
+    if let Some(p) = crate::gfx::surface(x, y, w, h, s * 0.16) {
+        crate::gfx::stroke(pm, &p, c, lw);
+    }
+    for i in 1..3 {
+        crate::gfx::fill_rect(pm, (x + w * i as f32 / 3.0 - lw / 2.0).round(), y, lw.round().max(1.0), h.round(), c);
+    }
+}
+
 pub fn list_glyph(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, c: Color, lw: f32) {
     for i in -1..=1 {
         let y = cy + i as f32 * s * 0.32;

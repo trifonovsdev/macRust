@@ -64,6 +64,10 @@ pub const LABEL_FONT: f32 = 12.0;
 pub const LABEL_LINE: f32 = 15.0;
 pub const GRID_PAD: f32 = 10.0;
 
+/// Column view; not measured on macOS, chosen to fit the list row metrics.
+pub const COLUMN_W: f32 = 220.0;
+pub const PREVIEW_COLUMN_W: f32 = 260.0;
+
 pub const PATHBAR_H: f32 = 26.0;
 pub const STATUS_H: f32 = 26.0;
 pub const STATUS_FONT: f32 = 11.0;
@@ -109,6 +113,7 @@ impl Rect {
 pub enum View {
     Icons,
     List,
+    Columns,
 }
 
 /// Where everything is in the window, in pixels.
@@ -144,9 +149,10 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
     let mut x = w - RIGHT_PAD * s;
     let search_w = SEARCH_W * s;
     // A narrow window drops the search field width before anything else.
-    let can_preview = w >= 760.0 * s;
+    // Column view has its own preview column.
+    let can_preview = w >= 760.0 * s && view != View::Columns;
     let preview_space = if can_preview { bh + TOOL_GAP * s } else { 0.0 };
-    let room = x - preview_space - nav.right() - 3.0 * TOOL_GAP * s - 2.0 * SEG_W * s - bh - 120.0 * s;
+    let room = x - preview_space - nav.right() - 3.0 * TOOL_GAP * s - 3.0 * SEG_W * s - bh - 120.0 * s;
     let search_w = search_w.min(room).max(100.0 * s);
     x -= search_w;
     let search = Rect::new(x, cy - bh / 2.0, search_w, bh);
@@ -158,8 +164,8 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
     };
     x -= TOOL_GAP * s + bh;
     let new_folder = Rect::new(x, cy - bh / 2.0, bh, bh);
-    x -= TOOL_GAP * s + 2.0 * SEG_W * s;
-    let view_seg = Rect::new(x, cy - bh / 2.0, 2.0 * SEG_W * s, bh);
+    x -= TOOL_GAP * s + 3.0 * SEG_W * s;
+    let view_seg = Rect::new(x, cy - bh / 2.0, 3.0 * SEG_W * s, bh);
     let bottom_h = (STATUS_H + if pathbar { PATHBAR_H } else { 0.0 }) * s;
     let status = Rect::new(col_x, h - STATUS_H * s, toolbar.w, STATUS_H * s);
     let pathbar = Rect::new(col_x, status.y - if pathbar { PATHBAR_H * s } else { 0.0 }, toolbar.w, if pathbar { PATHBAR_H * s } else { 0.0 });
