@@ -90,7 +90,8 @@ const TICK: Duration = Duration::from_millis(250);
 const VOLUME_EVERY: Duration = Duration::from_secs(1);
 const PLAYING_EVERY: Duration = Duration::from_secs(1);
 const NET_EVERY: Duration = Duration::from_secs(3);
-const BRIGHTNESS_EVERY: Duration = Duration::from_secs(5);
+// `Refresh` reads it whenever Control Center opens.
+const BRIGHTNESS_EVERY: Duration = Duration::from_secs(60);
 // A display without DDC/CI is probed rarely: each probe can take hundreds of ms.
 const BRIGHTNESS_RETRY: Duration = Duration::from_secs(60);
 
@@ -221,7 +222,11 @@ impl Worker {
 
     fn step(&mut self, cmds: Vec<Command>, due: &mut Due) {
         let mut snap = self.current.clone();
-        let mut force = !cmds.is_empty();
+        // Radios, Wi-Fi, DDC/CI and the media session take up to hundreds of
+        // ms: a dragged volume slider must not wait for them.
+        let quick = cmds.iter().all(|c| matches!(c, Command::SetVolume(_) | Command::SetMuted(_) | Command::SetBrightness(_)));
+        let commanded = !cmds.is_empty();
+        let mut force = commanded && !quick;
         // Sliders fire many commands: only the last value of each is applied.
         let mut volume = None;
         let mut brightness = None;
@@ -250,7 +255,7 @@ impl Worker {
         }
 
         let now = Instant::now();
-        if force || now >= due.volume {
+        if commanded || now >= due.volume {
             let (v, m) = self.read_volume();
             snap.volume = v;
             snap.muted = m;

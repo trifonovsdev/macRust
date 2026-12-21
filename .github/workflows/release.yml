@@ -29,6 +29,15 @@ jobs:
           }
       - uses: actions/checkout@v4
         if: steps.assets.outputs.build_required == 'true'
+      # A build under a wrong tag would be downloaded again after every start.
+      - name: Check that the tag names the crate version
+        if: steps.assets.outputs.build_required == 'true'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:RELEASE_TAG) { throw "Tag $env:RELEASE_TAG does not match version $version" }
       - name: Install the pinned toolchain (rust-toolchain.toml)
         if: steps.assets.outputs.build_required == 'true'
         run: rustup show active-toolchain || rustup toolchain install

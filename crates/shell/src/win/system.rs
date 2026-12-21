@@ -409,6 +409,14 @@ fn enable_shutdown_privilege() {
     }
 }
 
+/// A presentation or an exclusive fullscreen game: Windows holds its own
+/// toasts back then, and so do we. Not Do Not Disturb: the README tells people
+/// to turn that on to see only our banners.
+pub fn banners_unwelcome() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_PRESENTATION_MODE || s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
 pub enum Power {
     Sleep,
     Restart,
@@ -422,8 +430,8 @@ pub fn power(action: Power) {
         let reason = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
         let r = match action {
             Power::Sleep => {
-                let _ = SetSuspendState(false, false, false);
-                Ok(())
+                enable_shutdown_privilege();
+                if SetSuspendState(false, false, false) { Ok(()) } else { Err(windows::core::Error::from_thread()) }
             }
             Power::Lock => LockWorkStation(),
             Power::LogOut => ExitWindowsEx(EWX_LOGOFF, reason),

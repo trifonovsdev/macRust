@@ -114,7 +114,11 @@ fn open(db: &Path, mode: Mode) -> Result<Connection, String> {
     let conn = match mode {
         Mode::Direct => {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-            Connection::open_with_flags(db, flags)
+            // SQLite opens lazily; a denied -shm shows up only at the first read.
+            Connection::open_with_flags(db, flags).and_then(|c| {
+                c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+                Ok(c)
+            })
         }
         Mode::Copy => {
             let dir = std::env::temp_dir().join("macRust");
@@ -213,9 +217,13 @@ fn poll(db: &Path, mode: &mut Mode, last_max: &mut Option<i64>, known: &mut Vec<
             out.push(Update::Initial(toasts));
         }
         Some(prev) => {
+            // The maximum first: a toast committed between the two reads is
+            // then returned again next time instead of being skipped for good.
+            let max = max_id(&conn).ok();
             let mut fresh = query(&conn, "n.Type = 'toast' AND n.Id > ?1", Some(prev), usize::MAX)?;
+            fresh.retain(|t| !known.contains(&t.id));
             fresh.sort_by_key(|t| t.id);
-            if let Some(m) = max_id(&conn).ok().filter(|m| *m > prev) {
+            if let Some(m) = max.filter(|m| *m > prev) {
                 *last_max = Some(m);
             }
             if !known.is_empty() {
@@ -455,7 +463,8 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Accepts `file:///C:/x.png` and plain drive paths; remote or relative sources are ignored.
+/// Accepts `file:///C:/x.png` and plain drive paths; remote or relative
+/// sources are ignored (opening a network path would send the user's hash there).
 fn src_to_path(src: &str) -> Option<PathBuf> {
     let raw = match src.get(..8).filter(|p| p.eq_ignore_ascii_case("file:///")) {
         Some(_) => percent_decode(&src[8..]),
@@ -463,8 +472,7 @@ fn src_to_path(src: &str) -> Option<PathBuf> {
     };
     let b = raw.as_bytes();
     let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\');
-    let unc = raw.starts_with("\\\\");
-    (drive || unc).then(|| PathBuf::from(raw.replace('/', "\\")))
+    drive.then(|| PathBuf::from(raw.replace('/', "\\")))
 }
 
 fn percent_decode(s: &str) -> String {

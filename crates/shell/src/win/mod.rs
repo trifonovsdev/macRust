@@ -160,6 +160,9 @@ pub fn run() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    if update::check_probation() {
+        return;
+    }
     if let Some(from) = &updated_from {
         log(format!("updated from {from} to {}", env!("CARGO_PKG_VERSION")));
         // The old process's watchdog restores the taskbar when it sees that
@@ -248,5 +251,6 @@ fn alert(text: &str) {
 fn finish() {
     with_app(|a| a.shutdown());
     log("stopped");
+    update::confirm_healthy();
     update::relaunch_if_pending();
 }
