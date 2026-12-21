@@ -725,6 +725,8 @@ pub enum Extra {
 pub enum Pick {
     Nothing,
     Rename,
+    /// Ours to run: the folder watchers must let go of the volume first.
+    Eject,
     Ours(u32),
     /// The shell ran the command.
     Shell,
@@ -844,6 +846,8 @@ pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[
             let v = verb(cm, id).unwrap_or_default();
             if v.eq_ignore_ascii_case("rename") {
                 Pick::Rename
+            } else if v.eq_ignore_ascii_case("eject") {
+                Pick::Eject
             } else {
                 if let Err(e) = invoke(cm, hwnd, id, folder, pt) {
                     trace(format!("context menu: command failed 0x{:08x}", e.code().0));
@@ -859,6 +863,7 @@ pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[
         match pick {
             Pick::Nothing => "dismissed",
             Pick::Rename => "rename",
+            Pick::Eject => "eject",
             Pick::Ours(_) => "own command",
             Pick::Shell => "shell command",
         },

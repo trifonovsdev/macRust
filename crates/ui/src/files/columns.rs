@@ -189,7 +189,7 @@ impl Browser {
             return;
         }
         self.stale_columns();
-        if self.load == Load::Done && self.list.filter().is_empty() {
+        if self.load == Load::Done && self.list.filter().is_empty() && !self.searching_deep() {
             let c = self.miller.cache.entry(key_of(&self.path)).or_default();
             c.list.kinds.map = self.list.kinds.map.clone();
             c.list.kinds.folder = self.list.kinds.folder.clone();
@@ -301,7 +301,10 @@ impl Browser {
                     self.ensure_visible(p);
                     self.press = Some(Press::Item { name, x, y, solo: false, label: false, narrow: false });
                 }
-                None => self.select_when_seen = Some((name, false)),
+                None => {
+                    self.select_after_gone = None;
+                    self.select_when_seen = Some((name, false));
+                }
             }
         }
         out

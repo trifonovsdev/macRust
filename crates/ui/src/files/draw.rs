@@ -288,11 +288,14 @@ impl Browser {
             gfx::fill_rect(pm, c.x, c.y, c.w, c.h, fade(p.content, 0.21 * (1.0 - self.motion.contents.value)));
         }
         self.draw_toolbar(pm, ctx, &f, &p);
+        if f.scope.h > 0.0 {
+            self.draw_scope(pm, ctx, &f, &p);
+        }
         if self.view == View::List {
             self.draw_header(pm, ctx, &f, &p);
         } else if self.scroll_y() > 0.0 {
             // Content scrolled under the toolbar gets an edge, as in Tahoe.
-            gfx::fill_rect(pm, f.content.x, f.toolbar.bottom(), f.content.w, f.s.max(1.0).round(), p.separator);
+            gfx::fill_rect(pm, f.content.x, f.content.y, f.content.w, f.s.max(1.0).round(), p.separator);
         }
         if self.view != View::Columns && (f.preview.w > 0.0 || self.motion.inspector(false) > 0.0) {
             self.draw_inspector(pm, ctx, &f, &p);
@@ -589,7 +592,9 @@ impl Browser {
                 21 => self.strings.not_ready,
                 _ => self.strings.cannot_open,
             }),
-            Load::Done if self.list.is_empty() && !self.list.filter().is_empty() => Some(self.strings.no_matches),
+            Load::Done if self.list.is_empty() && (!self.list.filter().is_empty() || self.searching_deep()) => {
+                Some(self.strings.no_matches)
+            }
             Load::Done if self.list.is_empty() => Some(self.strings.empty),
             _ => None,
         };
@@ -658,8 +663,17 @@ impl Browser {
                         }
                         let tx = (ix + isz + 6.0 * s).round();
                         let max = x0 + cw - tx - 6.0 * s;
-                        let name = ellipsize_middle(&ctx.text, &e.name, fs, Weight::Regular, max);
+                        let name = ellipsize_middle(&ctx.text, model::leaf(&e.name), fs, Weight::Regular, max);
                         ctx.text.draw(pm, &name, tx, base, fs, Weight::Regular, fg, clip);
+                        // A search result also says which folder it is in.
+                        if let Some(dir) = model::parent(&e.name) {
+                            let at = tx + ctx.text.measure(&name, fs, Weight::Regular) + 8.0 * s;
+                            let room = x0 + cw - at - 6.0 * s;
+                            if room > 24.0 * s {
+                                let dir = ellipsize_middle(&ctx.text, &dir, fs, Weight::Regular, room);
+                                ctx.text.draw(pm, &dir, at.round(), base, fs, Weight::Regular, fg2, clip);
+                            }
+                        }
                     }
                     Column::Modified => {
                         let d = format::date(e.modified, self.now, self.tz, self.strings.ru);
@@ -807,7 +821,7 @@ impl Browser {
                 continue;
             }
             let max_w = g.pitch_x - 8.0 * s;
-            let lines = label_lines(&ctx.text, &e.name, fs, max_w);
+            let lines = label_lines(&ctx.text, model::leaf(&e.name), fs, max_w);
             let mut ly = tile.bottom() + layout::LABEL_GAP * s;
             let cx = c.x + cell.x + cell.w / 2.0;
             for l in &lines {
@@ -1022,6 +1036,28 @@ impl Browser {
         }
     }
 
+    fn draw_scope(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
+        let s = f.s;
+        let bar = f.scope;
+        gfx::fill_rect(pm, bar.x, bar.y, bar.w, bar.h, p.content);
+        gfx::fill_rect(pm, bar.x, bar.bottom() - s.max(1.0).round(), bar.w, s.max(1.0).round(), p.separator);
+        let fs = layout::HEADER_FONT * s;
+        let base = baseline(&ctx.text, bar.y + bar.h / 2.0, fs);
+        ctx.text.draw(pm, self.strings.search_in, (bar.x + 16.0 * s).round(), base, fs, Weight::Medium, p.secondary, None);
+        let buttons = layout::scope_buttons(bar, s);
+        let items = [(Hit::ScopeFolder, self.strings.this_folder, false), (Hit::ScopeSubfolders, self.strings.subfolders, true)];
+        for (r, (hit, label, deep)) in buttons.into_iter().zip(items) {
+            let on = self.deep.wanted == deep;
+            if on || self.hover == hit {
+                rounded(pm, snap(r), r.h / 2.0, if on { p.control_on } else { p.hover });
+            }
+            let weight = if on { Weight::Medium } else { Weight::Regular };
+            let t = ctx.text.ellipsize(label, fs, weight, r.w - 12.0 * s);
+            let w = ctx.text.measure(&t, fs, weight);
+            ctx.text.draw(pm, &t, (r.x + (r.w - w) / 2.0).round(), base, fs, weight, if on { p.label } else { p.secondary }, None);
+        }
+    }
+
     fn draw_header(&self, pm: &mut Pixmap, ctx: &Ctx, f: &Frame, p: &Pal) {
         let s = f.s;
         let h = f.header;
@@ -1088,9 +1124,15 @@ impl Browser {
             }
             gfx::fill_rect(pm, f.status.x, f.status.y.round(), f.status.w, t, p.separator);
         }
-        let text = match self.load {
-            Load::Loading if self.list.is_empty() => self.strings.loading.to_string(),
-            _ => format::status(self.list.len(), self.list.selected_count(), self.free, self.strings.ru),
+        let status = || format::status(self.list.len(), self.list.selected_count(), self.free, self.strings.ru);
+        let text = if self.searching_deep() && self.deep.running {
+            format!("{} {}", self.strings.searching, status())
+        } else if self.deep.truncated {
+            format!("{} {}", self.strings.search_capped, self.list.len())
+        } else if self.load == Load::Loading && self.list.is_empty() {
+            self.strings.loading.to_string()
+        } else {
+            status()
         };
         let tw = ctx.text.measure(&text, fs, Weight::Regular);
         let x = f.status.x + (f.status.w - tw) / 2.0;

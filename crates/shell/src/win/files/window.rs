@@ -16,6 +16,7 @@ use macrust_ui::files::format::Civil;
 use macrust_ui::files::layout::View;
 use macrust_ui::files::model::{self, Column};
 use macrust_ui::files::refresh::Gate;
+use macrust_ui::files::view::deep::SearchCommand;
 use macrust_ui::files::view::{Load, vk};
 use macrust_ui::files::{Action, Browser, Hit};
 use macrust_ui::genie::Dir;
@@ -77,6 +78,7 @@ const CLASS: PCWSTR = w!("macRust.Files");
 const WM_APP_ENUM: u32 = WM_APP + 10;
 const WM_APP_CHANGED: u32 = WM_APP + 11;
 const WM_APP_COLUMN: u32 = WM_APP + 13;
+const WM_APP_SEARCH: u32 = WM_APP + 14;
 /// In Win32_UI_Controls, a feature we do not otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
@@ -117,6 +119,10 @@ struct Win {
     column_tx: Sender<Batch>,
     column_rx: Receiver<Batch>,
     column_next: u64,
+    /// The running search's number; 0 cancels it.
+    search: Arc<AtomicU64>,
+    search_tx: Sender<fsenum::Found>,
+    search_rx: Receiver<fsenum::Found>,
     /// Closed while operations still run for it: hidden until they end.
     closing: bool,
     last_refresh: Option<Instant>,
@@ -665,6 +671,7 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
     b.list.kinds.map = kinds;
     let (tx, rx) = channel();
     let (column_tx, column_rx) = channel();
+    let (search_tx, search_rx) = channel();
     let win = Win {
         hwnd,
         b,
@@ -690,6 +697,9 @@ pub(super) fn open_at(path: Option<String>, select: Option<String>, origin: Opti
         column_tx,
         column_rx,
         column_next: 0,
+        search: Arc::new(AtomicU64::new(0)),
+        search_tx,
+        search_rx,
         closing: false,
         last_refresh: None,
         last_tick: Instant::now(),
@@ -920,6 +930,7 @@ impl Win {
         }
         if !self.closing {
             self.list_columns(sh);
+            self.run_search(sh);
         }
         let title = self.b.title();
         (title != self.title).then(|| {
@@ -945,6 +956,13 @@ impl Win {
     fn start_listing(&mut self, sh: &mut Shared, refresh: bool) {
         if self.closing {
             return;
+        }
+        if refresh && self.b.searching_deep() {
+            self.b.search_again();
+            return;
+        }
+        if !refresh {
+            self.search.store(0, Ordering::Relaxed);
         }
         if refresh {
             if !self.listing.refresh() {
@@ -994,6 +1012,7 @@ impl Win {
     fn release_folder(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.generation += 1;
         self.current.store(self.generation, Ordering::Relaxed);
+        self.search.store(0, Ordering::Relaxed);
         self.listing = Gate::default();
         self.watcher.take().and_then(Watcher::close)
     }
@@ -1092,6 +1111,41 @@ impl Win {
                 sh.kinds.insert(k.clone(), v.clone());
             }
             self.b.column_loaded(&path, b.entries, b.kinds, b.error.is_some());
+        }
+    }
+
+    fn run_search(&mut self, sh: &mut Shared) {
+        match self.b.search_command() {
+            Some(SearchCommand::Start { id, root, query, hidden }) => {
+                // The folder's own listing must not mix into the results.
+                drop(self.release_folder());
+                self.search.store(id, Ordering::Relaxed);
+                let started = fsenum::search(fsenum::Search {
+                    id,
+                    root,
+                    query,
+                    hidden,
+                    known: fsenum::known_kinds(&sh.kinds),
+                    current: self.search.clone(),
+                    tx: self.search_tx.clone(),
+                    notify: self.hwnd,
+                    msg: WM_APP_SEARCH,
+                });
+                if !started {
+                    self.b.search_results(id, Vec::new(), Vec::new(), Some(false));
+                }
+            }
+            Some(SearchCommand::Stop(_)) => self.start_listing(sh, false),
+            None => {}
+        }
+    }
+
+    fn search_batches(&mut self, sh: &mut Shared) {
+        while let Ok(f) = self.search_rx.try_recv() {
+            for (k, v) in &f.kinds {
+                sh.kinds.insert(k.clone(), v.clone());
+            }
+            self.b.search_results(f.id, f.entries, f.kinds, f.done);
         }
     }
 
@@ -1287,6 +1341,7 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
                     Pick::Rename => {
                         with_win(hwnd, |w, _| w.b.rename_menu_target());
                     }
+                    Pick::Eject => perform(hwnd, paths.first().cloned().map(Action::Eject).into_iter().collect()),
                     Pick::Shell => {
                         // Shell commands (paste, new, delete) change the folder;
                         // the watcher catches it, this covers a missed notice.
@@ -1653,6 +1708,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             finish(hwnd);
             Some(LRESULT(0))
         }
+        m if m == WM_APP_SEARCH => {
+            with_win(hwnd, |w, sh| w.search_batches(sh));
+            finish(hwnd);
+            Some(LRESULT(0))
+        }
         m if m == WM_APP_CHANGED => {
             with_win(hwnd, |w, _| {
                 if wp.0 as u64 == w.watched {
@@ -1752,7 +1812,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let m = mods();
             // Do not retrigger a toggle on auto-repeat; still permit typing
             // repeated spaces and leave AltGr input alone.
-            if lp.0 & (1 << 30) != 0 && !m.ctrl && (key == vk::SPACE || (m.alt && key == vk::P))
+            if lp.0 & (1 << 30) != 0 && (!m.ctrl && (key == vk::SPACE || (m.alt && key == vk::P)) || m.ctrl && matches!(key, vk::Z | vk::D))
                 && !with_win(hwnd, |w, _| w.b.editing()).unwrap_or(true)
             {
                 return Some(LRESULT(0));
@@ -1856,6 +1916,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 w.stop_client_pacing();
                 w.watcher = None;
                 w.current.store(u64::MAX, Ordering::Relaxed);
+                w.search.store(0, Ordering::Relaxed);
                 let (n, total, worst) = w.frames;
                 if n > 0 {
                     trace(format!("window: closed, render avg {:.1} ms worst {:.1} ms over {n} frames", total / n as f64, worst));

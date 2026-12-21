@@ -3,13 +3,15 @@
 //! message wakes it.
 
 use std::collections::{HashMap, HashSet};
+use std::os::windows::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use macrust_ui::files::model::Entry;
+use macrust_ui::files::model::{self, Entry};
+use macrust_ui::files::search::{self, Walk};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
@@ -292,4 +294,87 @@ impl Watcher {
 /// shell again for them.
 pub fn known_kinds(map: &HashMap<String, String>) -> HashSet<String> {
     map.keys().cloned().collect()
+}
+
+/// Matches of a search through subfolders.
+pub struct Found {
+    pub id: u64,
+    pub entries: Vec<Entry>,
+    pub kinds: Vec<(String, String)>,
+    /// Set on the last batch: whether the cap cut the search short.
+    pub done: Option<bool>,
+}
+
+/// A search to run; it stops as soon as `current` no longer equals `id`.
+pub struct Search {
+    pub id: u64,
+    pub root: String,
+    pub query: String,
+    pub hidden: bool,
+    pub known: HashSet<String>,
+    pub current: Arc<AtomicU64>,
+    pub tx: Sender<Found>,
+    pub notify: HWND,
+    pub msg: u32,
+}
+
+fn read_folder(path: &str) -> Vec<Entry> {
+    let Ok(dir) = std::fs::read_dir(files_logic::verbatim(path)) else { return Vec::new() };
+    dir.filter_map(|d| {
+        let d = d.ok()?;
+        // Comes with the listing: no extra disk access per item.
+        let m = d.metadata().ok()?;
+        let attrs = m.file_attributes();
+        let folder = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        Some(Entry::new(d.file_name().to_string_lossy().into_owned(), folder, m.file_size(), m.last_write_time(), attrs))
+    })
+    .collect()
+}
+
+pub fn search(job: Search) -> bool {
+    let Search { id, root, query, hidden, known, current, tx, notify, msg } = job;
+    let target = hwnd_to_isize(notify);
+    let spawned = std::thread::Builder::new().name("files-search".into()).spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let send = |entries, kinds, done| {
+            if tx.send(Found { id, entries, kinds, done }).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd_from_isize(target)), msg, WPARAM(0), LPARAM(0));
+                }
+            }
+        };
+        let t0 = Instant::now();
+        let mut kinds_known = known;
+        let mut kinds = Vec::new();
+        let mut buf: Vec<Entry> = Vec::new();
+        let mut last = Instant::now();
+        let mut total = 0;
+        let cancelled = || current.load(Ordering::Relaxed) != id;
+        let truncated = Walk { query: &query, show_hidden: hidden, cap: search::CAP }.run(
+            cancelled,
+            |rel| read_folder(&if rel.is_empty() { root.clone() } else { model::join(&root, rel) }),
+            |found| {
+                for e in &found {
+                    if !e.dir && !e.ext.is_empty() && kinds_known.insert(e.ext.clone())
+                        && let Some(k) = kind_name(&e.ext)
+                    {
+                        kinds.push((e.ext.clone(), k));
+                    }
+                }
+                total += found.len();
+                buf.extend(found);
+                if last.elapsed() >= BATCH_INTERVAL {
+                    last = Instant::now();
+                    send(std::mem::take(&mut buf), std::mem::take(&mut kinds), None);
+                }
+            },
+        );
+        if !cancelled() {
+            super::trace(format!("search: {total} found in {} ms", t0.elapsed().as_millis()));
+            send(buf, kinds, Some(truncated));
+        }
+    });
+    spawned.is_ok()
 }
