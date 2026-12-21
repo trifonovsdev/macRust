@@ -1,11 +1,18 @@
-//! The Dock's Win32 side of dragging icons and auto-hiding.
+//! The Dock's Win32 side of dragging icons, auto-hiding and the Downloads
+//! stack.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::windows::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::time::UNIX_EPOCH;
+
+use macrust_ui::stack::{Listed, Stack, StackEvent, StackItem, recent};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CANCELMODE,
+    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, PostMessageW, WH_MOUSE_LL, WM_MBUTTONDOWN,
+    WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDOWN, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     GetCursorPos, KillTimer, SetTimer, WM_MOUSEMOVE, WM_TIMER,
 };
@@ -25,8 +32,16 @@ const TIMER_DOCK_HIDE: usize = 21;
 const SHOW_DWELL_MS: u32 = 200;
 const HIDE_GRACE_MS: u32 = 300;
 
+/// Downloads was read (the listing waits in the channel).
+const WM_APP_STACK_LISTED: u32 = WM_APP + 21;
+const WM_APP_STACK_ICON: u32 = WM_APP + 22;
+const WM_APP_STACK_DISMISS: u32 = WM_APP + 23;
+
 /// The keyboard hook takes only Esc unless a stack is open.
 static DOCK_ARROWS: AtomicBool = AtomicBool::new(false);
+/// Screen rects (left, top, right, bottom) where a click keeps the stack: the
+/// popover and the Downloads icon, whose own click toggles it.
+static STACK_KEEP: [[AtomicI32; 4]; 2] = [const { [const { AtomicI32::new(0) }; 4] }; 2];
 
 pub(super) struct DockExt {
     /// Carries a dragged icon anywhere on screen; the Dock window stays put.
@@ -34,15 +49,94 @@ pub(super) struct DockExt {
     key_hook: Option<HHOOK>,
     /// Summons a hidden Dock: a strip on the bottom edge, so nothing polls.
     strip_s: Surface,
+    stack: Option<Stack>,
+    stack_s: Surface,
+    mouse_hook: Option<HHOOK>,
+    /// Outlives the stack: its answers carry the request id.
+    icons: IconWorker,
+    /// Request id to the file's path and whether a thumbnail was asked.
+    icon_reqs: HashMap<u64, (String, bool)>,
+    next_icon: u64,
+    /// Which listing is wanted; an older answer is dropped.
+    listing: u64,
+    listed_tx: Sender<(u64, Vec<Listed>)>,
+    listed_rx: Receiver<(u64, Vec<Listed>)>,
 }
 
 impl DockExt {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(notify: HWND) -> Self {
+        let (listed_tx, listed_rx) = channel();
         Self {
             ghost_s: Surface::new(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, "macRust dock drag"),
             key_hook: None,
             strip_s: Surface::new(WS_EX_NOACTIVATE, "macRust dock edge"),
+            stack: None,
+            stack_s: Surface::new(WS_EX_NOACTIVATE, "macRust stack"),
+            mouse_hook: None,
+            icons: IconWorker::spawn(notify, WM_APP_STACK_ICON),
+            icon_reqs: HashMap::new(),
+            next_icon: 1,
+            listing: 0,
+            listed_tx,
+            listed_rx,
         }
+    }
+}
+
+/// A click outside the stack closes it, as with menus.
+unsafe extern "system" fn dock_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let down = matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN);
+    if code >= 0 && down {
+        let p = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) }.pt;
+        let inside = STACK_KEEP.iter().any(|r| {
+            let [l, t, rt, b] = [0, 1, 2, 3].map(|i| r[i].load(Ordering::Relaxed));
+            p.x >= l && p.x < rt && p.y >= t && p.y < b
+        });
+        if !inside {
+            notify(WM_APP_STACK_DISMISS, 0);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// Reads a folder's newest entries. Runs off the UI thread: the folder may be
+/// large or on a slow disk.
+fn list_folder(path: &str) -> Vec<Listed> {
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    let age = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let Ok(dir) = std::fs::read_dir(path) else { return Vec::new() };
+    recent(
+        dir.filter_map(|e| {
+            let e = e.ok()?;
+            let m = e.metadata().ok()?;
+            Some(Listed {
+                name: e.file_name().to_string_lossy().into_owned(),
+                path: e.path().to_string_lossy().into_owned(),
+                dir: m.is_dir(),
+                hidden: m.file_attributes() & HIDDEN_OR_SYSTEM != 0,
+                // A download keeps its server's modification time; a moved
+                // file keeps its old creation time. The later one is arrival.
+                date: age(m.created()).max(age(m.modified())),
+            })
+        })
+        .collect(),
+    )
+}
+
+impl DockExt {
+    pub(super) fn animating(&self) -> bool {
+        self.stack.as_ref().is_some_and(|s| s.animating())
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.stack.is_some() && self.stack_s.dirty
+    }
+
+    fn request_icon(&mut self, path: String, thumbnail: bool) {
+        let id = self.next_icon;
+        self.next_icon += 1;
+        self.icon_reqs.insert(id, (path.clone(), thumbnail));
+        self.icons.request(Request { id, parse_name: path, size: 128, thumbnail });
     }
 }
 
@@ -63,6 +157,35 @@ impl App {
     /// Messages the Dock's extensions take before the shared handling; `None`
     /// lets it go on.
     pub(super) fn dock_ext_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_APP_STACK_LISTED => self.stack_listed(),
+            WM_APP_STACK_ICON => self.stack_icons(),
+            WM_APP_STACK_DISMISS => self.close_menu(true),
+            _ => {}
+        }
+        if matches!(msg, WM_APP_STACK_LISTED | WM_APP_STACK_ICON | WM_APP_STACK_DISMISS) {
+            return Some(LRESULT(0));
+        }
+        if hwnd == self.ext.stack_s.hwnd {
+            let stack = self.ext.stack.as_mut()?;
+            let (x, y) = lparam_point(lp);
+            match msg {
+                WM_MOUSEMOVE => {
+                    self.ext.stack_s.track_leave();
+                    stack.mouse_move(x, y);
+                }
+                WM_MOUSELEAVE => {
+                    self.ext.stack_s.left();
+                    stack.mouse_leave();
+                }
+                WM_LBUTTONUP => stack.mouse_up(x, y),
+                WM_LBUTTONDOWN => {}
+                _ => return None,
+            }
+            self.ext.stack_s.dirty = true;
+            self.stack_events();
+            return Some(LRESULT(0));
+        }
         if msg == WM_APP_DOCK_KEY {
             self.dock_key(VIRTUAL_KEY(wp.0 as u16));
             return Some(LRESULT(0));
@@ -134,11 +257,175 @@ impl App {
     }
 
     fn dock_key(&mut self, vk: VIRTUAL_KEY) {
+        if let Some(stack) = &mut self.ext.stack
+            && !stack.closing()
+        {
+            let key = match vk.0 {
+                0x25 => Key::Left,
+                0x26 => Key::Up,
+                0x27 => Key::Right,
+                0x28 => Key::Down,
+                0x0D => Key::Enter,
+                _ => Key::Escape,
+            };
+            if key == Key::Escape {
+                self.close_menu(true);
+            } else {
+                stack.key(key);
+                self.ext.stack_s.dirty = true;
+                self.stack_events();
+            }
+            return;
+        }
         if vk == VK_ESCAPE && self.dock.captures() {
             self.dock.cancel_drag();
             let _ = unsafe { ReleaseCapture() };
             self.dock_s.dirty = true;
             self.dock_hide_soon();
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // The Downloads stack
+
+    pub(super) fn stack_open(&self) -> bool {
+        self.ext.stack.as_ref().is_some_and(|s| !s.closing())
+    }
+
+    /// Reads `folder` off this thread; the stack opens when it answers.
+    pub(super) fn open_stack(&mut self, folder: String) {
+        if self.fullscreen {
+            return;
+        }
+        self.ext.listing += 1;
+        let (id, tx, target) = (self.ext.listing, self.ext.listed_tx.clone(), NOTIFY.load(Ordering::Relaxed));
+        std::thread::spawn(move || {
+            if tx.send((id, list_folder(&folder))).is_ok() {
+                let _ = unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_APP_STACK_LISTED, WPARAM(0), LPARAM(0)) };
+            }
+        });
+    }
+
+    fn stack_listed(&mut self) {
+        let mut list = None;
+        while let Ok((id, l)) = self.ext.listed_rx.try_recv() {
+            if id == self.ext.listing {
+                list = Some(l);
+            }
+        }
+        let Some(list) = list else { return };
+        let Some((x, y, w, h)) = self.dock.icon_rect(KEY_DOWNLOADS) else { return };
+        if self.fullscreen {
+            return;
+        }
+        self.close_menu(false);
+        self.ext.icon_reqs.clear();
+        for e in &list {
+            self.ext.request_icon(e.path.clone(), true);
+        }
+        let items = list.into_iter().map(|e| StackItem { name: e.name, path: e.path, dir: e.dir, icon: None }).collect();
+        let mut stack = Stack::new(items, self.screen.scale);
+        let r = stack.place(x + w / 2.0, y - 8.0 * self.screen.scale, self.screen.w as f32);
+        if let Some(behind) = system::capture(r) {
+            stack.set_backdrop(&behind);
+        }
+        let body = stack.body_rect();
+        let keep = [
+            [r.x + body.x, r.y + body.y, r.x + body.x + body.w, r.y + body.y + body.h],
+            [x as i32, y as i32, (x + w) as i32, (y + h) as i32],
+        ];
+        for (a, v) in STACK_KEEP.iter().zip(keep) {
+            a.iter().zip(v).for_each(|(a, v)| a.store(v, Ordering::Relaxed));
+        }
+        self.ext.stack_s.prepare(r);
+        self.ext.stack_s.dirty = true;
+        self.ext.stack = Some(stack);
+        // The Dock stays as it is under its popover, as under a menu.
+        self.dock.set_menu_open(true);
+        self.dock_s.dirty = true;
+        self.render();
+        self.ext.stack_s.raise();
+        if self.ext.mouse_hook.is_none() {
+            self.ext.mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(dock_mouse), None, 0) }.ok();
+        }
+    }
+
+    fn stack_icons(&mut self) {
+        while let Ok((id, rgba)) = self.ext.icons.rx.try_recv() {
+            let Some((path, thumbnail)) = self.ext.icon_reqs.remove(&id) else { continue };
+            match rgba.and_then(|r| image_from(r, false)) {
+                Some(img) => {
+                    if let Some(s) = &mut self.ext.stack {
+                        s.set_icon(&path, img);
+                        self.ext.stack_s.dirty = true;
+                    }
+                }
+                // No preview for this kind of file: its type's icon.
+                None if thumbnail => self.ext.request_icon(path, false),
+                None => {}
+            }
+        }
+    }
+
+    fn stack_events(&mut self) {
+        let events = self.ext.stack.as_mut().map(|s| std::mem::take(&mut s.events)).unwrap_or_default();
+        for e in events {
+            self.close_menu(true);
+            match e {
+                StackEvent::Open(path) => system::open(&path),
+                StackEvent::OpenFolder => {
+                    if let Some(Special::Downloads(p)) = self.targets.get(KEY_DOWNLOADS).map(|t| t.special.clone()) {
+                        self.launch_target(KEY_DOWNLOADS, &p);
+                    }
+                }
+            }
+        }
+        // Escape and a picked cell close the stack on their own.
+        if self.ext.stack.as_ref().is_some_and(|s| s.closing()) {
+            self.close_menu(true);
+        }
+    }
+
+    /// Part of `close_menu`: a listing still on its way is dropped too.
+    pub(super) fn close_stack(&mut self, animated: bool) {
+        self.ext.listing += 1;
+        if let Some(h) = self.ext.mouse_hook.take() {
+            let _ = unsafe { UnhookWindowsHookEx(h) };
+        }
+        if let Some(s) = &mut self.ext.stack {
+            if animated {
+                s.close();
+                self.ext.stack_s.dirty = true;
+            } else {
+                self.ext.stack = None;
+                self.ext.stack_s.hide();
+            }
+        }
+    }
+
+    pub(super) fn dock_ext_update(&mut self, dt: f32) {
+        if let Some(s) = &mut self.ext.stack
+            && s.animating()
+        {
+            s.update(dt);
+            self.ext.stack_s.dirty = true;
+        }
+    }
+
+    fn stack_render(&mut self) {
+        let Some(stack) = &self.ext.stack else { return };
+        if stack.finished() {
+            self.ext.stack = None;
+            self.ext.stack_s.hide();
+            return;
+        }
+        let s = &mut self.ext.stack_s;
+        if s.dirty {
+            let r = s.rect;
+            s.prepare(r);
+            stack.draw(&mut s.pm, &self.ctx);
+            panels::clear_rows(&mut s.pm, self.bar.height_px() - r.y);
+            s.present();
         }
     }
 
@@ -185,7 +472,7 @@ impl App {
             return;
         }
         // Each of these calls `dock_hide_soon` again when it ends.
-        if self.dock.captures() || matches!(self.menu_owner, Some(MenuOwner::Dock(_))) {
+        if self.dock.captures() || self.stack_open() || matches!(self.menu_owner, Some(MenuOwner::Dock(_))) {
             return;
         }
         let mut pt = POINT::default();
@@ -282,6 +569,8 @@ impl App {
     /// Runs before the Dock is rendered: the carried icon and the Esc hook
     /// follow the Dock's state.
     pub(super) fn dock_ext_render(&mut self) {
+        self.stack_render();
+        self.dock_key_hook(self.dock.dragging() || self.stack_open());
         if !self.dock_s.dirty {
             // Nothing changed: the strip and the drag window are current.
             return;
@@ -303,11 +592,11 @@ impl App {
             }
             _ => self.ext.ghost_s.hide(),
         }
-        self.dock_key_hook(self.dock.dragging());
         self.dock_strip_sync();
     }
 
     fn dock_key_hook(&mut self, on: bool) {
+        DOCK_ARROWS.store(self.stack_open(), Ordering::Relaxed);
         match (on, self.ext.key_hook) {
             (true, None) => {
                 self.ext.key_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(dock_keys), None, 0) }.ok();

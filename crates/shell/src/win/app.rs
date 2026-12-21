@@ -593,7 +593,7 @@ impl App {
             taskbar_msg,
             own_pid: unsafe { GetCurrentProcessId() },
             x: extras,
-            ext: dock_ext::DockExt::new(),
+            ext: dock_ext::DockExt::new(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _)),
             use_scale,
             scale,
             genie,
@@ -1018,7 +1018,7 @@ impl App {
         trace(format!("dock click {}: {}", report::file_name(key), n.unwrap_or_else(|| "not running".into())));
         let Some(t) = self.targets.get(key).cloned() else { return };
         match t.special {
-            Special::Downloads(p) => self.launch_target(key, &p),
+            Special::Downloads(p) => self.open_stack(p),
             Special::Trash => self.launch_target(key, "shell:RecycleBinFolder"),
             Special::None => {
                 let app = t.app.as_deref().and_then(|k| self.app_by_key(k)).cloned();
@@ -1510,6 +1510,7 @@ impl App {
     fn close_menu(&mut self, animated: bool) {
         self.unhook_menu();
         self.close_panels(animated);
+        self.close_stack(animated);
         if let Some(m) = &mut self.menu {
             if animated {
                 m.close();
@@ -1731,7 +1732,11 @@ impl App {
     fn handle_dock_pick(&mut self, tag: u32, key: &str) {
         let Some(t) = self.targets.get(key).cloned() else { return };
         match tag {
-            T_DOCK_OPEN => self.dock_click(key),
+            // "Open" on Downloads is the folder itself, not its stack.
+            T_DOCK_OPEN => match &t.special {
+                Special::Downloads(p) => self.launch_target(key, p),
+                _ => self.dock_click(key),
+            },
             T_DOCK_NEW => {
                 if let Some(src) = &t.source {
                     self.launch(key, src);
@@ -2056,6 +2061,8 @@ impl App {
             match e {
                 DockEvent::Pins(keys) => self.dock_pins(&keys),
                 DockEvent::SeparatorMenu { x, y } => self.dock_separator_menu(x, y),
+                // A second click on Downloads puts its stack away.
+                DockEvent::Click(key) if key == KEY_DOWNLOADS && self.stack_open() => self.close_menu(true),
                 DockEvent::Click(key) => {
                     self.close_menu(true);
                     self.dock_click(&key);
@@ -2084,6 +2091,7 @@ impl App {
             || self.spot.animating()
             || self.menu.as_ref().is_some_and(|m| m.animating())
             || self.x.animating()
+            || self.ext.animating()
     }
 
     pub fn frame(&mut self) {
@@ -2113,6 +2121,7 @@ impl App {
             self.menu_s.dirty = true;
         }
         self.extras_update(dt);
+        self.dock_ext_update(dt);
         if self.genie.animating() {
             let t = Instant::now();
             self.genie.step((self.screen.w, self.screen.h), self.x.capture.as_mut());
@@ -2557,7 +2566,7 @@ impl App {
             WM_APP_FOREGROUND => {
                 // Alt+Tab or a notification took the foreground: the open menu goes away.
                 let fg = unsafe { GetForegroundWindow() };
-                if (self.menu_owner.is_some() || self.x.panel_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
+                if (self.menu_owner.is_some() || self.x.panel_open() || self.stack_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
                     self.close_menu(true);
                 }
                 self.refresh_foreground();
@@ -2661,6 +2670,7 @@ impl App {
             || self.spot_s.shown != self.spot.shown()
             || (self.spot_s.dirty && self.spot.shown())
             || self.x.dirty()
+            || self.ext.dirty()
     }
 }
 

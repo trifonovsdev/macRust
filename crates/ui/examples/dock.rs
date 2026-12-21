@@ -1,5 +1,5 @@
-//! The Dock's interactions over a desktop: dragging icons, the auto-hide slide
-//! and files over an item, as PNGs in both appearances at 1x and 2x.
+//! The Dock's interactions over a desktop: dragging icons, the auto-hide slide,
+//! files over an item and the Downloads stack, as PNGs in both appearances at 1x and 2x.
 //!
 //! cargo run -p macrust-ui --example dock -- out/
 
@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use macrust_ui::dock::{Dock, DockConfig, DockEntry, Fallback, Section};
 use macrust_ui::gfx::{self, Image, rgba};
+use macrust_ui::stack::{Stack, StackItem};
 use macrust_ui::strings::Strings;
 use macrust_ui::text::Text;
 use macrust_ui::theme::Theme;
@@ -15,7 +16,7 @@ use macrust_ui::wallpaper::{self, Vibrancy};
 use macrust_ui::Ctx;
 
 const W: f32 = 900.0;
-const H: f32 = 420.0;
+const H: f32 = 520.0;
 
 fn icon(hue: usize) -> Rc<Image> {
     const COLORS: [(u8, u8, u8); 6] =
@@ -28,6 +29,17 @@ fn icon(hue: usize) -> Rc<Image> {
         gfx::stroke(&mut pm, &c, rgba(255, 255, 255, 0.95), 16.0);
     }
     Rc::new(Image::with_shadow(pm))
+}
+
+/// A wide picture, as a photo's thumbnail arrives.
+fn thumbnail() -> Rc<Image> {
+    let mut pm = Pixmap::new(256, 170).unwrap();
+    pm.fill(rgba(90, 150, 190, 1.0));
+    if let Some(c) = gfx::circle(180.0, 60.0, 30.0) {
+        gfx::fill(&mut pm, &c, rgba(250, 225, 140, 1.0));
+    }
+    gfx::fill_rect(&mut pm, 0.0, 120.0, 256.0, 50.0, rgba(60, 100, 70, 1.0));
+    Rc::new(Image::new(pm))
 }
 
 fn entries() -> Vec<DockEntry> {
@@ -151,5 +163,41 @@ fn main() {
         d.set_drop_target(Some("trash"));
         run(&mut d, 0.3);
         save("files-over", &d);
+
+        for (name, count) in [("stack", 12), ("stack-few", 2)] {
+            let names = [
+                "Отчёт за квартал финальная версия 2026.pdf",
+                "IMG_20261221_184233.jpg",
+                "setup.exe",
+                "Фото с отпуска",
+                "macRust-0.8.3-windows-x86_64.zip",
+                "заметки.txt",
+            ];
+            let items = (0..count)
+                .map(|i| StackItem {
+                    name: names[i % names.len()].into(),
+                    path: format!("{i}"),
+                    dir: i % names.len() == 3,
+                    icon: (i % 6 == 1).then(|| thumbnail()),
+                })
+                .collect();
+            let mut d = sc.dock();
+            d.set_menu_open(true);
+            let mut stack = Stack::new(items, scale);
+            let (x, y, w, _) = d.icon_rect("dl").unwrap();
+            let r = stack.place(x + w / 2.0, y - 8.0 * scale, W * scale);
+            let mut screen = sc.shot(&d);
+            let behind = macrust_ui::tiny_skia::IntRect::from_xywh(r.x, r.y, r.w as u32, r.h as u32).unwrap();
+            // Only the part on screen can be sampled.
+            if let Some(b) = screen.clone_rect(behind) {
+                stack.set_backdrop(&b);
+            }
+            let (cx, cy) = (stack.body_rect().x as f32 + 60.0 * scale, stack.body_rect().y as f32 + 60.0 * scale);
+            stack.mouse_move(cx, cy);
+            let mut pm = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+            stack.draw(&mut pm, &sc.ctx);
+            screen.draw_pixmap(r.x, r.y, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            screen.save_png(format!("{out}/dock-{name}-{tag}.png")).unwrap();
+        }
     }
 }
