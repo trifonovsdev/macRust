@@ -66,6 +66,13 @@ pub fn is_desktop_class(c: &str) -> bool {
     matches!(c, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
+/// Windows' own monitor-sized surfaces: the wallpaper, Task View and the
+/// Alt+Tab host. They cover the screen but are not a fullscreen app.
+pub fn is_system_cover(c: &str) -> bool {
+    is_desktop_class(c)
+        || matches!(c, "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "ForegroundStaging" | "SHELLDLL_DefView")
+}
+
 fn cloaked(h: HWND) -> bool {
     let mut c = 0u32;
     unsafe {

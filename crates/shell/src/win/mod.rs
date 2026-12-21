@@ -102,6 +102,7 @@ pub fn run() {
         // Background threads catch their panics and carry on without the
         // feature; only the UI thread takes the shell down.
         if thread == "main" {
+            workarea::release();
             system::restore_taskbar();
             genie::release_min_animate();
             alert(&format!(
@@ -128,6 +129,7 @@ pub fn run() {
     }
     if has("--uninstall") {
         system::set_autostart(false);
+        workarea::release();
         system::restore_taskbar();
         return;
     }
@@ -181,6 +183,7 @@ pub fn run() {
     if system::taskbar_state_saved() {
         system::restore_taskbar();
     }
+    workarea::release();
     // The same for Windows' minimize animation, which the Genie turns off.
     genie::release_min_animate();
     log(format!("starting {}", env!("CARGO_PKG_VERSION")));

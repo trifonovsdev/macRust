@@ -10,12 +10,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
-    SPI_SETWORKAREA, SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SystemParametersInfoW, WS_THICKFRAME,
+    EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, IsZoomed,
+    SPI_SETWORKAREA, SPIF_SENDCHANGE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SystemParametersInfoW, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
 use super::util::{data_dir, log};
+use crate::workarea_logic;
 
 fn primary() -> MONITORINFO {
     unsafe {
@@ -49,24 +50,32 @@ pub fn ensure(top: i32, bottom: i32) -> (RECT, bool) {
     if wa.top >= want_top && wa.bottom <= want_bottom {
         return (wa, false);
     }
+    let before = wa;
     wa.top = wa.top.max(want_top);
     wa.bottom = wa.bottom.min(want_bottom);
     if !set(&wa) {
         log("work area: SPI_SETWORKAREA failed");
         return (current(), false);
     }
-    let _ = std::fs::write(marker(), "1");
+    // Only the first change sees the user's own work area.
+    if !marker().exists() {
+        let _ = std::fs::write(marker(), workarea_logic::save(tuple(&before)));
+    }
     (wa, true)
 }
 
-/// Gives the whole monitor back when we set the work area ourselves; Explorer
-/// re-reserves its own taskbar when its state is restored right after. Safe to
-/// call from the watchdog after a crash.
+fn tuple(r: &RECT) -> workarea_logic::Area {
+    (r.left, r.top, r.right, r.bottom)
+}
+
+/// Puts back the work area that was in effect before we changed it, or the
+/// whole monitor when that one no longer fits (another resolution). Safe to
+/// call from the watchdog after a crash and at every start.
 pub fn release() {
-    if std::fs::remove_file(marker()).is_ok() {
-        let mon = primary().rcMonitor;
-        let _ = set(&mon);
-    }
+    let Ok(saved) = std::fs::read_to_string(marker()) else { return };
+    let (l, t, r, b) = workarea_logic::restore(&saved, tuple(&primary().rcMonitor));
+    let _ = set(&RECT { left: l, top: t, right: r, bottom: b });
+    let _ = std::fs::remove_file(marker());
 }
 
 struct Fit {
@@ -88,7 +97,7 @@ pub fn fit_maximized(wa: RECT) -> u32 {
 unsafe extern "system" fn fit_one(h: HWND, lp: LPARAM) -> BOOL {
     let fit = unsafe { &mut *(lp.0 as *mut Fit) };
     unsafe {
-        if !IsWindowVisible(h).as_bool() || !IsZoomed(h).as_bool() {
+        if !IsWindowVisible(h).as_bool() || !IsZoomed(h).as_bool() || IsHungAppWindow(h).as_bool() {
             return BOOL(1);
         }
         let mut pid = 0;
@@ -119,7 +128,7 @@ unsafe extern "system" fn fit_one(h: HWND, lp: LPARAM) -> BOOL {
         // The invisible resize borders stay outside the work area, as Windows
         // places them when it maximizes.
         let (l, t, r, b) = (wr.left + wa.left - fr.left, wr.top + wa.top - fr.top, wr.right + wa.right - fr.right, wr.bottom + wa.bottom - fr.bottom);
-        if SetWindowPos(h, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+        if SetWindowPos(h, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok() {
             fit.moved += 1;
         }
     }

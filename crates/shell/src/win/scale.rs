@@ -439,6 +439,11 @@ impl Target {
             if self.maximized && !activate { return; }
             let cmd = if self.maximized { SW_MAXIMIZE } else if activate { SW_RESTORE } else { SW_SHOWNOACTIVATE };
             unsafe { let _ = ShowWindowAsync(h, cmd); }
+            if activate {
+                // ShowWindowAsync on another process' window does not give it
+                // the foreground.
+                winops::activate(h);
+            }
         }
     }
 }
