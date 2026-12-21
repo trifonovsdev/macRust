@@ -18,6 +18,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use macrust_ui::files::art::Art;
+use macrust_ui::files::cache::Bounded;
 use macrust_ui::files::layout::View;
 use macrust_ui::files::model::{Column, Sort};
 use macrust_ui::files::strings::FileStrings;
@@ -48,6 +49,9 @@ use super::icons::{IconWorker, Request};
 use super::system;
 use super::util::{data_dir, log, redact};
 
+/// Memory held by the icons and thumbnails shared between windows.
+const ICON_BUDGET: usize = 96 << 20;
+
 /// AppUserModelID of the file manager's windows; the Dock maps it to the
 /// Finder tile and the menu bar names it.
 pub const AUMID: &str = "macRust.Files";
@@ -63,6 +67,7 @@ const WM_APP_ICON: u32 = WM_APP + 1;
 const WM_APP_DRIVES: u32 = WM_APP + 2;
 const WM_APP_OPEN: u32 = WM_APP + 3;
 const WM_APP_MOVE: u32 = WM_APP + 4;
+const WM_APP_OPDONE: u32 = WM_APP + 5;
 
 // ---------------------------------------------------------------------------
 // Diagnostics: counts and timings only, never names or paths.
@@ -113,7 +118,13 @@ fn load_options() -> Options {
         let (k, v) = (k.trim(), v.trim());
         let b = matches!(v, "1" | "true" | "on" | "yes");
         match k {
-            "view" => o.view = if v == "list" { View::List } else { View::Icons },
+            "view" => {
+                o.view = match v {
+                    "list" => View::List,
+                    "columns" => View::Columns,
+                    _ => View::Icons,
+                }
+            }
             "sort" => {
                 o.sort.column = match v {
                     "modified" => Column::Modified,
@@ -144,7 +155,11 @@ fn write_options(path: &Path, o: &Options) {
     };
     let text = format!(
         "# macRust file manager. Ctrl+Shift+. shows hidden files.\nview = {}\nsort = {col}\nascending = {}\nfolders_first = {}\nshow_hidden = {}\npath_bar = {}\npreview = {}\nwidth = {}\nheight = {}\n",
-        if o.view == View::List { "list" } else { "icons" },
+        match o.view {
+            View::Icons => "icons",
+            View::List => "list",
+            View::Columns => "columns",
+        },
         o.sort.ascending,
         o.sort.folders_first,
         o.hidden,
@@ -222,7 +237,7 @@ pub(super) struct Shared {
     icon_ids: HashMap<u64, String>,
     /// Cache key -> windows waiting for it.
     icon_waiting: HashMap<String, Vec<isize>>,
-    icon_cache: HashMap<String, Option<Rc<Image>>>,
+    icon_cache: Bounded<Option<Rc<Image>>>,
     pub icon_hits: u64,
     pub icon_misses: u64,
     drives: Option<Receiver<Drives>>,
@@ -284,14 +299,12 @@ impl Shared {
                 used += 1;
                 let Some(key) = self.icon_ids.remove(&id) else { continue };
                 let img = ready.map(Rc::new);
-                // Per-file icons and thumbnails are many; keep the cache bounded.
-                if self.icon_cache.len() > 4000 {
-                    self.icon_cache.retain(|k, _| k.starts_with('e'));
-                }
                 // A large preview is owned by its window, not by the global
                 // extension cache (thousands of these would retain >1 GiB).
                 if !key.starts_with("q:") {
-                    self.icon_cache.insert(key.clone(), img.clone());
+                    // Per-file icons and thumbnails are many; bound their memory.
+                    let cost = img.as_ref().map_or(0, |i| (i.base().width() * i.base().height()) as usize * 16 / 3) + 1024;
+                    self.icon_cache.insert(key.clone(), img.clone(), cost, |_| false);
                 }
                 for h in self.icon_waiting.remove(&key).unwrap_or_default() {
                     out.push((h, key.clone(), img.clone()));
@@ -452,6 +465,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             for MoveRequest { target, dir, anchor, below } in pending {
                 window::dock_move(target, dir, anchor, below);
             }
+            LRESULT(0)
+        }
+        WM_APP_OPDONE => {
+            window::operations_done();
             LRESULT(0)
         }
         WM_APP_ICON => {
@@ -639,6 +656,7 @@ pub fn run(args: &[String]) {
         log("files: could not create the host window");
         return;
     };
+    shellops::set_host(host, WM_APP_OPDONE);
     let ru = system::russian_ui();
     let strings: &'static FileStrings = if ru { &FileStrings::RU } else { &FileStrings::EN };
     let mut text = Text::bundled();
@@ -662,7 +680,7 @@ pub fn run(args: &[String]) {
         icon_next: 1,
         icon_ids: HashMap::new(),
         icon_waiting: HashMap::new(),
-        icon_cache: HashMap::new(),
+        icon_cache: Bounded::new(ICON_BUDGET),
         icon_hits: 0,
         icon_misses: 0,
         drives: None,

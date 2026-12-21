@@ -180,7 +180,7 @@ impl Field {
 /// Characters Windows does not allow in file names.
 pub fn valid_name(name: &str) -> bool {
     let t = name.trim();
-    !t.is_empty() && t != "." && t != ".." && !t.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
+    !t.is_empty() && !t.ends_with('.') && !t.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
 }
 
 #[cfg(test)]

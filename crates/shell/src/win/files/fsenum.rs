@@ -3,12 +3,15 @@
 //! message wakes it.
 
 use std::collections::{HashMap, HashSet};
+use std::os::windows::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use macrust_ui::files::model::Entry;
+use macrust_ui::files::model::{self, Entry};
+use macrust_ui::files::search::{self, Walk};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
@@ -27,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
 
 use super::super::util::{from_wide, hwnd_from_isize, hwnd_to_isize, wide};
+use crate::files_logic;
 
 pub struct Batch {
     pub generation: u64,
@@ -61,7 +65,7 @@ fn kind_name(ext: &str) -> Option<String> {
 }
 
 fn free_space(path: &str) -> Option<u64> {
-    let w = wide(path);
+    let w = wide(&files_logic::verbatim(path));
     let mut free = 0u64;
     unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None).ok()? };
     Some(free)
@@ -85,11 +89,11 @@ pub struct Job {
     pub msg: u32,
 }
 
-/// Lists a folder on a new thread.
-pub fn spawn(job: Job) {
+/// Lists a folder on a new thread; false when none could be started.
+pub fn spawn(job: Job) -> bool {
     let Job { path, generation, refresh, current, known, tx, notify, msg } = job;
     let target = hwnd_to_isize(notify);
-    let _ = std::thread::Builder::new().name("files-enum".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("files-enum".into()).spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -106,7 +110,7 @@ pub fn spawn(job: Job) {
         let mut buf: Vec<Entry> = Vec::new();
         let mut first: Option<Duration> = None;
         let mut last_send = Instant::now();
-        let pattern = wide(&format!("{}\\*", path.trim_end_matches(['\\', '/'])));
+        let pattern = wide(&format!("{}\\*", files_logic::verbatim(&path).trim_end_matches(['\\', '/'])));
         let mut data = WIN32_FIND_DATAW::default();
         let handle = unsafe {
             FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoBasic, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH)
@@ -172,11 +176,20 @@ pub fn spawn(job: Job) {
         let free = free_space(&path);
         send(Batch { generation, entries: buf, kinds, done: true, refresh, free, error, elapsed: t0.elapsed(), first });
     });
+    spawned.is_ok()
 }
 
 /// Wakes the window when the folder changes. Dropping it stops the thread.
 pub struct Watcher {
     stop: Arc<Owned>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    /// Stops watching; join the result to know the folder handle is closed.
+    pub fn close(mut self) -> Option<JoinHandle<()>> {
+        self.thread.take()
+    }
 }
 
 struct Owned(HANDLE);
@@ -208,9 +221,9 @@ impl Watcher {
         let path = path.to_owned();
         let target = hwnd_to_isize(notify);
         let stop2 = stop.clone();
-        std::thread::Builder::new().name("files-watch".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("files-watch".into()).spawn(move || {
             let stop2 = stop2;
-            let w = wide(&path);
+            let w = wide(&files_logic::verbatim(&path));
             // Opening a network/cloud directory can block even with
             // overlapped I/O. Open it on the watcher, not on the UI.
             let dir = match unsafe {
@@ -273,7 +286,7 @@ impl Watcher {
                 }
             }
         }).ok()?;
-        Some(Watcher { stop })
+        Some(Watcher { stop, thread: Some(thread) })
     }
 }
 
@@ -281,4 +294,87 @@ impl Watcher {
 /// shell again for them.
 pub fn known_kinds(map: &HashMap<String, String>) -> HashSet<String> {
     map.keys().cloned().collect()
+}
+
+/// Matches of a search through subfolders.
+pub struct Found {
+    pub id: u64,
+    pub entries: Vec<Entry>,
+    pub kinds: Vec<(String, String)>,
+    /// Set on the last batch: whether the cap cut the search short.
+    pub done: Option<bool>,
+}
+
+/// A search to run; it stops as soon as `current` no longer equals `id`.
+pub struct Search {
+    pub id: u64,
+    pub root: String,
+    pub query: String,
+    pub hidden: bool,
+    pub known: HashSet<String>,
+    pub current: Arc<AtomicU64>,
+    pub tx: Sender<Found>,
+    pub notify: HWND,
+    pub msg: u32,
+}
+
+fn read_folder(path: &str) -> Vec<Entry> {
+    let Ok(dir) = std::fs::read_dir(files_logic::verbatim(path)) else { return Vec::new() };
+    dir.filter_map(|d| {
+        let d = d.ok()?;
+        // Comes with the listing: no extra disk access per item.
+        let m = d.metadata().ok()?;
+        let attrs = m.file_attributes();
+        let folder = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        Some(Entry::new(d.file_name().to_string_lossy().into_owned(), folder, m.file_size(), m.last_write_time(), attrs))
+    })
+    .collect()
+}
+
+pub fn search(job: Search) -> bool {
+    let Search { id, root, query, hidden, known, current, tx, notify, msg } = job;
+    let target = hwnd_to_isize(notify);
+    let spawned = std::thread::Builder::new().name("files-search".into()).spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let send = |entries, kinds, done| {
+            if tx.send(Found { id, entries, kinds, done }).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd_from_isize(target)), msg, WPARAM(0), LPARAM(0));
+                }
+            }
+        };
+        let t0 = Instant::now();
+        let mut kinds_known = known;
+        let mut kinds = Vec::new();
+        let mut buf: Vec<Entry> = Vec::new();
+        let mut last = Instant::now();
+        let mut total = 0;
+        let cancelled = || current.load(Ordering::Relaxed) != id;
+        let truncated = Walk { query: &query, show_hidden: hidden, cap: search::CAP }.run(
+            cancelled,
+            |rel| read_folder(&if rel.is_empty() { root.clone() } else { model::join(&root, rel) }),
+            |found| {
+                for e in &found {
+                    if !e.dir && !e.ext.is_empty() && kinds_known.insert(e.ext.clone())
+                        && let Some(k) = kind_name(&e.ext)
+                    {
+                        kinds.push((e.ext.clone(), k));
+                    }
+                }
+                total += found.len();
+                buf.extend(found);
+                if last.elapsed() >= BATCH_INTERVAL {
+                    last = Instant::now();
+                    send(std::mem::take(&mut buf), std::mem::take(&mut kinds), None);
+                }
+            },
+        );
+        if !cancelled() {
+            super::trace(format!("search: {total} found in {} ms", t0.elapsed().as_millis()));
+            send(buf, kinds, Some(truncated));
+        }
+    });
+    spawned.is_ok()
 }

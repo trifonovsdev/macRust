@@ -145,13 +145,18 @@ pub fn compare(a: &Entry, b: &Entry, sort: Sort, kinds: &Kinds) -> Ordering {
         Column::Modified => a.modified.cmp(&b.modified),
         // Folders have no size; they sort among themselves by name.
         Column::Size => if a.dir && b.dir { Ordering::Equal } else { a.size.cmp(&b.size) },
-        Column::Kind => kinds.of(a).to_lowercase().cmp(&kinds.of(b).to_lowercase()),
+        // Compared char by char: this runs for every pair of a sort.
+        Column::Kind => folded(kinds.of(a)).cmp(folded(kinds.of(b))),
     };
     let by = if sort.ascending { by } else { by.reverse() };
     by.then_with(|| {
         let n = natural_cmp(&a.lower, &b.lower);
         if sort.column == Column::Name && !sort.ascending { n.reverse() } else { n }
     })
+}
+
+fn folded(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().flat_map(char::to_lowercase)
 }
 
 /// The contents of one folder and the view's state over it.
@@ -203,13 +208,35 @@ impl Listing {
         self.anchor = anchor_name.and_then(|n| self.position_of(&n)).or(self.cursor);
     }
 
-    /// Adds a batch while a folder is still loading.
+    /// Adds a batch while a folder is still loading. Only the new items are
+    /// sorted, then merged: a big folder must not be re-sorted per batch.
     pub fn extend(&mut self, more: Vec<Entry>) {
-        self.selected.resize(self.entries.len() + more.len(), false);
+        let start = self.entries.len();
+        self.selected.resize(start + more.len(), false);
         self.entries.extend(more);
         // Existing storage indices are stable on append. Shift-select must
         // keep its original anchor, not an item that just sorted before it.
-        self.resort_keep_cursor();
+        let cursor = self.cursor.and_then(|c| self.visible.get(c).copied());
+        let anchor = self.anchor.and_then(|c| self.visible.get(c).copied());
+        let (entries, sort, kinds) = (&self.entries, self.sort, &self.kinds);
+        let mut new: Vec<u32> = (start..entries.len()).filter(|&i| self.passes(&entries[i])).map(|i| i as u32).collect();
+        new.sort_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize], sort, kinds));
+        let mut merged = Vec::with_capacity(self.visible.len() + new.len());
+        let mut old = self.visible.iter().copied().peekable();
+        for n in new {
+            while let Some(o) = old.next_if(|&o| compare(&entries[o as usize], &entries[n as usize], sort, kinds) != Ordering::Greater) {
+                merged.push(o);
+            }
+            merged.push(n);
+        }
+        merged.extend(old);
+        self.visible = merged;
+        self.cursor = cursor.and_then(|i| self.visible.iter().position(|&v| v == i));
+        self.anchor = anchor.and_then(|i| self.visible.iter().position(|&v| v == i));
+    }
+
+    fn passes(&self, e: &Entry) -> bool {
+        (self.show_hidden || !e.hidden()) && (self.filter.is_empty() || e.lower.contains(self.filter.as_str()))
     }
 
     pub fn clear(&mut self) {
@@ -257,13 +284,11 @@ impl Listing {
     }
 
     fn rebuild(&mut self) {
-        let f = &self.filter;
-        let show_hidden = self.show_hidden;
         let mut vis = std::mem::take(&mut self.visible);
         vis.clear();
         vis.reserve(self.entries.len());
-        for (i, e) in self.entries.iter().enumerate() {
-            if (show_hidden || !e.hidden()) && (f.is_empty() || e.lower.contains(f.as_str())) {
+        for i in 0..self.entries.len() {
+            if self.passes(&self.entries[i]) {
                 vis.push(i as u32);
             } else if self.selected[i] {
                 // A filtered-out item must never be acted upon. Drop it here
@@ -689,6 +714,28 @@ mod tests {
         assert_eq!(l.selected_count(), 1);
         l.select_none();
         assert_eq!(l.selected_count(), 0);
+    }
+
+    #[test]
+    fn merged_batches_equal_one_full_sort() {
+        let all: Vec<Entry> = (0..200).map(|i| {
+            let n = (i * 37) % 200;
+            Entry::new(format!("f{n}.{}", ["txt", "Jpg", "zip"][n % 3]), n % 11 == 0, (n % 7) as u64, (n % 5) as u64, 0)
+        }).collect();
+        for column in [Column::Name, Column::Modified, Column::Size, Column::Kind] {
+            for ascending in [true, false] {
+                let mut whole = Listing::default();
+                whole.kinds.map.extend([("txt".into(), "b".into()), ("jpg".into(), "A".into()), ("zip".into(), "a".into())]);
+                whole.sort = Sort { column, ascending, folders_first: true };
+                let mut parts = Listing { sort: whole.sort, ..Listing::default() };
+                parts.kinds.map = whole.kinds.map.clone();
+                whole.set_entries(all.clone());
+                for batch in all.chunks(33) {
+                    parts.extend(batch.to_vec());
+                }
+                assert_eq!(names(&whole), names(&parts), "{column:?} {ascending}");
+            }
+        }
     }
 
     #[test]

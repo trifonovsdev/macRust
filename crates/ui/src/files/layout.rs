@@ -64,6 +64,10 @@ pub const LABEL_FONT: f32 = 12.0;
 pub const LABEL_LINE: f32 = 15.0;
 pub const GRID_PAD: f32 = 10.0;
 
+/// Column view; not measured on macOS, chosen to fit the list row metrics.
+pub const COLUMN_W: f32 = 220.0;
+pub const PREVIEW_COLUMN_W: f32 = 260.0;
+
 pub const PATHBAR_H: f32 = 26.0;
 pub const STATUS_H: f32 = 26.0;
 pub const STATUS_FONT: f32 = 11.0;
@@ -109,6 +113,7 @@ impl Rect {
 pub enum View {
     Icons,
     List,
+    Columns,
 }
 
 /// Where everything is in the window, in pixels.
@@ -126,6 +131,8 @@ pub struct Frame {
     pub preview_button: Rect,
     pub preview: Rect,
     pub title_x: f32,
+    /// Search scope buttons under the toolbar; zero height when hidden.
+    pub scope: Rect,
     /// Column headers (list view only; zero height otherwise).
     pub header: Rect,
     /// The scrolling viewport.
@@ -144,9 +151,10 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
     let mut x = w - RIGHT_PAD * s;
     let search_w = SEARCH_W * s;
     // A narrow window drops the search field width before anything else.
-    let can_preview = w >= 760.0 * s;
+    // Column view has its own preview column.
+    let can_preview = w >= 760.0 * s && view != View::Columns;
     let preview_space = if can_preview { bh + TOOL_GAP * s } else { 0.0 };
-    let room = x - preview_space - nav.right() - 3.0 * TOOL_GAP * s - 2.0 * SEG_W * s - bh - 120.0 * s;
+    let room = x - preview_space - nav.right() - 3.0 * TOOL_GAP * s - 3.0 * SEG_W * s - bh - 120.0 * s;
     let search_w = search_w.min(room).max(100.0 * s);
     x -= search_w;
     let search = Rect::new(x, cy - bh / 2.0, search_w, bh);
@@ -158,8 +166,8 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
     };
     x -= TOOL_GAP * s + bh;
     let new_folder = Rect::new(x, cy - bh / 2.0, bh, bh);
-    x -= TOOL_GAP * s + 2.0 * SEG_W * s;
-    let view_seg = Rect::new(x, cy - bh / 2.0, 2.0 * SEG_W * s, bh);
+    x -= TOOL_GAP * s + 3.0 * SEG_W * s;
+    let view_seg = Rect::new(x, cy - bh / 2.0, 3.0 * SEG_W * s, bh);
     let bottom_h = (STATUS_H + if pathbar { PATHBAR_H } else { 0.0 }) * s;
     let status = Rect::new(col_x, h - STATUS_H * s, toolbar.w, STATUS_H * s);
     let pathbar = Rect::new(col_x, status.y - if pathbar { PATHBAR_H * s } else { 0.0 }, toolbar.w, if pathbar { PATHBAR_H * s } else { 0.0 });
@@ -179,6 +187,7 @@ pub fn frame(w: f32, h: f32, s: f32, view: View, pathbar: bool) -> Frame {
         preview_button,
         preview: Rect::default(),
         title_x: nav.right() + TITLE_GAP * s,
+        scope: Rect::default(),
         header,
         content,
         pathbar,
@@ -202,6 +211,18 @@ impl Frame {
         (u64::from(w) * u64::from(h) <= PREVIEW_LAYER_PIXELS).then_some((w, h, pad))
     }
 
+    /// Makes room for the search scope bar, as tall as the list header.
+    pub fn with_scope(mut self, shown: bool) -> Self {
+        if shown {
+            let h = HEADER_H * self.s;
+            self.scope = Rect::new(self.toolbar.x, self.toolbar.bottom(), self.toolbar.w, h);
+            self.header.y += h;
+            self.content.y += h;
+            self.content.h = (self.content.h - h).max(0.0);
+        }
+        self
+    }
+
     /// Keep a full-width toolbar and breadcrumb bar. In compact windows hide
     /// the inspector without forgetting the user's preference.
     pub fn with_preview(mut self, enabled: bool) -> Self {
@@ -209,6 +230,7 @@ impl Frame {
             let w = (self.toolbar.w * 0.30).clamp(212.0 * self.s, 300.0 * self.s).round();
             self.content.w -= w;
             self.header.w -= w;
+            self.scope.w = (self.scope.w - w).max(0.0);
             let y = self.toolbar.bottom();
             self.preview = Rect::new(self.content.right(), y, w, (self.pathbar.y - y).max(0.0));
         }
@@ -227,6 +249,14 @@ impl Frame {
         let c = self.light(2);
         Rect::new(a.x - 4.0 * self.s, a.y - 4.0 * self.s, c.right() - a.x + 8.0 * self.s, a.h + 8.0 * self.s)
     }
+}
+
+/// "This folder" and "with subfolders", after the label.
+pub fn scope_buttons(bar: Rect, s: f32) -> [Rect; 2] {
+    let (w, h) = (112.0 * s, 20.0 * s);
+    let y = bar.y + (bar.h - h) / 2.0;
+    let x = bar.x + 72.0 * s;
+    [Rect::new(x, y, w, h), Rect::new(x + w + 4.0 * s, y, w, h)]
 }
 
 // ---------------------------------------------------------------------------
