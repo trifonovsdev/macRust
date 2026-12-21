@@ -107,6 +107,7 @@ fn desktop(ctx: &Ctx) -> (Pixmap, Pixmap, WinRect, Anchor) {
                 icon: app_icon(k),
                 running: k == "files",
                 fallback,
+                pinned: true,
                 section: if k == "trash" {
                     DockSection::Stacks
                 } else {
