@@ -25,6 +25,7 @@ pub mod spotlight;
 pub mod switcher;
 pub mod stack;
 pub mod strings;
+pub mod symbols;
 pub mod text;
 pub mod theme;
 pub mod wifi;

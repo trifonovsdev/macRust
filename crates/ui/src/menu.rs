@@ -1,11 +1,32 @@
 //! Pull-down and context menus.
 
+use std::rc::Rc;
+
 use tiny_skia::{Color, Pixmap};
 
 use crate::gfx::{self, rgba};
 use crate::glass::{self, Backdrop, GlassStyle, Shape};
 use crate::text::Weight;
+use crate::symbols::{self, Symbol};
 use crate::{Ctx, Key, glyphs};
+
+/// What stands in front of a row's text.
+#[derive(Clone)]
+pub enum Icon {
+    /// Takes the colour of the text.
+    Symbol(Symbol),
+    /// An app's own picture ("Open With").
+    Image(Rc<gfx::Image>),
+}
+
+impl std::fmt::Debug for Icon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Icon::Symbol(s) => write!(f, "{s:?}"),
+            Icon::Image(i) => write!(f, "Image({})", i.width()),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MenuEntry {
@@ -15,16 +36,40 @@ pub struct MenuEntry {
     pub enabled: bool,
     pub checked: bool,
     pub separator: bool,
+    /// The small grey title of a section ("Halves").
+    pub header: bool,
+    pub icon: Option<Icon>,
+    /// Opens a submenu whose rows the host fetches when it is opened.
+    pub lazy: bool,
     /// Rows of the submenu this row opens; empty for a plain command.
     pub children: Vec<MenuEntry>,
 }
 
 impl MenuEntry {
     pub fn item(label: impl Into<String>, tag: u32) -> Self {
-        Self { label: label.into(), shortcut: String::new(), tag, enabled: true, checked: false, separator: false, children: Vec::new() }
+        Self { label: label.into(), shortcut: String::new(), tag, enabled: true, checked: false, separator: false, header: false, icon: None, lazy: false, children: Vec::new() }
     }
     pub fn sep() -> Self {
         Self { separator: true, enabled: false, ..Self::item("", 0) }
+    }
+    pub fn header(label: impl Into<String>) -> Self {
+        Self { header: true, enabled: false, ..Self::item(label, 0) }
+    }
+    pub fn icon(mut self, s: Symbol) -> Self {
+        self.icon = Some(Icon::Symbol(s));
+        self
+    }
+    pub fn image(mut self, i: Option<Rc<gfx::Image>>) -> Self {
+        self.icon = i.map(Icon::Image);
+        self
+    }
+    /// The host answers `MenuEvent::Submenu` by fetching the rows under `tag`.
+    pub fn lazy(mut self) -> Self {
+        self.lazy = true;
+        self
+    }
+    pub fn has_submenu(&self) -> bool {
+        self.lazy || !self.children.is_empty()
     }
     pub fn enabled(mut self, on: bool) -> Self {
         self.enabled = on;
@@ -56,19 +101,31 @@ pub enum MenuEvent {
     CloseSubmenu,
 }
 
-// Points, measured on Tahoe 26.0 menus (TAHOE-SPEC.md section 3).
-const ITEM_H: f32 = 22.0;
-const SEP_H: f32 = 10.0;
+// Points, measured on macOS 26.2 menus at 2x (rows 48 px apart, 70 px across a
+// separator). 26.0 still had 22 pt rows (TAHOE-SPEC.md section 3).
+const ITEM_H: f32 = 24.0;
+const SEP_H: f32 = 11.0;
+/// Section titles: 11 pt semibold, a little below the middle of their row.
+const HEADER_FONT: f32 = 11.0;
+const HEADER_MID: f32 = 13.8;
 /// Space above the first and below the last row; the selection sits this far
 /// from the panel edges on all sides.
 const VPAD: f32 = 5.0;
 const INSET: f32 = 5.0;
-/// Text start without and with a checkmark column.
+/// Text start of a plain row, and in a section where some row has an icon.
 const LEFT: f32 = 16.0;
-const LEFT_CHECK: f32 = 26.0;
-const RIGHT: f32 = 14.0;
+const LEFT_ICON: f32 = 38.5;
+/// Centre of the icon column, the symbol's box and an app picture.
+const ICON_X: f32 = 24.25;
+const ICON: f32 = 12.0;
+const PICTURE: f32 = 16.0;
+/// A menu with a checked row moves everything over by this much; the mark is
+/// centred at `CHECK_X`.
+const CHECK_SHIFT: f32 = 7.5;
+const CHECK_X: f32 = 14.0;
+const RIGHT: f32 = 17.0;
 const SHORTCUT_GAP: f32 = 24.0;
-const SEP_INSET: f32 = 14.0;
+const SEP_INSET: f32 = 16.0;
 /// Longer labels (window titles of browsers) end in an ellipsis.
 const MAX_W: f32 = 480.0;
 const FONT: f32 = 13.0;
@@ -78,10 +135,10 @@ const SEL_RADIUS: f32 = 5.0;
 pub const MARGIN_X: f32 = 24.0;
 pub const MARGIN_TOP: f32 = 12.0;
 pub const MARGIN_BOTTOM: f32 = 34.0;
-/// Submenu arrow of a row (mm_light_menu_submenu.png: 6 x 11 pt, 17 pt from
-/// the edge); submenus overlap their parent by 5 pt.
+/// Submenu arrow of a row: 5.5 x 9.5 pt of ink, 17 pt from the edge; submenus
+/// overlap their parent by 5 pt.
 const CHEVRON: f32 = 12.0;
-const CHEVRON_RIGHT: f32 = 12.0;
+const CHEVRON_RIGHT: f32 = 13.0;
 pub const SUB_OVERLAP: f32 = 5.0;
 /// Seconds per row while the pointer rests on a scroll arrow.
 const SCROLL_STEP: f32 = 0.05;
@@ -106,6 +163,11 @@ pub(crate) fn text_color(dark: bool) -> Color {
 
 pub(crate) fn secondary(dark: bool) -> Color {
     if dark { rgba(255, 255, 255, 0.5) } else { rgba(0, 0, 0, 0.45) }
+}
+
+/// Shortcuts and section titles are as faint as disabled rows.
+fn faint(dark: bool) -> Color {
+    if dark { rgba(255, 255, 255, 0.3) } else { rgba(0, 0, 0, 0.27) }
 }
 
 pub(crate) fn disabled(dark: bool) -> Color {
@@ -135,13 +197,29 @@ pub(crate) fn sheet(pm: &mut Pixmap, ctx: &Ctx, backdrop: Option<&Backdrop>, sha
     glass::hairline(pm, shape, 0.0, 0.5 * s, rim, rim);
 }
 
+/// For every row, whether its section has an icon column. Sections without
+/// one start at the left even in a menu that has icons elsewhere.
+fn icon_sections(entries: &[MenuEntry]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(entries.len());
+    for part in entries.split_inclusive(|e| e.separator) {
+        out.resize(out.len() + part.len(), part.iter().any(|e| e.icon.is_some()));
+    }
+    out
+}
+
+fn text_left(e: &MenuEntry, icons: bool) -> f32 {
+    if icons && !e.header { LEFT_ICON } else { LEFT }
+}
+
 pub struct PopupMenu {
     entries: Vec<MenuEntry>,
+    icons: Vec<bool>,
     scale: f32,
     hover: Option<usize>,
     /// Seconds since `close`, while fading out.
     closing: Option<f32>,
-    left: f32,
+    /// Room for the checkmark, points.
+    shift: f32,
     flash: Option<(usize, f32)>,
     body_w: f32,
     body_h: f32,
@@ -165,29 +243,32 @@ impl PopupMenu {
         let mut text_w: f32 = 0.0;
         let mut short_w: f32 = 0.0;
         let mut h = VPAD * 2.0 * s;
-        for e in &entries {
+        let icons = icon_sections(&entries);
+        for (e, &icon) in entries.iter().zip(&icons) {
             if e.separator {
                 h += SEP_H * s;
                 continue;
             }
             h += ITEM_H * s;
-            text_w = text_w.max(ctx.text.measure(&e.label, FONT * s, Weight::Regular));
+            let (size, weight) = if e.header { (HEADER_FONT, Weight::Bold) } else { (FONT, Weight::Regular) };
+            text_w = text_w.max(text_left(e, icon) * s + ctx.text.measure(&e.label, size * s, weight));
             if !e.shortcut.is_empty() {
                 short_w = short_w.max(ctx.text.measure(&e.shortcut, FONT * s, Weight::Regular));
             }
-            if !e.children.is_empty() {
+            if e.has_submenu() {
                 short_w = short_w.max((CHEVRON_RIGHT + CHEVRON - RIGHT) * s);
             }
         }
-        let left = if entries.iter().any(|e| e.checked) { LEFT_CHECK } else { LEFT };
+        let shift = if entries.iter().any(|e| e.checked) { CHECK_SHIFT } else { 0.0 };
         let gap = if short_w > 0.0 { SHORTCUT_GAP * s } else { 0.0 };
-        let body_w = (left * s + text_w + gap + short_w + RIGHT * s).clamp(170.0 * s, MAX_W * s).ceil();
+        let body_w = (shift * s + text_w + gap + short_w + RIGHT * s).clamp(170.0 * s, MAX_W * s).ceil();
         Self {
             entries,
             scale,
             hover: None,
             closing: None,
-            left,
+            shift,
+            icons,
             flash: None,
             body_w,
             body_h: h.ceil(),
@@ -279,7 +360,7 @@ impl PopupMenu {
 
     /// Asks the host to open or close the submenu that belongs to the hovered row.
     fn sync_sub(&mut self, keyboard: bool) {
-        let want = self.hover.filter(|&i| !self.entries[i].children.is_empty());
+        let want = self.hover.filter(|&i| self.entries[i].has_submenu());
         if want == self.sub {
             return;
         }
@@ -298,6 +379,18 @@ impl PopupMenu {
         let Some(&(_, y, _)) = self.visible().0.iter().find(|r| r.0 == row) else { return };
         self.sub = Some(row);
         self.events.push(MenuEvent::Submenu { row, y: y + self.body_offset().1 as f32, keyboard });
+    }
+
+    /// The rows of a lazy row's submenu have arrived.
+    pub fn set_children(&mut self, row: usize, children: Vec<MenuEntry>) {
+        if let Some(e) = self.entries.get_mut(row) {
+            e.children = children;
+        }
+    }
+
+    /// The row that carries `tag`.
+    pub fn row_of(&self, tag: u32) -> Option<usize> {
+        self.entries.iter().position(|e| e.tag == tag)
     }
 
     /// The host closed the submenu (Left or Esc in it).
@@ -448,7 +541,7 @@ impl PopupMenu {
         match self.item_at(x, y) {
             Some(i) => {
                 self.hover = Some(i);
-                if self.entries[i].children.is_empty() {
+                if !self.entries[i].has_submenu() {
                     self.flash = Some((i, 0.0));
                 } else {
                     self.sync_sub(false);
@@ -484,7 +577,7 @@ impl PopupMenu {
             }
             Key::Enter | Key::Right => {
                 if let Some(h) = self.hover {
-                    if !self.entries[h].children.is_empty() {
+                    if self.entries[h].has_submenu() {
                         self.open_sub(h, true);
                     } else if key == Key::Enter {
                         self.flash = Some((h, 0.0));
@@ -503,7 +596,7 @@ impl PopupMenu {
 
     /// Whether Right would open a submenu instead of moving to the next menu.
     pub fn right_opens(&self) -> bool {
-        self.hover.is_some_and(|h| !self.entries[h].children.is_empty())
+        self.hover.is_some_and(|h| self.entries[h].has_submenu())
     }
 
     pub fn draw(&self, pm: &mut Pixmap, ctx: &Ctx) {
@@ -520,7 +613,6 @@ impl PopupMenu {
         sheet(pm, ctx, self.backdrop.as_ref(), shape, s);
 
         let fs = FONT * s;
-        let left = self.left * s;
         let (rows, above, below) = self.visible();
         let mut arrow = |y: f32, up: bool| {
             let (cx, cy, r) = (bx + bw / 2.0, y + ITEM_H * s / 2.0, 4.0 * s);
@@ -548,6 +640,14 @@ impl PopupMenu {
                 gfx::fill_rect(pm, bx + SEP_INSET * s, ly, bw - 2.0 * SEP_INSET * s, t, separator(dark));
                 continue;
             }
+            let left = (self.shift + text_left(e, self.icons[i])) * s;
+            if e.header {
+                let hs = HEADER_FONT * s;
+                let base = (cy + HEADER_MID * s + ctx.text.cap_height(hs) / 2.0).round();
+                let label = ctx.text.ellipsize(&e.label, hs, Weight::Bold, bw - left - RIGHT * s);
+                ctx.text.draw(pm, &label, (bx + left).round(), base, hs, Weight::Bold, faint(dark), None);
+                continue;
+            }
             let h = ITEM_H * s;
             let flash_off = matches!(self.flash, Some((fi, t)) if fi == i && t < FLASH / 2.0);
             // With its submenu open the row turns grey; the accent moves there.
@@ -568,19 +668,31 @@ impl PopupMenu {
             let base = (cy + h / 2.0 + ctx.text.cap_height(fs) / 2.0).round();
             if e.checked {
                 let g = 11.0 * s;
-                glyphs::checkmark(pm, (bx + 10.0 * s).round(), cy + (h - g) / 2.0, g, color);
+                glyphs::checkmark(pm, (bx + CHECK_X * s - g / 2.0).round(), cy + (h - g) / 2.0, g, color);
+            }
+            let mid = (bx + (self.shift + ICON_X) * s, cy + h / 2.0);
+            match &e.icon {
+                Some(Icon::Symbol(sym)) => {
+                    let g = ICON * s;
+                    symbols::draw(pm, *sym, (mid.0 - g / 2.0).round(), (mid.1 - g / 2.0).round(), g, color);
+                }
+                Some(Icon::Image(img)) => {
+                    let g = (PICTURE * s).round();
+                    img.draw(pm, (mid.0 - g / 2.0).round(), (mid.1 - g / 2.0).round(), g, if e.enabled { 1.0 } else { 0.4 }, false);
+                }
+                None => {}
             }
             let short = if e.shortcut.is_empty() { 0.0 } else { ctx.text.measure(&e.shortcut, fs, Weight::Regular) + 8.0 * s };
-            let tail = if e.children.is_empty() { short } else { CHEVRON * s };
+            let tail = if e.has_submenu() { CHEVRON * s } else { short };
             let max_label = bw - left - RIGHT * s - tail;
             let label = ctx.text.ellipsize(&e.label, fs, Weight::Regular, max_label);
             ctx.text.draw(pm, &label, (bx + left).round(), base, fs, Weight::Regular, color, None);
             if !e.shortcut.is_empty() {
                 let sw = ctx.text.measure(&e.shortcut, fs, Weight::Regular);
-                let sc = if lit { rgba(255, 255, 255, 0.85) } else { secondary(dark) };
+                let sc = if lit { rgba(255, 255, 255, 0.85) } else { faint(dark) };
                 ctx.text.draw(pm, &e.shortcut, (bx + bw - RIGHT * s - sw).round(), base, fs, Weight::Regular, sc, None);
             }
-            if !e.children.is_empty() {
+            if e.has_submenu() {
                 let g = CHEVRON * s;
                 glyphs::chevron_right(pm, bx + bw - (CHEVRON_RIGHT + CHEVRON) * s, cy + (h - g) / 2.0, g, color);
             }
@@ -647,6 +759,34 @@ mod tests {
         m.mouse_move(x2, y2 - 4.0);
         assert_eq!(m.events, [MenuEvent::CloseSubmenu]);
         assert_eq!(m.submenu_row(), None);
+    }
+
+    #[test]
+    fn only_sections_with_an_icon_indent_their_rows() {
+        let rows = [
+            MenuEntry::item("Open", 1).icon(Symbol::Open),
+            MenuEntry::item("Open With", 2),
+            MenuEntry::sep(),
+            MenuEntry::header("More"),
+            MenuEntry::item("Plain", 3),
+        ];
+        assert_eq!(icon_sections(&rows), [true, true, true, false, false]);
+        assert_eq!(text_left(&rows[1], true), LEFT_ICON);
+        let m = PopupMenu::new(rows.to_vec(), 0, 1.0, &ctx());
+        // A title is not a command.
+        let (x, y) = at(&m, 3);
+        assert_eq!(m.item_at(x, y), None);
+    }
+
+    #[test]
+    fn a_lazy_row_opens_before_its_rows_are_known() {
+        let mut m = PopupMenu::new(vec![MenuEntry::item("Open With", 7).lazy()], 0, 1.0, &ctx());
+        let (x, y) = at(&m, 0);
+        m.mouse_move(x, y);
+        assert!(matches!(m.events[..], [MenuEvent::Submenu { row: 0, .. }]));
+        assert!(m.mouse_up(x, y) && m.flash.is_none());
+        m.set_children(m.row_of(7).unwrap(), vec![MenuEntry::item("Notes", 8)]);
+        assert_eq!(m.entry(0).unwrap().children.len(), 1);
     }
 
     #[test]
