@@ -189,7 +189,7 @@ try {
   Keys @($APPS); Start-Sleep -Milliseconds 500; Keys @([byte][char]'C'); Shot 'context-typed'; Keys @($ENTER); Shot 'context-compressed' 2500
   Keys @($END); Keys @($ALT, $ENTER); Shot 'context-info' 2500; Keys @($ESC); Start-Sleep 1
   Keys @([byte][char]'I'); Keys @($APPS); Shot 'context-picture' 1000; Keys @($ESC)
-  Click 1180 700 -Right; Shot 'context-background' 1000
+  Click 1180 600 -Right; Shot 'context-background' 1000
   Keys @([byte][char]'V'); Keys @($RIGHT); Shot 'context-view'
   Click 1180 640; Shot 'context-dismissed'
   Click 380 270 -Right; Shot 'context-place' 1000; Keys @($ESC)
