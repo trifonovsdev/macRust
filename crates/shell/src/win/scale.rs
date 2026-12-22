@@ -1395,11 +1395,9 @@ impl Scale {
             return;
         }
         let targets: Vec<Target> = items.iter().map(|i| i.record.target).collect();
-        if !already && via == "dock" {
+        if !already {
             for item in &items {
-                self.parked.retain(|p| p.target.raw != item.record.target.raw);
-                if self.parked.len() == REMEMBERED_FRAMES { self.parked.pop_front(); }
-                self.parked.push_back(item.record);
+                self.park(item.record);
             }
         }
         let hs: Vec<isize> = targets.iter().map(|t| t.raw).collect();
@@ -1409,6 +1407,22 @@ impl Scale {
             if !already {
                 for target in targets { target.minimize(); }
             }
+        }
+    }
+
+    fn park(&mut self, record: DockFrame) {
+        self.parked.retain(|p| p.target.raw != record.target.raw);
+        if self.parked.len() == REMEMBERED_FRAMES {
+            self.parked.pop_front();
+        }
+        self.parked.push_back(record);
+    }
+
+    /// Records where a shown window is, so that a restore from its tile can
+    /// play even if something else minimizes it.
+    pub(super) fn remember(&mut self, hwnd: HWND) {
+        if let Some(record) = DockFrame::shown(hwnd) {
+            self.park(record);
         }
     }
 

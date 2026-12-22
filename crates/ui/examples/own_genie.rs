@@ -105,6 +105,7 @@ fn desktop(ctx: &Ctx) -> (Pixmap, Pixmap, WinRect, Anchor) {
                 key: k.into(),
                 label: label.into(),
                 icon: app_icon(k),
+                picture: None,
                 running: k == "files",
                 fallback,
                 pinned: true,

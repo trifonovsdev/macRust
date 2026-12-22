@@ -45,6 +45,8 @@ pub struct Settings {
     pub reserve_dock: bool,
     /// The Dock stays off screen until the pointer rests at the bottom edge.
     pub dock_autohide: bool,
+    /// Minimized windows go into their app's icon instead of getting a tile.
+    pub minimize_to_app: bool,
     /// "auto", "light" or "dark".
     pub appearance: String,
     /// Host the notification area so tray icons appear in the menu bar.
@@ -81,6 +83,7 @@ impl Default for Settings {
             hide_taskbar: true,
             reserve_dock: true,
             dock_autohide: false,
+            minimize_to_app: false,
             appearance: "auto".into(),
             tray_icons: true,
             banners: true,
@@ -147,6 +150,7 @@ pub fn load_settings() -> Settings {
             "hide_taskbar" => s.hide_taskbar = b,
             "reserve_dock_space" => s.reserve_dock = b,
             "dock_autohide" => s.dock_autohide = b,
+            "minimize_to_app" => s.minimize_to_app = b,
             "appearance" => s.appearance = v.to_string(),
             "tray_icons" => s.tray_icons = b,
             "banners" => s.banners = b,
@@ -204,6 +208,7 @@ pub fn save_settings(s: &Settings) {
     put("", "hide_taskbar", &s.hide_taskbar);
     put("", "reserve_dock_space", &s.reserve_dock);
     put("the Dock hides until the pointer rests at the bottom edge", "dock_autohide", &s.dock_autohide);
+    put("minimized windows go into their app's icon, without tiles of their own", "minimize_to_app", &s.minimize_to_app);
     put("auto | light | dark", "appearance", &s.appearance);
     put("", "tray_icons", &s.tray_icons);
     put("", "banners", &s.banners);

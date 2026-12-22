@@ -116,6 +116,7 @@ impl App {
             Action::AppWindows => self.open_app_windows(),
             Action::Desktop => {
                 self.mission_abort();
+                self.mini_desktop_shown();
                 show_desktop();
             }
             Action::Lock => system::power(Power::Lock),
