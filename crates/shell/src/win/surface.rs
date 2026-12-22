@@ -33,6 +33,8 @@ pub struct Surface {
     tracking: bool,
     pub dirty: bool,
     pub rect: WinRect,
+    /// Where the pixels in the DIB were last presented.
+    presented: Option<(i32, i32)>,
 }
 
 impl Surface {
@@ -71,6 +73,7 @@ impl Surface {
             tracking: false,
             dirty: true,
             rect: WinRect::default(),
+            presented: None,
         }
     }
 
@@ -104,6 +107,7 @@ impl Surface {
             self.bits = bits as *mut u32;
         }
         self.size = (w, h);
+        self.presented = None;
         self.pm = Pixmap::new(w as u32, h as u32).expect("surface pixmap");
     }
 
@@ -114,9 +118,18 @@ impl Surface {
             return;
         }
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, (w * h) as usize) };
+        let mut changed = false;
         for (d, s) in dst.iter_mut().zip(self.pm.data().chunks_exact(4)) {
             // Premultiplied RGBA -> premultiplied BGRA.
-            *d = u32::from_le_bytes([s[2], s[1], s[0], s[3]]);
+            let v = u32::from_le_bytes([s[2], s[1], s[0], s[3]]);
+            changed |= *d != v;
+            *d = v;
+        }
+        // The same picture in the same place: nothing for DWM to recompose.
+        let at = (self.rect.x, self.rect.y);
+        if !changed && self.shown && self.presented == Some(at) {
+            self.dirty = false;
+            return;
         }
         let pt = POINT { x: self.rect.x, y: self.rect.y };
         let size = SIZE { cx: w, cy: h };
@@ -128,7 +141,7 @@ impl Surface {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {
-            let _ = UpdateLayeredWindow(
+            let sent = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&pt),
@@ -139,6 +152,7 @@ impl Surface {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            self.presented = sent.is_ok().then_some(at);
             if !self.shown {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;
