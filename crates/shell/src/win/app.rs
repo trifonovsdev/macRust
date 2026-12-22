@@ -2793,8 +2793,8 @@ impl App {
             }
             scale::WM_APP_SCALE => {
                 self.scale.on_message();
-                self.dock_away();
                 self.landed();
+                self.dock_away();
             }
             minimized::WM_APP_SHOT => self.mini_shots(),
             WM_APP_PRESS => {

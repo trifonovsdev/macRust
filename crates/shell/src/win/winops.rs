@@ -25,6 +25,13 @@ pub fn activate(h: HWND) {
         if IsIconic(h).as_bool() {
             let _ = ShowWindowAsync(h, SW_RESTORE);
         }
+    }
+    front(h);
+}
+
+/// Gives `h` the foreground.
+pub fn front(h: HWND) {
+    unsafe {
         if !SetForegroundWindow(h).as_bool() {
             // A synthetic Alt press satisfies the foreground lock rules.
             let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
