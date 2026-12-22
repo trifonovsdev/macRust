@@ -318,6 +318,8 @@ pub struct App {
     scale: Scale,
     /// Windows 11 rounds the corners of windows that are not maximized.
     round_windows: bool,
+    /// When the left button last went down and what came of it.
+    last_press: Option<(Instant, String)>,
     /// "SHELLHOOK": shell hook notices (HSHELL_GETMINRECT) to the menu bar window.
     shell_msg: u32,
     stats: std::collections::BTreeMap<&'static str, Stat>,
@@ -636,6 +638,7 @@ impl App {
             ext: dock_ext::DockExt::new(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _)),
             scale,
             round_windows: system::windows_build() >= 22000,
+            last_press: None,
             shell_msg: 0,
             stats: std::collections::BTreeMap::new(),
             sw: Default::default(),
@@ -1375,7 +1378,9 @@ impl App {
             return;
         }
         if let Some(key) = self.dock_key_of(h) {
-            trace(format!("minimize seen after Windows hid the window, handled {late} ms after it"));
+            let press = self.last_press.as_ref().filter(|p| p.0.elapsed().as_secs() < 2);
+            let press = press.map_or("none".into(), |(at, what)| format!("{what}, {:.0} ms ago", at.elapsed().as_secs_f32() * 1000.0));
+            trace(format!("minimize seen after Windows hid the window, handled {late} ms after it; last press: {press}"));
             self.mini_adopt(h);
             self.minimize_windows(&key, &[h], Some(tick), "minimize event");
         }
@@ -1419,30 +1424,38 @@ impl App {
         Some((h, if ok.0 == 0 { 0 } else { hit as u32 }))
     }
 
+    fn take_press(&mut self) {
+        if let Some((x, y)) = minbutton::take_press() {
+            let since = Instant::now();
+            let what = self.press(x, y);
+            self.last_press = Some((since, format!("{what} in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0)));
+        }
+        minbutton::press_seen();
+    }
+
     /// The left button went down at `x, y`: on a minimize button of a window
     /// in the Dock, the effect's first frame is staged, hidden, for the release.
-    fn press(&mut self, x: i32, y: i32) {
+    /// Returns what came of it, for the trace of a minimize it did not cover.
+    fn press(&mut self, x: i32, y: i32) -> String {
         use windows::Win32::UI::WindowsAndMessaging::HTMINBUTTON;
         self.scale.disarm();
         minbutton::set_armed(None);
         if !self.scale.session() || self.fullscreen || !scale::dock_animation_allowed() {
-            return;
+            return "no effect now".into();
         }
-        let Some((h, hit)) = self.hit_test(x, y) else { return };
-        if hit == 0 {
-            trace("press: the window did not say what is under the pointer");
+        let Some((h, hit)) = self.hit_test(x, y) else { return "not a window in the Dock".into() };
+        if hit != HTMINBUTTON {
+            return format!("hit {hit}");
         }
-        if hit != HTMINBUTTON || winops::is_minimized(h) || self.scale.busy(h) {
-            return;
+        if winops::is_minimized(h) || self.scale.busy(h) {
+            return "already on its way".into();
         }
-        let Some(key) = self.dock_key_of(h) else { return };
-        let since = Instant::now();
-        let Some(item) = self.minimize_item(&key, h, None) else { return };
+        let Some(key) = self.dock_key_of(h) else { return "no Dock icon".into() };
+        let Some(item) = self.minimize_item(&key, h, None) else { return "no picture or path".into() };
         let s = self.dock_screen();
         let armed = self.scale.arm(item, (s.w, s.h));
         minbutton::set_armed(armed.then_some(h));
-        let what = if armed { "first frame staged" } else { "nothing staged" };
-        trace(format!("minimize button pressed: {what} in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
+        if armed { "first frame staged" } else { "nothing staged" }.into()
     }
 
     /// The release while a first frame is staged; the hook holds it until this
@@ -2745,10 +2758,12 @@ impl App {
             }
             minimized::WM_APP_SHOT => self.mini_shots(),
             WM_APP_PRESS => {
-                self.press(wp.0 as isize as i32, lp.0 as i32);
-                minbutton::press_seen();
+                self.take_press();
             }
-            WM_APP_RELEASE => return Some(LRESULT(self.release(wp.0 as isize as i32, lp.0 as i32) as isize)),
+            WM_APP_RELEASE => {
+                self.take_press();
+                return Some(LRESULT(self.release(wp.0 as isize as i32, lp.0 as i32) as isize));
+            }
             WM_APP_TASKBAR => {
                 if self.taskbar_hidden {
                     system::keep_taskbar_hidden();
