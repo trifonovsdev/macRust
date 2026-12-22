@@ -1,8 +1,8 @@
-name: macRust 0.8.2 release check
+name: Release check
 
 on:
   push:
-    branches: [release-check/macrust-0.8.2]
+    branches: ["release-check/v*"]
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
   windows:
     name: Windows x64 build, upgrade swap and Finder startup
     runs-on: windows-latest
-    timeout-minutes: 14
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +26,8 @@ jobs:
         run: |
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object name -eq 'macrust').version
-          if ($version -ne '0.8.2') { throw "Unexpected compiled version: $version" }
+          if ("refs/heads/release-check/v$version" -cne $env:GITHUB_REF) { throw "Branch $env:GITHUB_REF does not match version $version" }
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
           $dir = Join-Path $env:RUNNER_TEMP 'macrust-release'
           New-Item -ItemType Directory -Path $dir | Out-Null
           Copy-Item -LiteralPath target/release/macrust.exe -Destination $dir
@@ -41,6 +42,20 @@ jobs:
           "SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Test Windows swap, relaunch helper and exact candidate startup
         run: cargo test --locked -p macrust windows_release_candidate -- --ignored --nocapture
+      # A published build updates itself to the candidate at its start, then
+      # the candidate's search and its Quit menu row are used for real.
+      - name: Upgrade from the published builds
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          foreach ($old in '0.8.2', '0.8.3-test.5') {
+            $path = Join-Path $env:RUNNER_TEMP "macrust-official-$old.exe"
+            Invoke-WebRequest "https://github.com/trifonovsdev/macRust/releases/download/v$old/macrust.exe" -TimeoutSec 60 -OutFile $path
+            $env:MACRUST_CI_LEGACY_RELEASE = $path
+            $env:MACRUST_CI_LEGACY_VERSION = $old
+            cargo test --locked -p macrust windows_legacy_entry_point -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "Upgrade from $old failed" }
+          }
       - name: Record tested asset identity
         shell: pwsh
         run: |
@@ -50,16 +65,17 @@ jobs:
             throw 'The tested asset has changed'
           }
           @{
-            version = '0.8.2'
+            version = $env:RELEASE_VERSION
             sha256 = $expected
             commit = $env:GITHUB_SHA
             run = $env:GITHUB_RUN_ID
             native_finder_start_stop = $true
             live_file_swap_and_fixture_relaunch = $true
+            upgraded_from = @('0.8.2', '0.8.3-test.5')
           } | ConvertTo-Json | Set-Content -Encoding ascii -LiteralPath (Join-Path (Split-Path $exe) 'verification.json')
       - uses: actions/upload-artifact@v4
         with:
-          name: macrust-v0.8.2-verified-windows-x64
+          name: macrust-verified-windows-x64
           path: ${{ runner.temp }}/macrust-release
           if-no-files-found: error
           retention-days: 7
