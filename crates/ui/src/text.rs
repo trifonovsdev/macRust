@@ -1,7 +1,7 @@
 //! Text rendering: ab_glyph outlines rasterized at quarter-pixel horizontal
 //! offsets and cached, then alpha-blended straight into the pixmap.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 pub use ab_glyph::FontArc;
@@ -15,6 +15,36 @@ pub enum Weight {
     Regular = 0,
     Medium = 1,
     Bold = 2,
+}
+
+/// A script the bundled faces lack and whose system fonts are too large to
+/// load before something needs them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Script {
+    Han,
+    Kana,
+    Hangul,
+    Thai,
+    Emoji,
+}
+
+pub fn script_of(c: char) -> Option<Script> {
+    Some(match c as u32 {
+        0x0E00..=0x0E7F => Script::Thai,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => Script::Hangul,
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Script::Kana,
+        // Radicals and CJK punctuation, ideographs, compatibility and full-width forms.
+        0x2E80..=0x303F | 0x3190..=0x31EF | 0x3200..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF65
+        | 0xFFA0..=0xFFEF | 0x20000..=0x3FFFF => Script::Han,
+        0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF => Script::Emoji,
+        _ => return None,
+    })
+}
+
+/// Joiners, direction marks and variation selectors. Without shaping they
+/// have nothing to do, and a font lacking them would draw a box.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E007F}')
 }
 
 struct GlyphBmp {
@@ -36,7 +66,12 @@ struct Key {
 pub struct Text {
     /// Index by `Weight`; then fallbacks for scripts the primary font lacks.
     primary: [FontArc; 3],
-    fallbacks: Vec<FontArc>,
+    /// Sorted by rank: the first one holding a glyph draws it.
+    fallbacks: Vec<(u8, FontArc)>,
+    /// Told once per script that text needs it; the host loads fonts off the
+    /// UI thread and hands them back through `add_fallback_ranked`.
+    on_missing: Option<Box<dyn Fn(Script)>>,
+    requested: Cell<u8>,
     cache: RefCell<HashMap<Key, Option<GlyphBmp>>>,
     gamma: [u8; 256],
 }
@@ -51,7 +86,7 @@ impl Text {
         for (i, g) in gamma.iter_mut().enumerate() {
             *g = ((i as f32 / 255.0).powf(0.82) * 255.0).round() as u8;
         }
-        Self { primary: [regular, medium, bold], fallbacks: Vec::new(), cache: RefCell::new(HashMap::new()), gamma }
+        Self { primary: [regular, medium, bold], fallbacks: Vec::new(), on_missing: None, requested: Cell::new(0), cache: RefCell::new(HashMap::new()), gamma }
     }
 
     /// The bundled Inter faces.
@@ -65,11 +100,23 @@ impl Text {
     }
 
     pub fn add_fallback(&mut self, font: FontArc) {
-        self.fallbacks.push(font);
+        self.add_fallback_ranked(font, 0);
+    }
+
+    /// Lower ranks are asked first; equal ranks keep the order of arrival.
+    pub fn add_fallback_ranked(&mut self, font: FontArc, rank: u8) {
+        let at = self.fallbacks.partition_point(|f| f.0 <= rank);
+        self.fallbacks.insert(at, (rank, font));
+        // Cache keys hold the font's position in the list.
+        self.cache.get_mut().clear();
+    }
+
+    pub fn on_missing(&mut self, hook: Box<dyn Fn(Script)>) {
+        self.on_missing = Some(hook);
     }
 
     fn font(&self, idx: u8) -> &FontArc {
-        if (idx as usize) < 3 { &self.primary[idx as usize] } else { &self.fallbacks[idx as usize - 3] }
+        if (idx as usize) < 3 { &self.primary[idx as usize] } else { &self.fallbacks[idx as usize - 3].1 }
     }
 
     /// Picks the font that has the glyph: the requested weight, else a fallback.
@@ -79,7 +126,16 @@ impl Text {
         if id.0 != 0 || c.is_control() {
             return (w as u8, id);
         }
-        for (i, fb) in self.fallbacks.iter().enumerate() {
+        // Asked for even when a loaded font has the glyph: ideographs should
+        // come from the system language's font, not from whichever came first.
+        if let (Some(hook), Some(script)) = (&self.on_missing, script_of(c)) {
+            let bit = 1u8 << script as u8;
+            if self.requested.get() & bit == 0 {
+                self.requested.set(self.requested.get() | bit);
+                hook(script);
+            }
+        }
+        for (i, (_, fb)) in self.fallbacks.iter().enumerate() {
             let id = fb.glyph_id(c);
             if id.0 != 0 {
                 return (3 + i as u8, id);
@@ -108,7 +164,7 @@ impl Text {
     pub fn measure(&self, s: &str, size: f32, w: Weight) -> f32 {
         let mut x = 0.0;
         let mut prev: Option<(u8, GlyphId)> = None;
-        for c in s.chars() {
+        for c in s.chars().filter(|&c| !invisible(c)) {
             let (fi, id) = self.resolve(c, w);
             let f = self.font(fi);
             let sf = f.as_scaled(Self::scale(f, size));
@@ -200,7 +256,7 @@ impl Text {
         let mut prev: Option<(u8, GlyphId)> = None;
         let mut cache = self.cache.borrow_mut();
         let data = pm.data_mut();
-        for c in s.chars() {
+        for c in s.chars().filter(|&c| !invisible(c)) {
             let (fi, id) = self.resolve(c, w);
             let f = self.font(fi);
             let scale = Self::scale(f, size);
@@ -261,5 +317,39 @@ impl Text {
             pen += sf.h_advance(id);
         }
         pen - x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn scripts_are_told_apart() {
+        for (c, s) in [('中', Script::Han), ('。', Script::Han), ('あ', Script::Kana), ('한', Script::Hangul), ('ก', Script::Thai), ('🎵', Script::Emoji)] {
+            assert_eq!(script_of(c), Some(s), "{c}");
+        }
+        assert_eq!(script_of('a'), None);
+        assert_eq!(script_of('ы'), None);
+    }
+
+    #[test]
+    fn a_missing_script_is_asked_for_once() {
+        let mut t = Text::bundled();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        t.on_missing(Box::new(move |s| log.borrow_mut().push(s)));
+        t.measure("Latin Кириллица", 13.0, Weight::Regular);
+        assert!(asked.borrow().is_empty());
+        t.measure("中文 中文 한", 13.0, Weight::Regular);
+        t.measure("中", 13.0, Weight::Bold);
+        assert_eq!(*asked.borrow(), [Script::Han, Script::Hangul]);
+    }
+
+    #[test]
+    fn selectors_take_no_room() {
+        let t = Text::bundled();
+        assert_eq!(t.measure("a\u{FE0F}\u{200D}b", 13.0, Weight::Regular), t.measure("ab", 13.0, Weight::Regular));
     }
 }

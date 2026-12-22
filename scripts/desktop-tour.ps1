@@ -248,6 +248,16 @@ try {
   foreach ($page in 'menubar', 'corners', 'finder', 'notifications', 'updates', 'about') { Keys @($DOWN); Shot "settings-$page" }
   Keys @($CTRL, 0x57); Start-Sleep 1
 
+  # File names in scripts the bundled font lacks (the files are spelled by
+  # code point: this script is plain ASCII).
+  $intl = Join-Path $env:USERPROFILE 'Documents\Names'
+  New-Item -ItemType Directory -Force -Path $intl | Out-Null
+  foreach ($cp in @(@(0x4E2D, 0x6587), @(0x65E5, 0x672C, 0x8A9E, 0x3072, 0x3089), @(0xD55C, 0xAD6D, 0xC5B4), @(0x0E44, 0x0E17, 0x0E22))) {
+    'x' | Set-Content (Join-Path $intl ((-join ($cp | ForEach-Object { [char]$_ })) + '.txt'))
+  }
+  Start-Process $Exe -ArgumentList '--files', "`"$intl`""; Start-Sleep 5; Shot 'finder-scripts' 2000
+  Keys @($CTRL, 0x57); Start-Sleep 1
+
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force

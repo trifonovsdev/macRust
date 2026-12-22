@@ -1522,6 +1522,13 @@ fn retheme() {
     for w in all() {
         let h = w.borrow().hwnd;
         set_dark(h, dark);
+    }
+    redraw_all();
+}
+
+pub(super) fn redraw_all() {
+    for w in all() {
+        let h = w.borrow().hwnd;
         with_win(h, |w, _| w.b.dirty = true);
         finish(h);
     }

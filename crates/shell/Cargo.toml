@@ -9,6 +9,8 @@ authors.workspace = true
 
 [dependencies]
 macrust-ui = { path = "../ui" }
+# Only to wrap mapped font files; macrust-ui already depends on it.
+ab_glyph.workspace = true
 
 # Already in the tree through tiny-skia's PNG code; writes the archives of "Compress".
 flate2 = "1.1.11"

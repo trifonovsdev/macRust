@@ -1199,6 +1199,13 @@ impl App {
         }
     }
 
+    pub(super) fn extras_redraw(&mut self) {
+        self.x.cc_s.dirty = true;
+        self.x.nc_s.dirty = true;
+        self.x.banner_s.dirty = true;
+        self.x.wifi_s.dirty = true;
+    }
+
     pub(super) fn extras_render(&mut self) {
         let bar_h = self.bar.height_px();
         if self.x.cc_s.dirty
