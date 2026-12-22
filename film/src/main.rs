@@ -1115,7 +1115,8 @@ impl Control {
             bluetooth: Some(true),
             volume: Some(v),
             muted: false,
-            brightness: Some(0.8),
+            // With the Display row the panel is taller than this frame.
+            brightness: None,
             playing: Some(NowPlayingView {
                 title: "Prelude in A major".into(),
                 artist: "Frédéric Chopin".into(),
@@ -1210,7 +1211,7 @@ impl Scene for End {
         k.base(pm);
         k.caption(
             pm,
-            &["macRust 0.9"],
+            &["macRust 0.10"],
             190.0,
             400.0,
             170.0,
