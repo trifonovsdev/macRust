@@ -60,7 +60,7 @@ fn fake_icon(top: Color, bottom: Color, mark: u8) -> Rc<Image> {
                 gfx::fill_rect(&mut pm, n * 0.3, n * (0.36 + i as f32 * 0.11), n * 0.4, n * 0.05, w);
             }
         }
-        3 => macrust_ui::glyphs::logo(&mut pm, n * 0.28, n * 0.28, n * 0.44, w),
+        3 => macrust_ui::glyphs::cog(&mut pm, n * 0.28, n * 0.28, n * 0.44, w),
         4 => {
             let mut pb = macrust_ui::tiny_skia::PathBuilder::new();
             pb.move_to(n * 0.38, n * 0.3);
@@ -451,7 +451,7 @@ fn icon_sheet(out: &str) {
     if let Some(r) = gfx::squircle(8.0, 8.0, 240.0, 240.0, 30.0) {
         gfx::fill(&mut tile, &r, rgba(120, 80, 220, 1.0));
     }
-    macrust_ui::glyphs::logo(&mut tile, 68.0, 68.0, 120.0, rgba(255, 255, 255, 1.0));
+    macrust_ui::glyphs::cog(&mut tile, 68.0, 68.0, 120.0, rgba(255, 255, 255, 1.0));
     sources.push(tile);
     let cell = 280;
     let mut sheet = Pixmap::new(cell * 3, cell * 3).unwrap();

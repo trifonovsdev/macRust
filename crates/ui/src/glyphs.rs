@@ -155,8 +155,53 @@ fn capsule(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-/// Our menu-bar mark: a gear (Rust's cog) with a round hole.
-pub fn logo(pm: &mut Pixmap, x: f32, y: f32, s: f32, c: Color) {
+/// macRust's mark: a window being poured into the Dock. `dots`: the three
+/// window buttons, cut out where there are pixels for them.
+pub fn logo(pm: &mut Pixmap, x: f32, y: f32, s: f32, c: Color, dots: bool) {
+    const FLAT: f32 = 0.34; // the part of the window not yet drawn in
+    const FOOT: f32 = 0.90;
+    const NECK: (f32, f32) = (0.61, 0.76);
+    let at = |u: f32, v: f32| (x + s * u, y + s * v);
+    let bend = |side: f32, neck: f32, v: f32| {
+        side + (neck - side) * (0.5 - 0.5 * (PI * ((v - FLAT) / (FOOT - FLAT)).clamp(0.0, 1.0)).cos())
+    };
+    let (l, r) = (0.05, 0.95);
+    let round = 0.105;
+    let mut pb = PathBuilder::new();
+    arc(&mut pb, x + s * (l + round), y + s * round, s * round, PI, PI + FRAC_PI_2, true);
+    arc(&mut pb, x + s * (r - round), y + s * round, s * round, -FRAC_PI_2, 0.0, false);
+    const STEPS: usize = 40;
+    let rows = (0..=STEPS).map(|i| FLAT + (FOOT - FLAT) * i as f32 / STEPS as f32);
+    for v in rows.clone() {
+        let (px, py) = at(bend(r, NECK.1, v), v);
+        pb.line_to(px, py);
+    }
+    for v in rows.rev() {
+        let (px, py) = at(bend(l, NECK.0, v), v);
+        pb.line_to(px, py);
+    }
+    pb.close();
+    if dots {
+        for i in 0..3 {
+            let (px, py) = at(0.17 + 0.115 * i as f32, 0.125);
+            pb.push_circle(px, py, s * 0.036);
+        }
+    }
+    let fill = |pm: &mut Pixmap, p: &tiny_skia::Path, c: Color| {
+        let mut paint = gfx::paint(c);
+        paint.anti_alias = true;
+        pm.fill_path(p, &paint, FillRule::EvenOdd, Transform::identity(), None);
+    };
+    if let Some(p) = pb.finish() {
+        fill(pm, &p, c);
+    }
+    if let Some(p) = capsule(x, y + s * 0.88, s, s * 0.12) {
+        fill(pm, &p, c);
+    }
+}
+
+/// A gear with a round hole.
+pub fn cog(pm: &mut Pixmap, x: f32, y: f32, s: f32, c: Color) {
     let (cx, cy) = (x + s * 0.5, y + s * 0.5);
     let teeth = 8;
     let (ro, ri) = (s * 0.5, s * 0.38);
@@ -323,7 +368,7 @@ pub fn settings_tile(pm: &mut Pixmap, x: f32, y: f32, s: f32) {
     if let Some(p) = gfx::squircle(x + i, y + i, s - 2.0 * i, s - 2.0 * i, s * 0.225) {
         fill_grad(pm, &p, y, y + s, rgba(160, 160, 170, 1.0), rgba(110, 110, 120, 1.0));
     }
-    logo(pm, x + s * 0.22, y + s * 0.22, s * 0.56, rgba(240, 240, 245, 1.0));
+    cog(pm, x + s * 0.22, y + s * 0.22, s * 0.56, rgba(240, 240, 245, 1.0));
 }
 
 /// The Dock's Apps tile: nine small tiles on a slate plate, on the icon grid
