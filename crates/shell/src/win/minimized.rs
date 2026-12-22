@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::*;
+use crate::win::capture;
 use crate::mini_logic::{SETTLE_MS, Tiles};
 use crate::win::files;
 use crate::win::util::{hwnd_from_isize, hwnd_to_isize};
@@ -119,7 +120,7 @@ fn shoot(h: HWND) -> Option<Shot> {
         return None;
     }
     let r = winops::frame_rect(h)?;
-    let mut px = genie::print_window(h, r)?;
+    let mut px = capture::print_window(h, r)?;
     // Minimized meanwhile: what was drawn is not the window any more.
     if !shown() {
         return None;
@@ -152,6 +153,12 @@ fn covered(h: HWND, r: WinRect, own_pid: u32) -> bool {
         }
     }
     true
+}
+
+/// Win+D or Win+M still held: the keys that show the desktop.
+fn desktop_keys() -> bool {
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+    (down(VK_LWIN.0) || down(VK_RWIN.0)) && (down(u16::from(b'D')) || down(u16::from(b'M')))
 }
 
 fn iconic(h: isize) -> bool {
@@ -326,6 +333,42 @@ impl App {
         self.mini.tiles.desktop_shown(Instant::now());
     }
 
+    /// `h` is being hidden, or put away with the whole desktop: neither is a
+    /// minimize into the Dock, and no effect plays.
+    pub(super) fn mini_quiet(&self, h: HWND) -> bool {
+        self.mini.tiles.quiet(hwnd_to_isize(h), Instant::now()) || desktop_keys()
+    }
+
+    /// `h` went into the Dock by itself: its tile does not wait to be judged,
+    /// the effect is about to fly to it.
+    pub(super) fn mini_adopt(&mut self, h: HWND) {
+        self.mini.tiles.minimizing(hwnd_to_isize(h), Instant::now());
+        self.rebuild_dock();
+    }
+
+    /// The pixels of `h`, whose frame is `r`, premultiplied BGRA: off the
+    /// screen while nothing lies over it, else drawn by the window itself.
+    /// `gone`: from the last desktop frame before that tick.
+    pub(super) fn mini_pixels(&mut self, h: HWND, r: WinRect, gone: Option<u32>) -> Option<Vec<u8>> {
+        let s = self.dock_screen();
+        let whole = r.x >= s.x && r.y >= s.y && r.x + r.w <= s.x + s.w && r.y + r.h <= s.y + s.h;
+        if gone.is_some() || (whole && !covered(h, r, self.own_pid)) {
+            let sees = self.mini_sees(r);
+            if let Some(c) = self.x.capture.as_mut().filter(|_| sees) {
+                if gone.is_none() {
+                    c.poll();
+                }
+                if let Some(px) = c.region_bgra(r, gone) {
+                    return Some(px);
+                }
+            }
+        }
+        if gone.is_some() || unsafe { IsHungAppWindow(h) }.as_bool() {
+            return None;
+        }
+        capture::print_window(h, r)
+    }
+
     /// Windows reports a minimize or a restore, whoever made it.
     pub(super) fn mini_event(&mut self, h: HWND, start: bool, tick: u32) {
         if !start {
@@ -346,9 +389,7 @@ impl App {
         {
             self.mini_read_before(h, tick);
         }
-        // Win+D or Win+M still held: the keys that show the desktop.
-        let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
-        if (down(VK_LWIN.0) || down(VK_RWIN.0)) && (down(u16::from(b'D')) || down(u16::from(b'M'))) {
+        if desktop_keys() {
             self.mini_desktop_shown();
         }
         if self.mini.tiles.minimized(hwnd_to_isize(h)) {
@@ -427,7 +468,7 @@ impl App {
                 winops::activate(h);
             }
         } else {
-            self.scale_restore(key, &[h]);
+            self.restore_windows(key, &[h]);
         }
     }
 }

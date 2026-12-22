@@ -47,9 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use super::native_anim;
 use super::catalog::{self, Batch};
 use super::config::{self, Pin, Settings, Source};
-use super::genie::{self, Genie};
 use super::scale::{self, Scale};
 use super::icons::{self, IconWorker, Request};
 use super::macicons::{self, MacIcons};
@@ -314,12 +314,10 @@ pub struct App {
     /// Drag, auto-hide, the Downloads stack and file drops (dock_ext.rs).
     ext: dock_ext::DockExt,
     /// Minimize into and restore out of Dock icons: the Scale effect
-    /// (scale.rs) or the Genie (genie.rs), by `minimize_effect`.
-    use_scale: bool,
+    /// or the Genie (warp.rs), both run by scale.rs.
     scale: Scale,
-    genie: Genie,
-    /// The Dock's glass was last built with the Genie drawn into it.
-    genie_glass: bool,
+    /// Windows 11 rounds the corners of windows that are not maximized.
+    round_windows: bool,
     /// "SHELLHOOK": shell hook notices (HSHELL_GETMINRECT) to the menu bar window.
     shell_msg: u32,
     stats: std::collections::BTreeMap<&'static str, Stat>,
@@ -574,12 +572,9 @@ impl App {
         let taskbar_msg = unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
 
         let cfg = DockConfig { icon: settings.icon_size, magnified: settings.magnified, magnify: settings.magnify };
-        // Only our Finder owns the warped surface. The supported route
-        // for other applications is the DWM thumbnail, not capture and
-        // global suppression. Keep the old config token readable.
-        let use_scale = true;
-        let genie = Genie::new(dock_s.hwnd, extras.capture.is_some(), false);
-        let scale = Scale::new(dock_s.hwnd, bar_s.hwnd, use_scale);
+        // The watchdog, started below, gives Windows' animation back.
+        let quieted = system::animation_effects_enabled() && native_anim::suspend_min_animate();
+        let scale = Scale::new(dock_s.hwnd, bar_s.hwnd);
         let bar_s_hwnd = bar_s.hwnd;
         let mut app = Self {
             ctx,
@@ -639,10 +634,8 @@ impl App {
             m: menus::Menus::new(bar_s_hwnd),
             v: volume::Volume::new(),
             ext: dock_ext::DockExt::new(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _)),
-            use_scale,
             scale,
-            genie,
-            genie_glass: false,
+            round_windows: system::windows_build() >= 22000,
             shell_msg: 0,
             stats: std::collections::BTreeMap::new(),
             sw: Default::default(),
@@ -655,6 +648,8 @@ impl App {
         if app.settings.hide_taskbar {
             system::hide_taskbar();
             app.taskbar_hidden = true;
+        }
+        if app.settings.hide_taskbar || quieted {
             system::spawn_watchdog();
         }
         app.extras_start();
@@ -670,7 +665,7 @@ impl App {
         app.front_sync(true);
         app.mini_foreground();
         win_events_install();
-        app.genie_hooks_install();
+        app.minimize_hooks_install();
         app.switcher_start();
         app.mission_hotkeys(true);
         unsafe {
@@ -702,8 +697,6 @@ impl App {
         self.bar.set_desktop_button(self.settings.desktop_button, &self.ctx);
         self.hide_apps();
         self.displays_place();
-        self.genie.set_top(self.bar.height_px());
-        self.genie.prepare((self.screen.w, self.screen.h));
         if reload_wallpaper {
             let wall = system::wallpaper(self.screen.w as u32, self.screen.h as u32)
                 .unwrap_or_else(|| wallpaper::procedural(self.screen.w as u32, self.screen.h as u32, self.ctx.theme.dark));
@@ -784,7 +777,6 @@ impl App {
             self.taskbar_hidden = false;
         }
         self.scale.shutdown();
-        self.genie.shutdown();
         if self.shell_msg != 0 {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DeregisterShellHookWindow(self.bar_s.hwnd);
@@ -894,8 +886,6 @@ impl App {
             k.clear();
             k.extend(self.running.iter().flat_map(|a| a.windows.iter().map(|w| w.0 as isize)));
         });
-        let live: HashSet<isize> = self.running.iter().flat_map(|a| a.windows.iter().map(|w| w.0 as isize)).collect();
-        self.genie.forget_except(&live);
         self.mini_sync();
         self.rebuild_dock();
         self.switcher_windows_changed();
@@ -1055,7 +1045,6 @@ impl App {
             };
         } else {
             self.fg = Some(root);
-            self.genie.note_window(root);
             let (exe, aumid) = tracker::identify(root);
             self.fg_name = exe.as_deref().map(|e| tracker::window_app_name(&mut self.names, root, e, aumid.as_deref())).unwrap_or_default();
             if let Some(exe) = &exe {
@@ -1180,9 +1169,9 @@ impl App {
                             return;
                         }
                         if shown.is_empty() {
-                            self.genie_restore(key, &app.windows);
+                            self.restore_windows(key, &app.windows);
                         } else if front {
-                            self.genie_minimize(key, &shown, None, "dock");
+                            self.minimize_windows(key, &shown, None, "dock");
                         } else {
                             for &w in shown.iter().skip(1).rev() {
                                 winops::raise(w);
@@ -1206,114 +1195,28 @@ impl App {
     }
 
     /// The window frame `win` flowing into the Dock icon of `key`; None when
-    /// the Genie cannot play (Dock hidden for a full-screen app, window off
-    /// the Dock's display, icon gone).
-    fn genie_path(dock: &Dock, screen: &Screen, fullscreen: bool, key: &str, win: WinRect) -> Option<GeniePath> {
-        let (cx, cy) = (win.x + win.w / 2 - screen.x, win.y + win.h / 2 - screen.y);
-        if fullscreen || win.w <= 0 || win.h <= 0 || !(0..screen.w).contains(&cx) || !(0..screen.h).contains(&cy) {
+    /// nothing can play (Dock hidden for a full-screen app, window off the
+    /// Dock's display, icon gone).
+    fn genie_path(&self, key: &str, win: WinRect) -> Option<GeniePath> {
+        let s = self.dock_screen();
+        let (cx, cy) = (win.x + win.w / 2 - s.x, win.y + win.h / 2 - s.y);
+        if self.fullscreen || win.w <= 0 || win.h <= 0 || !(0..s.w).contains(&cx) || !(0..s.h).contains(&cy) {
             return None;
         }
-        let (x, y, w, h) = dock.icon_rect(key)?;
+        let (x, y, w, h) = self.dock.icon_rect(key)?;
         Some(GeniePath {
             win: GenieRect { x: win.x as f32, y: win.y as f32, w: win.w as f32, h: win.h as f32 },
             icon: GenieRect { x, y, w, h },
-            clip: dock.bar_top(),
-            screen_h: (screen.y + screen.h) as f32,
+            clip: self.dock.bar_top(),
+            screen_h: (s.y + s.h) as f32,
             dock_visible: true,
-            scale: screen.scale,
+            scale: s.scale,
         })
     }
 
-    /// Minimizes `windows` into the Dock icon of `key` with the Genie where it
-    /// can play, plainly otherwise. `event`: Windows is already minimizing
-    /// them (a title-bar click) since this GetTickCount, so the snapshot comes
-    /// from a frame captured before it.
-    fn genie_minimize(&mut self, key: &str, windows: &[HWND], event: Option<u32>, why: &'static str) {
-        if self.use_scale {
-            self.scale_minimize(key, windows, event.is_some(), why);
-            return;
-        }
-        let since = Instant::now();
-        let mut items = Vec::new();
-        for &h in windows {
-            let item = if self.genie.enabled { self.genie_item(key, h, event) } else { None };
-            match item {
-                Some(i) => items.push(i),
-                None if event.is_none() => winops::minimize(h),
-                None => trace("genie skipped: no frame from before the minimize"),
-            }
-        }
-        self.genie.minimize(items, event.is_some(), (self.screen.w, self.screen.h), why, since);
-    }
-
-    fn genie_item(&mut self, key: &str, h: HWND, event: Option<u32>) -> Option<genie::Item> {
-        let (frame, maxed) = if event.is_some() || winops::is_minimized(h) {
-            winops::restore_frame(h, self.genie.borders_of(h))?
-        } else {
-            (winops::frame_rect(h)?, winops::is_maximized(h))
-        };
-        if self.mon.dock != 0 {
-            return None; // Its overlay covers the primary only.
-        }
-        let path = Self::genie_path(&self.dock, &self.screen, self.fullscreen, key, frame)?;
-        // Windows 11 rounds the corners of windows that are not maximized.
-        let radius = if self.genie.win11 && !maxed { 8.0 * self.screen.scale } else { 0.0 };
-        let snap = genie::grab(self.x.capture.as_mut(), h, frame, event, radius)?;
-        Some(genie::Item { hwnd: h, path, snap })
-    }
-
-    /// Restores `windows` out of the Dock icon of `key`; the first comes to the front.
-    fn genie_restore(&mut self, key: &str, windows: &[HWND]) {
-        if self.use_scale {
-            self.scale_restore(key, windows);
-            return;
-        }
-        let screen = (self.screen.w, self.screen.h);
-        // The one to activate goes last, so it ends up in front.
-        for (i, &h) in windows.iter().enumerate().rev() {
-            let (dock, scr, full) = (&self.dock, &self.screen, self.fullscreen);
-            let path = |r: WinRect| Self::genie_path(dock, scr, full, key, r);
-            self.genie.restore(h, &path, i == 0, screen);
-        }
-    }
-
-    /// A window started (`start`) or stopped being minimized, by any means;
-    /// `tick` is the event's GetTickCount.
-    fn minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
-        self.mini_event(h, start, tick);
-        if super::files::owns_window(h) {
-            return;
-        }
-        if self.use_scale {
-            self.scale_minimize_event(h, start, tick);
-            return;
-        }
-        if !start {
-            self.genie.restored_elsewhere(h);
-            return;
-        }
-        if self.genie.busy(h) || !self.genie.session() {
-            return;
-        }
-        let late = unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(tick);
-        if self.genie.armed() == Some(h) {
-            // The release went by without the hook waiting (the frame was
-            // still being staged): the staged frame is the quickest cover.
-            trace(format!("genie event: minimize of the armed window, handled {late} ms after it"));
-            self.genie.fire(h, "the minimize event", Instant::now());
-            minbutton::set_armed(None);
-            return;
-        }
-        if let Some(key) = self.dock_key_of(h) {
-            trace(format!("genie event: minimize seen only after Windows hid the window, handled {late} ms after it"));
-            self.genie_minimize(&key, &[h], Some(tick), "title bar");
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Scale effect (scale.rs)
-
-    fn scale_path(&self, key: &str, win: WinRect) -> Option<ScalePath> {
+    /// The same for the Scale effect, whose overlay shows only windows that
+    /// are wholly on the Dock's display.
+    fn scale_path(&self, g: &GeniePath, win: WinRect) -> Option<ScalePath> {
         let s = self.dock_screen();
         if win.x < s.x || win.y < self.bar_bottom(self.mon.dock)
             || win.x.saturating_add(win.w) > s.x + s.w
@@ -1321,53 +1224,84 @@ impl App {
         {
             return None;
         }
-        let g = Self::genie_path(&self.dock, &s, self.fullscreen, key, win)?;
         let r = |r: GenieRect| ScaleRect { x: r.x, y: r.y, w: r.w, h: r.h };
         Some(ScalePath { win: r(g.win), icon: r(g.icon) })
     }
 
-    /// `h` and where it goes; None when the effect cannot play (see `genie_path`).
-    fn scale_item(&self, key: &str, h: HWND) -> Option<scale::Item> {
+    /// `h` is about to minimize by itself: its tile comes first, and the frame
+    /// staged for it is aimed there.
+    fn minimize_aim(&mut self, h: HWND) -> Option<scale::Aim> {
+        let key = self.dock_key_of(h)?;
+        self.mini_take(&[h]);
+        self.aim(&key, h)
+    }
+
+    fn aim(&self, key: &str, h: HWND) -> Option<scale::Aim> {
+        let frame = winops::frame_rect(h).filter(|_| !winops::is_minimized(h)).or_else(|| Some(winops::restore_frame(h, None)?.0))?;
+        let tile = minimized::tile_key(h);
+        let path = self.genie_path(if self.dock.has(&tile) { &tile } else { key }, frame)?;
+        Some(scale::Aim { genie: path, scale: self.scale_path(&path, frame) })
+    }
+
+    /// `h` and where it goes; None when no effect can play. `gone`: Windows
+    /// minimized it at this GetTickCount, before we could cover it.
+    fn minimize_item(&mut self, key: &str, h: HWND, gone: Option<u32>) -> Option<scale::Item> {
         if super::files::owns_window(h) {
             return None;
         }
         // A window with its own tile flies to and from it.
         let tile = minimized::tile_key(h);
         let key = if self.dock.has(&tile) { tile.as_str() } else { key };
-        let record = if winops::is_minimized(h) {
-            self.scale.parked_frame(h)?
-        } else {
-            scale::DockFrame::shown(h)?
+        let hidden = winops::is_minimized(h);
+        let record = match (hidden, gone) {
+            (false, _) => scale::DockFrame::shown(h)?,
+            (true, None) => self.scale.parked_frame(h)?,
+            (true, Some(_)) => self.scale.parked_frame(h).or_else(|| scale::DockFrame::left(h))?,
         };
-        let path = self.scale_path(key, record.frame)?;
-        scale::Item::new(record, path)
+        let path = self.genie_path(key, record.frame)?;
+        let pour = if self.settings.minimize_effect != "genie" {
+            None
+        } else if hidden && gone.is_none() {
+            // On its way back: the picture of its minimize was kept.
+            Some(scale::Pour { path, pixels: None })
+        } else {
+            self.mini_pixels(h, record.frame, gone).map(|mut px| {
+                if self.round_windows && !record.maximized() {
+                    let r = 8.0 * path.scale;
+                    macrust_ui::genie::round_corners(&mut px, record.frame.w as usize, record.frame.h as usize, r);
+                }
+                scale::Pour { path, pixels: Some(px) }
+            })
+        };
+        scale::Item::new(record, self.scale_path(&path, record.frame), pour)
     }
 
-    /// `already`: Windows has minimized them (the minimize event).
-    fn scale_minimize(&mut self, key: &str, windows: &[HWND], already: bool, via: &'static str) {
+    /// Minimizes `windows` into the Dock icon of `key`. `gone`: Windows has
+    /// minimized them already, at this GetTickCount.
+    fn minimize_windows(&mut self, key: &str, windows: &[HWND], gone: Option<u32>, via: &'static str) {
         let since = Instant::now();
-        if !already {
+        if gone.is_none() {
             // The pictures and the tiles come first: the effect flies to them.
             self.mini_take(windows);
         }
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
-        if !eligible && !already && via == "dock" {
+        if !eligible && via == "dock" {
             trace(format!("Dock used native minimize: {}", scale::dock_native_reason()));
         }
         let mut items = Vec::new();
         for &h in windows {
-            match if eligible { self.scale_item(key, h) } else { None } {
+            match if eligible { self.minimize_item(key, h, gone) } else { None } {
                 Some(it) => items.push(it),
-                None if !already => winops::minimize(h),
-                None => trace(format!("scale minimize via {via}: no path to the Dock icon, skipped")),
+                None if gone.is_none() => winops::minimize(h),
+                None => trace(format!("minimize via {via}: no path to the Dock icon, skipped")),
             }
         }
         let s = self.dock_screen();
-        self.scale.minimize(items, already, (s.w, s.h), via, since);
+        self.scale.minimize(items, gone.is_some(), (s.w, s.h), via, since);
     }
 
     /// Restores `windows` out of the Dock icon of `key`; the first comes to the front.
-    fn scale_restore(&mut self, key: &str, windows: &[HWND]) {
+    fn restore_windows(&mut self, key: &str, windows: &[HWND]) {
         let since = Instant::now();
         let screen = (self.dock_screen().w, self.dock_screen().h);
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
@@ -1377,7 +1311,7 @@ impl App {
         // The one to activate goes last, so it ends up in front.
         for (i, &h) in windows.iter().enumerate().rev() {
             let activate = i == 0;
-            let item = if eligible && winops::is_minimized(h) { self.scale_item(key, h) } else { None };
+            let item = if eligible && winops::is_minimized(h) { self.minimize_item(key, h, None) } else { None };
             if !item.is_some_and(|it| self.scale.restore(it, activate, screen, since)) {
                 if eligible && winops::is_minimized(h) {
                     trace("Dock used native restore: no still-valid measured frame for this transition");
@@ -1391,72 +1325,43 @@ impl App {
         }
     }
 
-    fn scale_minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
+    /// A window started (`start`) or stopped being minimized, by any means;
+    /// `tick` is the event's GetTickCount.
+    fn minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
+        let quiet = self.mini_quiet(h);
+        self.mini_event(h, start, tick);
+        if super::files::owns_window(h) {
+            return;
+        }
         if !start {
             self.scale.restored_elsewhere(h);
             return;
         }
-        if self.scale.busy(h) || !self.scale.session() {
+        if self.scale.busy(h) || !self.scale.session() || quiet || self.mini_quiet(h) {
             return;
         }
         let late = unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(tick);
         if self.scale.armed() == Some(h) {
             // The release went by without the hook waiting for us.
-            trace(format!("scale event: minimize of the armed window, handled {late} ms after it"));
-            self.scale.fire(h, "minimize event (armed)", Instant::now());
+            trace(format!("minimize event of the armed window, handled {late} ms after it"));
+            self.mini_adopt(h);
+            let aim = self.dock_key_of(h).and_then(|k| self.aim(&k, h));
+            self.scale.fire(h, aim, "minimize event (armed)", Instant::now());
             minbutton::set_armed(None);
             return;
         }
         if let Some(key) = self.dock_key_of(h) {
-            trace(format!("scale event: minimize seen after Windows hid the window, handled {late} ms after it"));
-            self.scale_minimize(&key, &[h], true, "minimize event");
+            trace(format!("minimize seen after Windows hid the window, handled {late} ms after it"));
+            self.mini_adopt(h);
+            self.minimize_windows(&key, &[h], Some(tick), "minimize event");
         }
-    }
-
-    /// The left button went down on a minimize button of a window in the
-    /// Dock: its thumbnail is registered, hidden, for the release.
-    fn scale_press(&mut self, x: i32, y: i32) {
-        use windows::Win32::UI::WindowsAndMessaging::HTMINBUTTON;
-        self.scale.disarm();
-        minbutton::set_armed(None);
-        if !self.scale.session() || self.fullscreen {
-            return;
-        }
-        let Some((h, hit)) = self.hit_test(x, y) else { return };
-        if hit != HTMINBUTTON || winops::is_minimized(h) || self.scale.busy(h) {
-            return;
-        }
-        let Some(key) = self.dock_key_of(h) else { return };
-        let since = Instant::now();
-        let Some(item) = self.scale_item(&key, h) else { return };
-        let s = self.dock_screen();
-        if self.scale.arm(item, (s.w, s.h)) {
-            minbutton::set_armed(Some(h));
-            trace(format!("scale armed: minimize button pressed, thumbnail registered in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
-        }
-    }
-
-    /// The release while a thumbnail is armed; the hook holds it until this
-    /// returns. True if the thumbnail went on screen.
-    fn scale_release(&mut self, x: i32, y: i32) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::HTMINBUTTON;
-        let since = Instant::now();
-        minbutton::set_armed(None);
-        let Some(h) = self.scale.armed() else { return false };
-        let on = self.hit_test(x, y).is_some_and(|(at, hit)| at == h && hit == HTMINBUTTON);
-        if on && self.scale.fire(h, "title-bar button", since) {
-            return true;
-        }
-        self.scale.disarm();
-        trace("scale disarmed: released off the minimize button");
-        false
     }
 
     // -----------------------------------------------------------------------
-    // Genie: minimizes started outside the Dock, seen before the window hides
+    // Minimizes started outside the Dock, seen before the window hides
 
-    fn genie_hooks_install(&mut self) {
-        if !(if self.use_scale { self.scale.session() } else { self.genie.session() }) {
+    fn minimize_hooks_install(&mut self) {
+        if !self.scale.session() {
             return;
         }
         minbutton::start(self.bar_s.hwnd);
@@ -1490,51 +1395,45 @@ impl App {
     }
 
     /// The left button went down at `x, y`: on a minimize button of a window
-    /// in the Dock, the Genie's first frame is staged for the release.
+    /// in the Dock, the effect's first frame is staged, hidden, for the release.
     fn press(&mut self, x: i32, y: i32) {
         use windows::Win32::UI::WindowsAndMessaging::HTMINBUTTON;
-        if self.use_scale {
-            self.scale_press(x, y);
-            return;
-        }
-        self.genie.disarm();
+        self.scale.disarm();
         minbutton::set_armed(None);
-        if !self.genie.session() || self.genie.animating() || self.fullscreen {
+        if !self.scale.session() || self.fullscreen || !scale::dock_animation_allowed() {
             return;
         }
         let Some((h, hit)) = self.hit_test(x, y) else { return };
-        if hit != HTMINBUTTON || winops::is_minimized(h) {
+        if hit != HTMINBUTTON || winops::is_minimized(h) || self.scale.busy(h) {
             return;
         }
         let Some(key) = self.dock_key_of(h) else { return };
         let since = Instant::now();
-        let Some(item) = self.genie_item(&key, h, None) else {
-            trace("genie: minimize button pressed, no snapshot");
-            return;
-        };
-        if self.genie.arm(item, (self.screen.w, self.screen.h)) {
+        let Some(item) = self.minimize_item(&key, h, None) else { return };
+        let s = self.dock_screen();
+        if self.scale.arm(item, (s.w, s.h)) {
             minbutton::set_armed(Some(h));
-            trace(format!("genie armed: minimize button pressed, first frame staged in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
+            trace(format!("armed: minimize button pressed, first frame staged in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
         }
     }
 
-    /// The left button went up while a first frame is staged; the hook holds
-    /// the release until this returns. True if the frame went on screen.
+    /// The release while a first frame is staged; the hook holds it until this
+    /// returns. True if the frame went on screen.
     fn release(&mut self, x: i32, y: i32) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::HTMINBUTTON;
-        if self.use_scale {
-            return self.scale_release(x, y);
-        }
         let since = Instant::now();
         minbutton::set_armed(None);
-        let Some(h) = self.genie.armed() else { return false };
+        let Some(h) = self.scale.armed() else { return false };
         // DefWindowProc minimizes only on a release over the button.
         let on = self.hit_test(x, y).is_some_and(|(at, hit)| at == h && hit == HTMINBUTTON);
-        if on && self.genie.fire(h, "the minimize button", since) {
-            return true;
+        if on {
+            let aim = self.minimize_aim(h);
+            if self.scale.fire(h, aim, "title-bar button", since) {
+                return true;
+            }
         }
-        self.genie.disarm();
-        trace("genie disarmed: released off the minimize button");
+        self.scale.disarm();
+        trace("disarmed: released off the minimize button");
         false
     }
 
@@ -1555,33 +1454,24 @@ impl App {
         // copied the struct into this process), never when it posted it.
         let sent = unsafe { windows::Win32::UI::WindowsAndMessaging::InSendMessage() }.as_bool();
         if info.is_null() || !sent || !writable(info as *const _, size_of::<Info>()) {
-            trace("genie: minimize-rect notice not sent synchronously, ignored");
+            trace("minimize-rect notice not sent synchronously, ignored");
             return LRESULT(0);
         }
         let h = unsafe { (*info).hwnd };
         let Some(key) = self.dock_key_of(h) else { return LRESULT(0) };
         let iconic = winops::is_minimized(h);
         let finder = super::files::owns_window(h);
-        trace(format!("genie: Windows asks for the minimize rect of a {} window", if iconic { "minimized" } else { "shown" }));
+        trace(format!("Windows asks for the minimize rect of a {} window", if iconic { "minimized" } else { "shown" }));
         // Finder's own Dock command handles its transition; we still answer
         // the rectangle below for any ordinary native taskbar command.
-        if !finder && self.use_scale {
-            if !iconic && self.scale.session() && !self.scale.busy(h) && !self.fullscreen {
-                let since = Instant::now();
-                let s = self.dock_screen();
-                let armed = self.scale.armed() == Some(h)
-                    || self.scale_item(&key, h).is_some_and(|it| self.scale.arm(it, (s.w, s.h)));
-                if armed {
-                    self.scale.fire(h, "shell hook", since);
-                }
-                minbutton::set_armed(None);
-            }
-        } else if !finder && !iconic && self.genie.session() && !self.genie.busy(h) && !self.fullscreen {
+        if !finder && !iconic && self.scale.session() && !self.scale.busy(h) && !self.fullscreen && !self.mini_quiet(h) {
             let since = Instant::now();
-            let armed = self.genie.armed() == Some(h)
-                || self.genie_item(&key, h, None).is_some_and(|it| self.genie.arm(it, (self.screen.w, self.screen.h)));
+            let s = self.dock_screen();
+            let armed = self.scale.armed() == Some(h)
+                || self.minimize_item(&key, h, None).is_some_and(|it| self.scale.arm(it, (s.w, s.h)));
             if armed {
-                self.genie.fire(h, "the shell hook", since);
+                let aim = self.minimize_aim(h);
+                self.scale.fire(h, aim, "shell hook", since);
             }
             minbutton::set_armed(None);
         }
@@ -1889,7 +1779,7 @@ impl App {
                 if let Some(w) = self.fg {
                     match tag {
                         T_MINIMIZE => match self.dock_key_of(w) {
-                            Some(key) => self.genie_minimize(&key, &[w], None, "menu"),
+                            Some(key) => self.minimize_windows(&key, &[w], None, "menu"),
                             None => winops::minimize(w),
                         },
                         T_ZOOM => winops::toggle_zoom(w),
@@ -2322,8 +2212,7 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.genie.animating()
-            || self.dock.animating()
+        self.dock.animating()
             || self.spot.animating()
             || self.apps.ui.animating()
             || self.menu.as_ref().is_some_and(|m| m.animating())
@@ -2370,16 +2259,6 @@ impl App {
         self.switcher_frame(dt);
         self.mission_frame(dt);
         self.dock_ext_update(dt);
-        if self.genie.animating() {
-            let t = Instant::now();
-            self.genie.step((self.screen.w, self.screen.h), self.x.capture.as_mut());
-            self.stat("genie", t);
-        }
-        if self.genie.overlay_shown() || self.genie_glass {
-            let t = Instant::now();
-            self.genie_glass_tick();
-            self.stat("genie glass", t);
-        }
         self.pump_events();
         if self.menu.as_ref().is_some_and(|m| m.finished()) {
             self.menu = None;

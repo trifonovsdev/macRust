@@ -89,12 +89,7 @@ impl App {
         if let Some(c) = &self.x.capture {
             let _ = writeln!(info, "captured output: {}", c.describe());
         }
-        let effect = if self.use_scale {
-            self.scale.describe()
-        } else {
-            format!("genie (CPU warp), Windows animation preference on {}", self.genie.enabled)
-        };
-        let _ = writeln!(info, "minimize effect: {effect}");
+        let _ = writeln!(info, "minimize effect: {}", self.scale.describe());
 
         let _ = writeln!(info, "\n[dock]");
         for (key, t) in &self.targets {

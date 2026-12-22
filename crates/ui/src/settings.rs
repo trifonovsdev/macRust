@@ -225,6 +225,13 @@ pub fn groups(page: Page, v: &Values, s: &SettingsStrings, version: &str) -> Vec
                     slider("magnified_size", s.magnified_size, 24.0, 160.0, v.on("magnification")),
                     switch("dock_autohide", s.autohide, s.autohide_note),
                     switch("reserve_dock_space", s.reserve, s.reserve_note),
+                    Row {
+                        key: Some("minimize_effect"),
+                        label: s.minimize_effect,
+                        note: "",
+                        control: Control::Popup(vec![("genie", s.effect_genie), ("scale", s.effect_scale)]),
+                        enabled: true,
+                    },
                     switch("minimize_to_app", s.minimize_to_app, s.minimize_to_app_note),
                     switch("apps_in_dock", s.apps_in_dock, s.apps_in_dock_note),
                     switch("animate_opening", s.launch_bounce, s.launch_bounce_note),

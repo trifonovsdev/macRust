@@ -1,6 +1,6 @@
 # Drives a real macRust on a disposable Windows desktop and photographs every
 # surface. For CI runners only: it moves the mouse, types and opens programs.
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [switch]$TwoMonitors)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [switch]$TwoMonitors, [switch]$Minimize)
 
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS) { throw 'This script takes over the desktop; run it on a CI runner.' }
@@ -56,10 +56,11 @@ public static class Desk {
       return true;
     }, IntPtr.Zero);
   }
-  // Centre of the Dock's nth tile; its window starts 204 px left of the slab.
+  // Centre of the Dock's nth tile; its window is 204 px wider than the slab.
   public static int DockTile(int n) {
     R r; GetWindowRect(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "macRustSurface", "macRust dock"), out r);
-    return r.l + 237 + (int)(54.8 * n);
+    // From the right end for a negative n: -1 is the Trash.
+    return n < 0 ? r.r - 237 + (int)(54.8 * (n + 1)) : r.l + 237 + (int)(54.8 * n);
   }
   public static string Windows() {
     var o = new StringBuilder("foreground: " + Name(GetForegroundWindow()) + "\n");
@@ -115,7 +116,7 @@ $ESC = 0x1B; $LEFT = 0x25; $UP = 0x26; $RIGHT = 0x27; $DOWN = 0x28; $ALT = 0x12;
 # A test must not update itself.
 $data = Join-Path $env:APPDATA 'macRust'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
-"version = 8`nauto_update = false" | Set-Content (Join-Path $data 'settings.txt')
+"version = 9`nauto_update = false" | Set-Content (Join-Path $data 'settings.txt')
 
 # Something for the Downloads stack and Finder to show.
 $dl = Join-Path $env:USERPROFILE 'Downloads'
@@ -135,6 +136,7 @@ $title = 60
 
 try {
   if ($TwoMonitors) { . (Join-Path $PSScriptRoot 'two-monitors.ps1'); return }
+  if ($Minimize) { . (Join-Path $PSScriptRoot 'minimize-tour.ps1'); return }
 
   # Menus of the active app, one after another from the keyboard.
   Click ([int]($W / 2)) 300

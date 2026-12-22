@@ -55,6 +55,12 @@ impl Tiles {
         self.desktop_at = Some(now);
     }
 
+    /// `h` is not being minimized into the Dock: hidden, or put away with the
+    /// rest of the desktop.
+    pub fn quiet(&self, h: isize, now: Instant) -> bool {
+        self.hidden.contains(&h) || self.desktop_at.is_some_and(|t| now.saturating_duration_since(t) < DESKTOP)
+    }
+
     fn known(&self, h: isize) -> bool {
         self.order.contains(&h) || self.hidden.contains(&h) || self.burst.contains(&h)
     }

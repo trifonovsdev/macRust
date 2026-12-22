@@ -29,7 +29,7 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetCl
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ, RegCloseKey,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ, RegCloseKey,
     RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows::Win32::System::Shutdown::{
@@ -134,6 +134,13 @@ pub fn reg_dword(root: HKEY, sub: &str, value: &str) -> Option<u32> {
         )
     };
     (r == ERROR_SUCCESS).then_some(data)
+}
+
+/// The build number of Windows; 22000 is the first Windows 11.
+pub fn windows_build() -> u32 {
+    reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild")
+        .and_then(|b| b.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 pub fn reg_string(root: HKEY, sub: &str, value: &str) -> Option<String> {

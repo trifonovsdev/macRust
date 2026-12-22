@@ -7,11 +7,11 @@ mod catalog;
 mod config;
 mod files;
 mod fonts;
-mod genie;
 mod icons;
 mod macicons;
 mod media;
 mod minbutton;
+mod native_anim;
 mod net;
 mod notifications;
 mod panel_brightness;
@@ -23,6 +23,7 @@ mod tracker;
 mod tray;
 mod update;
 mod util;
+mod warp;
 mod wifi;
 mod winops;
 mod workarea;
@@ -114,7 +115,7 @@ pub fn run() {
         if thread == "main" {
             workarea::release();
             system::restore_taskbar();
-            genie::release_min_animate();
+            native_anim::release_min_animate();
             alert(&format!(
                 "macRust stopped because of an error:\n\n{info}\n\nDetails: {}",
                 util::data_dir().join("log.txt").display()
@@ -125,13 +126,13 @@ pub fn run() {
     if let Some(pid) = args.iter().position(|a| a == "--watch").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
         system::watch(pid);
         workarea::release();
-        genie::release_min_animate();
+        native_anim::release_min_animate();
         return;
     }
     if has("--restore") {
         workarea::release();
         system::restore_taskbar();
-        genie::release_min_animate();
+        native_anim::release_min_animate();
         return;
     }
     if has("--install") {
@@ -197,8 +198,8 @@ pub fn run() {
         system::restore_taskbar();
     }
     workarea::release();
-    // The same for Windows' minimize animation, which the Genie turns off.
-    genie::release_min_animate();
+    // The same for Windows' minimize animation.
+    native_anim::release_min_animate();
     log(format!("starting {}", env!("CARGO_PKG_VERSION")));
     register_class();
     let app = App::new();

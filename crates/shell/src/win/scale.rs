@@ -1,12 +1,17 @@
-//! Minimize into a Dock icon and restore out of it with the macOS Scale
-//! effect (`macrust_ui::scale`). DWM draws it: a thumbnail of the window
-//! (DwmRegisterThumbnail) in a click-through overlay just below the Dock is
-//! placed exactly over the window, and its destination rect is moved toward
-//! the icon once per display refresh. No pixels pass through the CPU and the
-//! content is the window's own, so there is nothing to capture, cache or
-//! match, and every minimize and restore we start plays the same way.
+//! Minimize into a Dock icon or tile and restore out of it, with one of two
+//! macOS effects.
 //!
-//! Thread: the overlay and every thumbnail live on the "scale" thread
+//! Genie (`macrust_ui::genie`, drawn by `warp.rs`): a picture of the window,
+//! taken before it goes, is poured into the Dock by a pixel shader. The
+//! picture stays on the graphics card while the window is minimized and is
+//! poured back out on restore, then dissolves into the live window.
+//!
+//! Scale (`macrust_ui::scale`), by choice or where the Genie cannot be drawn:
+//! a DWM thumbnail of the window (DwmRegisterThumbnail) in a click-through
+//! overlay just below the Dock is placed exactly over the window, and its
+//! destination rect is moved toward the icon.
+//!
+//! Thread: both surfaces and every thumbnail live on the "scale" thread
 //! (`Host`), which does nothing else, so the menu bar, the Dock's glass and
 //! the window tracker on the UI thread never delay a frame. A window's
 //! messages go to the thread that created it and DwmRegisterThumbnail only
@@ -31,11 +36,13 @@
 //! at the start of DWM's cycle, racing the composition for the update, and
 //! its documented return values disagree with Microsoft's own sample.
 //!
-//! Minimize/restore are initiated only by an explicit Dock gesture. The
-//! thumbnail covers the shown window before the ordinary minimize request.
-//! Restore covers its measured pre-minimize frame, never a guess at the
-//! workspace geometry. While a target is already being restored elsewhere,
-//! drop the thumbnail instead of animating over a visible window.
+//! Covering: the first frame lies exactly over the shown window before the
+//! window is asked to minimize, and the last one stays until the restored
+//! window is seen under it, so neither hand-over shows. A minimize Windows
+//! makes itself (Win+Down, the program's own button) is only seen after the
+//! window has gone; it plays from the last desktop frame before that. While
+//! a target is already being restored elsewhere the run is dropped instead of
+//! playing over a visible window.
 //!
 //! DWM keeps the last picture of a minimized window for its thumbnail, as it
 //! does for taskbar previews (Microsoft Q&A 106803, moderator answer); that
@@ -47,18 +54,18 @@
 //! measured again whenever the source is the shown window. Where DWM puts
 //! the extra pixels is not documented; the trace logs both sizes and crops.
 //!
-//! Automatic title-bar interception is not enabled. Explicit Dock actions
-//! can use this thumbnail only when native minimize/restore animation is
-//! already off and client animation is allowed. It never changes either
-//! global setting or the other program's DWM attributes.
+//! Windows' own minimize animation is off meanwhile (`native_anim.rs`); where
+//! it, or client animation, is not, windows minimize without an effect here.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use macrust_ui::WinRect;
+use macrust_ui::genie;
 use macrust_ui::scale::{self, Crop, Dir, Pacing, Path, Rect};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -88,8 +95,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::genie;
+use super::native_anim;
 use super::util::{hwnd_from_isize, hwnd_to_isize, log, trace};
+use super::warp::{Picture, Shot, Warp};
 use super::winops;
 
 /// Only a wake-up; the UI thread drains its own validated restore queue.
@@ -104,6 +112,11 @@ const WAIT_S: f32 = 0.4;
 const UNCOVER_FRAMES: u32 = 2;
 /// Restore: the last frame stays at most this long over a window not shown.
 const UNCOVER_MAX_S: f32 = 0.5;
+/// Genie restore: the picture, taken before the minimize, dissolves into the
+/// window, whose content may have changed since.
+const DISSOLVE_S: f32 = 0.09;
+/// Pictures kept on the GPU for restoring minimized windows.
+const PICTURE_BYTES: usize = 192 << 20;
 /// The overlay's background, keyed out. Not black: DWM may key thumbnail
 /// pixels too (unverified), and pure black is common in dark windows.
 const KEY: COLORREF = COLORREF(0x0001_0001);
@@ -117,14 +130,14 @@ const FIRE_WAIT: Duration = Duration::from_millis(50);
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 
 pub(super) fn dock_animation_allowed() -> bool {
-    macrust_ui::launch::dock_thumbnail_allowed(super::system::animation_effects_enabled(), genie::spi_min_animate())
+    macrust_ui::launch::dock_thumbnail_allowed(super::system::animation_effects_enabled(), native_anim::spi_min_animate())
 }
 
 pub(super) fn dock_native_reason() -> &'static str {
     if !super::system::animation_effects_enabled() {
         "general motion off"
     } else {
-        match genie::spi_min_animate() {
+        match native_anim::spi_min_animate() {
             Some(true) => "the application's native minimize animation is enabled",
             None => "Windows did not report its minimize animation policy",
             Some(false) => "no usable owned thumbnail path",
@@ -505,24 +518,64 @@ impl DockFrame {
         Some(Self { target, frame: winops::frame_rect(hwnd)?, borders: winops::borders(hwnd), stamp: Placement::read(hwnd)? })
     }
 
+    /// A window Windows has just minimized: where it was, from its placement.
+    pub fn left(hwnd: HWND) -> Option<Self> {
+        let mut target = Target::new(hwnd)?;
+        target.current()?;
+        let (frame, maximized) = winops::restore_frame(hwnd, None)?;
+        target.maximized = maximized;
+        Some(Self { target, frame, borders: (0, 0, 0, 0), stamp: Placement::read(hwnd)? })
+    }
+
+    pub fn maximized(&self) -> bool {
+        self.target.maximized
+    }
+
     fn valid(self, hwnd: HWND) -> bool {
         self.target.current() == Some(hwnd) && Placement::read(hwnd) == Some(self.stamp)
     }
 }
 
-/// One external window and its validated placement. No Source HWND
-/// appearance or system setting is changed while drawing its thumbnail.
+/// What the Genie needs: the way into the Dock, and the window's premultiplied
+/// BGRA pixels; none for a restore, which has the picture of its minimize.
+pub struct Pour {
+    pub path: genie::Path,
+    pub pixels: Option<Vec<u8>>,
+}
+
+/// Where a staged window goes, once its tile is in the Dock.
+pub struct Aim {
+    pub genie: genie::Path,
+    pub scale: Option<Path>,
+}
+
+/// One external window and its validated placement. No appearance of the
+/// window itself is changed. The Genie plays where `pour` is given and can be
+/// drawn, else Scale along `path`.
 pub struct Item {
     hwnd: HWND,
     record: DockFrame,
-    path: Path,
+    path: Option<Path>,
+    pour: Option<Pour>,
 }
 
 impl Item {
-    pub(super) fn new(record: DockFrame, path: Path) -> Option<Self> {
+    pub(super) fn new(record: DockFrame, path: Option<Path>, pour: Option<Pour>) -> Option<Self> {
         let hwnd = record.target.current()?;
-        Some(Self { hwnd, record, path })
+        (path.is_some() || pour.is_some()).then_some(Self { hwnd, record, path, pour })
     }
+}
+
+/// A Genie being played, as it was last placed.
+struct Flow {
+    path: genie::Path,
+    picture: Rc<Picture>,
+    frame: genie::Frame,
+    /// Where in the animation it began, s: not at the start for a window
+    /// turned back on its way into the Dock.
+    from: f32,
+    shadow: f32,
+    opacity: f32,
 }
 
 /// A registered thumbnail; unregistered when dropped.
@@ -551,7 +604,9 @@ struct Run {
     hwnd: HWND,
     target: Target,
     stamp: Placement,
-    thumb: Thumb,
+    /// Scale; or `flow`, the Genie.
+    thumb: Option<Thumb>,
+    flow: Option<Flow>,
     dir: Dir,
     path: Path,
     /// The thumbnail source's size and the part of it that is the frame.
@@ -573,6 +628,8 @@ struct Run {
     last_frame: Option<RECT>,
     /// Restore: frames the window has been seen shown since.
     seen: u32,
+    /// Genie restore: since when the picture dissolves.
+    uncovering: Option<Instant>,
     /// The UI thread's command reached this thread after this long.
     latency_ms: f32,
     /// Performance-counter time of the last step, for the worst gap.
@@ -594,7 +651,8 @@ impl Run {
     }
 
     /// Puts the thumbnail at progress `e`.
-    fn place(&mut self, ov: &Overlay, e: f32) {
+    fn place(&mut self, ov: Option<&Overlay>, e: f32) {
+        let (Some(ov), Some(thumb)) = (ov, self.thumb.as_ref().map(|t| t.0)) else { return };
         let dest = ov.dest(scale::frame(&self.path, e));
         let visible = self.visible && dest.right > dest.left && dest.bottom > dest.top;
         let props = DWM_THUMBNAIL_PROPERTIES {
@@ -605,7 +663,7 @@ impl Run {
             fVisible: visible.into(),
             fSourceClientAreaOnly: false.into(),
         };
-        if let Err(e) = unsafe { DwmUpdateThumbnailProperties(self.thumb.0, &props) }
+        if let Err(e) = unsafe { DwmUpdateThumbnailProperties(thumb, &props) }
             && !self.failed
         {
             self.failed = true;
@@ -613,11 +671,46 @@ impl Run {
         }
     }
 
+    /// Shows it `t` s into the motion.
+    fn show_at(&mut self, ov: Option<&Overlay>, t: f32) {
+        let dir = self.dir;
+        match &mut self.flow {
+            Some(f) => {
+                f.frame = genie::frame(&f.path, dir, t + f.from);
+                f.shadow = 1.0;
+            }
+            None => self.place(ov, scale::progress(dir, t)),
+        }
+    }
+
+    /// Shows it at rest, exactly over the window. The window has its own shadow.
+    fn show_still(&mut self, ov: Option<&Overlay>) {
+        match &mut self.flow {
+            Some(f) => {
+                f.frame = genie::frame(&f.path, Dir::Minimize, 0.0);
+                f.shadow = 0.0;
+            }
+            None => self.place(ov, 0.0),
+        }
+    }
+
+    fn move_to(&mut self, f: WinRect) {
+        self.path.win = Rect { x: f.x as f32, y: f.y as f32, w: f.w as f32, h: f.h as f32 };
+        if let Some(flow) = &mut self.flow {
+            flow.path.win = genie::Rect { x: f.x as f32, y: f.y as f32, w: f.w as f32, h: f.h as f32 };
+        }
+    }
+
+    fn duration(&self) -> f32 {
+        self.flow.as_ref().map_or(scale::DURATION_S, |f| genie::duration(self.dir) - f.from)
+    }
+
     /// Follows a change of the source's size (a window that has just
     /// minimized may be kept with its shadow; a restored one is live again)
     /// so the frame shown stays the same.
     fn refresh_source(&mut self) {
-        let Ok(s) = (unsafe { DwmQueryThumbnailSourceSize(self.thumb.0) }) else { return };
+        let Some(thumb) = &self.thumb else { return };
+        let Ok(s) = (unsafe { DwmQueryThumbnailSourceSize(thumb.0) }) else { return };
         let new = (s.cx, s.cy);
         if new == self.src || s.cx <= 0 || s.cy <= 0 {
             return;
@@ -645,6 +738,12 @@ impl Run {
         ));
     }
 
+    fn count(&mut self) {
+        if let Some(p) = &mut self.pace {
+            p.shown += 1;
+        }
+    }
+
     /// Starts the motion's clock: the still frame was shown at `start`.
     fn begin(&mut self, start: i64, now: i64, early: u32) {
         self.pace = Some(Pacing::new(start));
@@ -656,9 +755,9 @@ impl Run {
     fn stats(&self, clock: &Clock, period: i64) -> String {
         let (shown, missed) = self.pace.map(|p| (p.shown, p.missed)).unwrap_or((0, 0));
         let period_s = clock.secs(period);
-        // A restore also shows its end frame (progress 0) at DURATION_S; a
+        // A restore also shows its end frame, at rest over the window; a
         // minimize ends by taking the thumbnail away.
-        let expected = scale::expected_frames(period_s) + u32::from(self.dir == Dir::Restore);
+        let expected = scale::expected_frames(self.duration(), period_s) + u32::from(self.dir == Dir::Restore);
         format!(
             "{shown}/{} frames at {:.1} Hz, {missed} missed vblanks, worst gap {:.1} ms, {} early DwmFlush returns, command latency {:.1} ms",
             expected,
@@ -682,9 +781,9 @@ fn rect_text(r: RECT) -> String {
 // Commands from the UI thread
 
 enum Cmd {
-    Prepare,
+    Prepare { genie: bool },
     Arm { it: Item, reply: SyncSender<bool> },
-    Fire { h: HWND, via: &'static str, since: Instant, reply: SyncSender<bool> },
+    Fire { h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, reply: SyncSender<bool> },
     Disarm,
     Minimize { items: Vec<Item>, already: bool, via: &'static str, since: Instant },
     Restore { it: Item, activate_from: Option<isize>, since: Instant },
@@ -713,6 +812,9 @@ struct Shared {
     bring_forward: Vec<(Target, isize)>,
     armed: Option<isize>,
     overlay: bool,
+    warp: bool,
+    /// Windows whose Genie picture is kept.
+    pictures: Vec<isize>,
 }
 
 fn lock(s: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -728,6 +830,12 @@ struct Host {
     shared: Arc<Mutex<Shared>>,
     clock: Clock,
     overlay: Option<Overlay>,
+    /// The Genie's surface; `no_warp` once it turned out not to work here.
+    warp: Option<Warp>,
+    no_warp: bool,
+    /// Pictures of minimized windows, the oldest first. They belong to the
+    /// device of `warp` and go with it.
+    pictures: Vec<(isize, Rc<Picture>)>,
     runs: Vec<Run>,
     /// A thumbnail registered on a title-bar button press, hidden until `fire`.
     armed: Option<Run>,
@@ -750,6 +858,8 @@ impl Host {
         s.runs = self.runs.iter().map(|r| hwnd_to_isize(r.hwnd)).collect();
         s.armed = self.armed.as_ref().map(|r| hwnd_to_isize(r.hwnd));
         s.overlay = self.overlay.is_some();
+        s.warp = self.warp.is_some();
+        s.pictures = self.pictures.iter().map(|p| p.0).collect();
     }
 
     /// Restore on the UI thread for a foreground gesture. A later click or
@@ -767,9 +877,110 @@ impl Host {
         }
     }
 
-    fn show_stage(&mut self) -> bool {
-        self.overlay.as_mut().is_some_and(|o| o.show(self.dock))
-            && unsafe { DwmFlush() }.is_ok()
+    /// Puts the first frames of `new` on screen and waits until they are.
+    fn show_stage(&mut self, new: &[&Run]) -> bool {
+        if new.iter().any(|r| r.thumb.is_some()) && !self.overlay.as_mut().is_some_and(|o| o.show(self.dock)) {
+            return false;
+        }
+        let pours = new.iter().any(|r| r.flow.is_some());
+        if pours && !self.pour(new) {
+            return false;
+        }
+        // DWM may take the swap chain's frame one composition later than the
+        // window that shows it: only after two is the cover surely up.
+        (0..if pours { 2 } else { 1 }).all(|_| unsafe { DwmFlush() }.is_ok())
+    }
+
+    /// Draws every Genie that is playing, and `new` ones; false if there is
+    /// no device any more.
+    fn pour(&mut self, new: &[&Run]) -> bool {
+        let Some(warp) = &mut self.warp else { return false };
+        let shots: Vec<Shot> = self
+            .runs
+            .iter()
+            .chain(new.iter().copied())
+            .filter_map(|r| r.flow.as_ref())
+            .map(|f| Shot { picture: &f.picture, path: f.path, frame: f.frame, shadow: f.shadow, opacity: f.opacity })
+            .collect();
+        if shots.is_empty() {
+            warp.hide();
+            return true;
+        }
+        if warp.draw(&shots) && warp.show(self.dock) {
+            return true;
+        }
+        log("minimize effect: the graphics device was lost");
+        self.warp = None;
+        self.pictures.clear();
+        for r in self.runs.iter_mut().filter(|r| r.flow.is_some()) {
+            r.failed = true;
+        }
+        false
+    }
+
+    fn ensure_warp(&mut self, screen: (i32, i32), at: Place) -> bool {
+        let top = at.top.clamp(0, screen.1 - 1);
+        let (origin, size) = ((at.x, at.y + top), (screen.0, screen.1 - top));
+        if let Some(w) = &self.warp {
+            if (w.origin, w.size) == (origin, size) {
+                return true;
+            }
+            if w.shown() {
+                // Never under a running animation; see `ensure_overlay`.
+                return w.origin.0 == origin.0;
+            }
+        }
+        if self.no_warp {
+            return false;
+        }
+        self.armed = None;
+        self.pictures.clear();
+        self.warp = None;
+        match Warp::new(origin, size) {
+            Ok(w) => self.warp = Some(w),
+            Err(e) => {
+                self.no_warp = true;
+                log(format!("minimize effect: no Genie on this display adapter, Scale instead ({e})"));
+            }
+        }
+        self.warp.is_some()
+    }
+
+    /// The Genie of `it`, at rest over its window or still in the Dock.
+    fn flow(&mut self, it: &Item, pour: &Pour, dir: Dir, screen: (i32, i32), at: Place) -> Result<Flow, String> {
+        if !self.ensure_warp(screen, at) {
+            return Err("no surface".into());
+        }
+        let raw = hwnd_to_isize(it.hwnd);
+        let (w, h) = (pour.path.win.w as i32, pour.path.win.h as i32);
+        let picture = match &pour.pixels {
+            Some(px) => {
+                let p = Rc::new(self.warp.as_ref().ok_or("no surface")?.picture(px, w, h)?);
+                self.keep(raw, p.clone());
+                p
+            }
+            None => self.pictures.iter().find(|p| p.0 == raw).map(|p| p.1.clone()).ok_or("no picture kept")?,
+        };
+        if (picture.w, picture.h) != (w, h) {
+            return Err(format!("picture {}x{} for a {w}x{h} frame", picture.w, picture.h));
+        }
+        // Clicked again on its way into the Dock: it turns round where it is.
+        let from = self
+            .runs
+            .iter()
+            .find(|r| r.hwnd == it.hwnd && r.dir != dir)
+            .and_then(|r| r.flow.as_ref())
+            .map_or(0.0, |f| genie::resume(&pour.path, dir, f.frame.top));
+        let frame = genie::frame(&pour.path, dir, from);
+        Ok(Flow { path: pour.path, picture, frame, from, shadow: if dir == Dir::Restore { 1.0 } else { 0.0 }, opacity: 1.0 })
+    }
+
+    fn keep(&mut self, raw: isize, picture: Rc<Picture>) {
+        self.pictures.retain(|p| p.0 != raw);
+        self.pictures.push((raw, picture));
+        while self.pictures.len() > 1 && self.pictures.iter().map(|p| p.1.bytes()).sum::<usize>() > PICTURE_BYTES {
+            self.pictures.remove(0);
+        }
     }
 
     fn room(&self) -> usize {
@@ -798,8 +1009,8 @@ impl Host {
     fn handle(&mut self, m: Msg) -> bool {
         let latency = ms(m.sent);
         match m.cmd {
-            Cmd::Prepare => {
-                if dock_animation_allowed() && !self.overlay.as_ref().is_some_and(|o| o.shown) {
+            Cmd::Prepare { genie } => {
+                if dock_animation_allowed() && self.runs.is_empty() && !(genie && self.ensure_warp(m.screen, m.at)) {
                     self.ensure_overlay(m.screen, m.at);
                 }
             }
@@ -808,15 +1019,15 @@ impl Host {
                 self.publish();
                 let _ = reply.send(ok);
             }
-            Cmd::Fire { h, via, since, reply } => {
-                let ok = self.fire(h, via, since, latency);
+            Cmd::Fire { h, aim, via, since, reply } => {
+                let ok = self.fire(h, aim, via, since, latency);
                 self.publish();
                 let _ = reply.send(ok);
             }
             Cmd::Disarm => self.armed = None,
             Cmd::Minimize { items, already, via, since } => {
                 self.taken.extend(items.iter().map(|it| hwnd_to_isize(it.hwnd)));
-                if !already && dock_animation_allowed() {
+                if dock_animation_allowed() {
                     self.minimize(items, already, m.screen, m.at, via, since, latency);
                 } else if !already {
                     for it in items { it.record.target.minimize() }
@@ -836,7 +1047,7 @@ impl Host {
                 let before = self.runs.len();
                 self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none()));
                 if self.runs.len() != before {
-                    trace("scale: window restored elsewhere during its minimize, thumbnail dropped");
+                    trace("scale: window restored elsewhere during its minimize, effect dropped");
                 }
             }
             Cmd::Shutdown => return false,
@@ -846,16 +1057,64 @@ impl Host {
     }
 
     /// Registers the thumbnail of `it` and places it at the start of `dir`.
-    fn start(&mut self, it: Item, dir: Dir, via: &'static str, visible: bool, latency_ms: f32) -> Result<Run, String> {
-        let ov = self.overlay.as_ref().ok_or("no overlay")?;
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &mut self,
+        mut it: Item,
+        dir: Dir,
+        via: &'static str,
+        visible: bool,
+        latency_ms: f32,
+        screen: (i32, i32),
+        at: Place,
+    ) -> Result<Run, String> {
         let hwnd = it.record.target.current().filter(|&h| it.record.valid(h))
             .ok_or("window, screen, or DPI changed before the thumbnail")?;
+        let mut run = Run {
+            hwnd,
+            target: it.record.target,
+            stamp: it.record.stamp,
+            thumb: None,
+            flow: None,
+            dir,
+            path: it.path.unwrap_or_default(),
+            src: (0, 0),
+            crop: Crop::default(),
+            visible,
+            pace: None,
+            waiting: None,
+            via,
+            activate_from: None,
+            shown_at: None,
+            last_frame: None,
+            seen: 0,
+            uncovering: None,
+            latency_ms,
+            last_step: 0,
+            worst_gap: 0,
+            early_at_start: 0,
+            failed: false,
+        };
+        if let Some(pour) = it.pour.take() {
+            match self.flow(&it, &pour, dir, screen, at) {
+                Ok(f) => {
+                    run.flow = Some(f);
+                    return Ok(run);
+                }
+                Err(e) => trace(format!("genie {dir:?}: {e}, Scale instead")),
+            }
+        }
+        let path = it.path.ok_or("not wholly on the Dock's display")?;
+        if !self.ensure_overlay(screen, at) {
+            return Err("no overlay".into());
+        }
+        let ov = self.overlay.as_ref().ok_or("no overlay")?;
         let thumb = unsafe { DwmRegisterThumbnail(ov.hwnd, hwnd) }
             .map(Thumb)
             .map_err(|e| format!("DwmRegisterThumbnail failed ({})", hr(&e)))?;
         let s = unsafe { DwmQueryThumbnailSourceSize(thumb.0) }
             .map_err(|e| format!("DwmQueryThumbnailSourceSize failed ({})", hr(&e)))?;
-        let frame = (it.path.win.w.round() as i32, it.path.win.h.round() as i32);
+        let frame = (path.win.w.round() as i32, path.win.h.round() as i32);
         // A minimized window DWM kept no picture of (160x28 or less): nothing
         // to grow out of the icon.
         if s.cx < frame.0 / 2 || s.cy < frame.1 / 2 {
@@ -871,30 +1130,10 @@ impl Host {
             }
             _ => scale::crop(src, frame, Some(it.record.borders)),
         };
-        let mut run = Run {
-            hwnd,
-            target: it.record.target,
-            stamp: it.record.stamp,
-            thumb,
-            dir,
-            path: it.path,
-            src,
-            crop,
-            visible,
-            pace: None,
-            waiting: None,
-            via,
-            activate_from: None,
-            shown_at: None,
-            last_frame: None,
-            seen: 0,
-            latency_ms,
-            last_step: 0,
-            worst_gap: 0,
-            early_at_start: 0,
-            failed: false,
-        };
-        run.place(ov, scale::progress(dir, 0.0));
+        run.thumb = Some(thumb);
+        run.src = src;
+        run.crop = crop;
+        run.place(Some(ov), scale::progress(dir, 0.0));
         if run.failed {
             return Err("first DwmUpdateThumbnailProperties failed".into());
         }
@@ -913,7 +1152,8 @@ impl Host {
     fn first_frame_trace(r: &Run, what: &str, since: Instant) {
         let shown = !winops::is_minimized(r.hwnd) && unsafe { IsWindowVisible(r.hwnd) }.as_bool();
         trace(format!(
-            "scale {what} via {}: first thumbnail frame {:.1} ms after the trigger (command latency {:.1} ms), window {}, source {}x{}, frame {}x{}, crop {}",
+            "{} {what} via {}: first frame {:.1} ms after the trigger (command latency {:.1} ms), window {}, source {}x{}, frame {}x{}, crop {}",
+            if r.flow.is_some() { "genie" } else { "scale" },
             r.via,
             ms(since),
             r.latency_ms,
@@ -945,16 +1185,15 @@ impl Host {
         self.armed = None;
         let mut plain = Vec::new();
         let mut started = Vec::new();
-        let ok = self.ensure_overlay(screen, at);
         for it in items {
             let h = it.hwnd;
             let target = it.record.target;
-            if !ok || started.len() >= self.room() {
+            if started.len() >= self.room() {
                 plain.push(target);
                 continue;
             }
             self.runs.retain(|r| r.hwnd != h);
-            match self.start(it, Dir::Minimize, via, true, latency) {
+            match self.start(it, Dir::Minimize, via, true, latency, screen, at) {
                 Ok(r) => started.push(r),
                 Err(e) => {
                     trace(format!("scale minimize via {via}: {e}, minimized without the effect"));
@@ -963,7 +1202,7 @@ impl Host {
             }
         }
         // Only move the real window after the compositor accepted the cover.
-        if !started.is_empty() && !self.show_stage() {
+        if !started.is_empty() && !self.show_stage(&started.iter().collect::<Vec<_>>()) {
             trace("scale: compositor could not present the first cover, using normal minimize");
             plain.extend(started.drain(..).map(|r| r.target));
         }
@@ -986,12 +1225,13 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     fn restore(&mut self, it: Item, activate_from: Option<isize>, screen: (i32, i32), at: Place, since: Instant, latency: f32) -> bool {
         self.armed = None;
-        if self.room() == 0 || !self.ensure_overlay(screen, at) {
+        if self.room() == 0 {
             return false;
         }
         let h = it.hwnd;
+        let started = self.start(it, Dir::Restore, "dock", true, latency, screen, at);
         self.runs.retain(|r| r.hwnd != h);
-        let mut run = match self.start(it, Dir::Restore, "dock", true, latency) {
+        let mut run = match started {
             Ok(r) => r,
             Err(e) => {
                 trace(format!("scale restore: {e}, restored without the effect"));
@@ -999,7 +1239,7 @@ impl Host {
             }
         };
         run.activate_from = activate_from;
-        if !self.show_stage() {
+        if !self.show_stage(&[&run]) {
             trace("scale: compositor could not start the cover, using normal restore");
             return false;
         }
@@ -1011,10 +1251,10 @@ impl Host {
 
     fn arm(&mut self, it: Item, screen: (i32, i32), at: Place, latency: f32) -> bool {
         self.armed = None;
-        if self.room() == 0 || !self.ensure_overlay(screen, at) {
+        if self.room() == 0 {
             return false;
         }
-        match self.start(it, Dir::Minimize, "title-bar button", false, latency) {
+        match self.start(it, Dir::Minimize, "title-bar button", false, latency, screen, at) {
             Ok(r) => {
                 self.armed = Some(r);
                 true
@@ -1026,22 +1266,27 @@ impl Host {
         }
     }
 
-    fn fire(&mut self, h: HWND, via: &'static str, since: Instant, latency: f32) -> bool {
+    fn fire(&mut self, h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, latency: f32) -> bool {
         let Some(mut run) = self.armed.take_if(|r| r.hwnd == h) else { return false };
-        let Some(ov) = &mut self.overlay else { return false };
         run.via = via;
         run.visible = true;
         run.latency_ms = latency;
+        if let Some(aim) = aim {
+            if let Some(f) = &mut run.flow {
+                f.path = aim.genie;
+            }
+            run.path = aim.scale.unwrap_or(run.path);
+        }
         // Placed again: the window may have moved since the press.
         if let Some(f) = winops::frame_rect(h).filter(|_| !winops::is_minimized(h)) {
-            run.path.win = Rect { x: f.x as f32, y: f.y as f32, w: f.w as f32, h: f.h as f32 };
+            run.move_to(f);
             if let Some((size, c)) = live_layout(h).filter(|(size, _)| *size == run.src) {
                 run.src = size;
                 run.crop = c;
             }
         }
-        run.place(ov, 0.0);
-        if run.failed || !ov.show(self.dock) || unsafe { DwmFlush() }.is_err() {
+        run.show_still(self.overlay.as_ref());
+        if run.failed || !self.show_stage(&[&run]) {
             return false;
         }
         Self::first_frame_trace(&run, "minimize", since);
@@ -1065,14 +1310,7 @@ impl Host {
         self.last_target = target;
         self.period = period;
         let now = self.clock.now();
-        let Some(ov) = &self.overlay else {
-            for r in std::mem::take(&mut self.runs) {
-                if r.dir == Dir::Restore {
-                    self.request_restore(r.target, r.activate_from);
-                }
-            }
-            return;
-        };
+        let ov = self.overlay.as_ref();
         let mut gone = Vec::new();
         let mut activate = Vec::new();
         for (i, r) in self.runs.iter_mut().enumerate() {
@@ -1115,8 +1353,13 @@ impl Host {
                     gone.push(i);
                     continue;
                 }
-                // Kept in place over the window; the crop may have changed.
-                r.place(ov, 0.0);
+                if r.waiting.is_none() {
+                    // The window's own shadow has gone with it.
+                    r.show_at(ov, 0.0);
+                } else {
+                    // Kept in place over the window; the crop may have changed.
+                    r.show_still(ov);
+                }
                 continue;
             }
             if let Some(s) = r.shown_at {
@@ -1131,14 +1374,21 @@ impl Host {
                     // away changes nothing on screen; any offset shows here
                     // either way and is traced.
                     if let Some(f) = winops::frame_rect(r.hwnd) {
-                        r.path.win = Rect { x: f.x as f32, y: f.y as f32, w: f.w as f32, h: f.h as f32 };
+                        r.move_to(f);
                     }
-                    r.place(ov, 0.0);
+                    r.show_still(ov);
                 } else if r.seen >= UNCOVER_FRAMES {
+                    if let Some(f) = &mut r.flow {
+                        let since = r.uncovering.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
+                        f.opacity = 1.0 - since / DISSOLVE_S;
+                        if f.opacity > 0.0 {
+                            continue;
+                        }
+                    }
                     let last = r.last_frame.map(rect_text).unwrap_or_else(|| "?".into());
                     let off = match (r.last_frame, winops::frame_rect(r.hwnd)) {
                         (Some(l), Some(f)) => {
-                            let (dx, dy) = ov.origin();
+                            let (dx, dy) = ov.map_or((0, 0), Overlay::origin);
                             let l = RECT { left: l.left + dx, top: l.top + dy, right: l.right + dx, bottom: l.bottom + dy };
                             format!(
                                 "{},{} size {},{}",
@@ -1168,16 +1418,15 @@ impl Host {
                 }
                 continue;
             }
-            let Some(pace) = &mut r.pace else { continue };
-            let Some(ticks) = pace.frame(target, period) else { continue };
+            let Some(ticks) = r.pace.as_mut().and_then(|p| p.frame(target, period)) else { continue };
             let t = self.clock.secs(ticks);
             match r.dir {
-                Dir::Minimize if scale::finished(t) => {
+                Dir::Minimize if t >= r.duration() => {
                     trace(format!("scale minimize end via {}: {:.0} ms; {}", r.via, t * 1000.0, r.stats(&self.clock, period)));
                     gone.push(i);
                     continue;
                 }
-                Dir::Restore if scale::finished(t) => {
+                Dir::Restore if t >= r.duration() => {
                     if Placement::read(r.hwnd) != Some(r.stamp) || !dock_animation_allowed() {
                         // Do the ordinary requested restore, not a thumbnail
                         // handoff to an obsolete monitor or display scale.
@@ -1185,30 +1434,40 @@ impl Host {
                         gone.push(i);
                         continue;
                     }
-                    pace.shown += 1;
-                    r.place(ov, 0.0);
-                    r.last_frame = Some(ov.dest(r.path.win));
+                    r.count();
+                    r.show_at(ov, t);
+                    r.last_frame = ov.filter(|_| r.thumb.is_some()).map(|o| o.dest(r.path.win));
                     activate.push((r.target, r.activate_from));
                     r.shown_at = Some(Instant::now());
                     trace(format!("scale restore: last frame at {:.0} ms, window restore sent", t * 1000.0));
                     continue;
                 }
-                _ => pace.shown += 1,
+                _ => r.count(),
             }
-            r.place(ov, scale::progress(r.dir, t));
+            r.show_at(ov, t);
         }
         for i in gone.into_iter().rev() {
             // Dropping the run unregisters its thumbnail.
             self.runs.remove(i);
+        }
+        if self.warp.as_ref().is_some_and(Warp::shown) {
+            self.pour(&[]);
         }
         for (target, from) in activate {
             self.request_restore(target, from);
         }
     }
 
+    /// Nothing is playing: the surfaces go, and the pictures of windows that
+    /// are not in the Dock (restored, closed, or never minimized after all).
     fn finish(&mut self) {
+        let armed = self.armed.as_ref().map(|r| hwnd_to_isize(r.hwnd));
+        self.pictures.retain(|p| Some(p.0) == armed || winops::is_minimized(hwnd_from_isize(p.0)));
         if let Some(o) = &mut self.overlay {
             o.hide();
+        }
+        if let Some(w) = &mut self.warp {
+            w.hide();
         }
     }
 
@@ -1239,9 +1498,11 @@ impl Host {
             if !self.runs.is_empty() {
                 self.step();
             }
-            self.publish();
             if self.runs.is_empty() {
                 self.finish();
+            }
+            self.publish();
+            if self.runs.is_empty() {
                 unsafe {
                     let _ = MsgWaitForMultipleObjectsEx(Some(&[wake.0]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
@@ -1256,6 +1517,8 @@ impl Host {
         self.armed = None;
         self.runs.clear();
         self.overlay = None;
+        self.pictures.clear();
+        self.warp = None;
         self.publish();
     }
 }
@@ -1273,8 +1536,6 @@ pub struct Scale {
     /// The renderer thread is available; Windows' motion policy is checked
     /// again for each Dock action.
     pub enabled: bool,
-    /// Older hook route: false so this version never installs it.
-    session: bool,
     at: Place,
     link: Option<Link>,
     shared: Arc<Mutex<Shared>>,
@@ -1282,34 +1543,13 @@ pub struct Scale {
 }
 
 impl Scale {
-    /// `active`: Scale is the chosen effect; otherwise this stays idle.
     /// `notify`: the UI thread's window, for `WM_APP_SCALE`.
-    pub fn new(dock: HWND, notify: HWND, active: bool) -> Scale {
-        let mut enabled = active;
+    pub fn new(dock: HWND, notify: HWND) -> Scale {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let link = if enabled {
-            match Self::spawn(dock, notify, shared.clone()) {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    log(format!("minimize effect: scale thread failed to start ({e})"));
-                    enabled = false;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let session = false;
-        if active {
-            log(format!(
-                "minimize effect: scale, {}",
-                match enabled {
-                    false => "off (no thread)",
-                    true => "Dock only if native minimize effects are already off",
-                }
-            ));
-        }
-        Scale { enabled, session, at: Place::default(), link, shared, parked: VecDeque::new() }
+        let link = Self::spawn(dock, notify, shared.clone())
+            .inspect_err(|e| log(format!("minimize effect: its thread failed to start ({e})")))
+            .ok();
+        Scale { enabled: link.is_some(), at: Place::default(), link, shared, parked: VecDeque::new() }
     }
 
     fn spawn(dock: HWND, notify: HWND, shared: Arc<Mutex<Shared>>) -> Result<Link, String> {
@@ -1327,6 +1567,9 @@ impl Scale {
                     shared,
                     clock: Clock::new(),
                     overlay: None,
+                    warp: None,
+                    no_warp: false,
+                    pictures: Vec::new(),
                     runs: Vec::new(),
                     armed: None,
                     taken: Vec::new(),
@@ -1353,12 +1596,14 @@ impl Scale {
 
     /// One line for the report.
     pub fn describe(&self) -> String {
+        let s = lock(&self.shared);
         format!(
-            "scale (DWM thumbnails, own thread): {}, eligible for explicit Dock action {}, thread {}, overlay {}",
-            if self.enabled { "renderer available" } else { "disabled" },
+            "allowed {}, thread {}, Genie surface {}, pictures kept {}, Scale overlay {}",
             dock_animation_allowed(),
             if self.alive().is_some() { "running" } else { "not running" },
-            if lock(&self.shared).overlay { "ready" } else { "not created" }
+            if s.warp { "ready" } else { "not created" },
+            s.pictures.len(),
+            if s.overlay { "ready" } else { "not created" }
         )
     }
 
@@ -1367,9 +1612,9 @@ impl Scale {
         self.at = Place { x: origin.0, y: origin.1, top };
     }
 
-    /// Title-bar minimizes play the effect too.
+    /// Minimizes started outside the Dock play the effect too.
     pub fn session(&self) -> bool {
-        self.session
+        self.enabled && dock_animation_allowed()
     }
 
     /// Stops the thread (which unregisters the thumbnails and destroys the
@@ -1384,7 +1629,7 @@ impl Scale {
                 log("minimize effect: scale thread ended with a panic");
             }
         }
-        genie::release_min_animate();
+        native_anim::release_min_animate();
     }
 
     /// A minimize or restore of `h` is playing or queued.
@@ -1397,10 +1642,10 @@ impl Scale {
         s.runs.contains(&v) || s.pending.contains(&v)
     }
 
-    /// Creates the overlay ahead of the first animation.
-    pub fn prepare(&mut self, screen: (i32, i32)) {
+    /// Creates the surface of the chosen effect ahead of the first animation.
+    pub fn prepare(&mut self, screen: (i32, i32), genie: bool) {
         if self.enabled {
-            self.send(Cmd::Prepare, screen);
+            self.send(Cmd::Prepare { genie }, screen);
         }
     }
 
@@ -1413,10 +1658,8 @@ impl Scale {
             return;
         }
         let targets: Vec<Target> = items.iter().map(|i| i.record.target).collect();
-        if !already {
-            for item in &items {
-                self.park(item.record);
-            }
+        for item in &items {
+            self.park(item.record);
         }
         let hs: Vec<isize> = targets.iter().map(|t| t.raw).collect();
         lock(&self.shared).pending.extend(&hs);
@@ -1495,9 +1738,9 @@ impl Scale {
     /// Shows the armed thumbnail over `h` and returns once DWM has composed
     /// it; the window minimizes under it. `since`: when the release or the
     /// event was handled.
-    pub fn fire(&mut self, h: HWND, via: &'static str, since: Instant) -> bool {
+    pub fn fire(&mut self, h: HWND, aim: Option<Aim>, via: &'static str, since: Instant) -> bool {
         let (reply, answer) = mpsc::sync_channel(1);
-        if !self.send(Cmd::Fire { h, via, since, reply }, (0, 0)) {
+        if !self.send(Cmd::Fire { h, aim, via, since, reply }, (0, 0)) {
             return false;
         }
         match answer.recv_timeout(FIRE_WAIT) {
@@ -1514,7 +1757,7 @@ impl Scale {
     /// The window came back by other means (Alt+Tab, the app itself).
     pub fn restored_elsewhere(&mut self, h: HWND) {
         self.parked.retain(|p| p.target.raw != hwnd_to_isize(h));
-        if self.busy(h) {
+        if self.busy(h) || lock(&self.shared).pictures.contains(&hwnd_to_isize(h)) {
             self.send(Cmd::RestoredElsewhere(h), (0, 0));
         }
     }

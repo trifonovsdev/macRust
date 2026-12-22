@@ -66,12 +66,11 @@ fn every_row_writes_a_key_that_config_reads_back() {
             }
         }
     }
-    // And no preference is left without a row. `version` is bookkeeping,
-    // `minimize_effect` is a legacy token nothing reads.
+    // And no preference is left without a row. `version` is bookkeeping.
     for line in config::render(&config::Settings::default()).lines().filter(|l| !l.starts_with('#')) {
         let key = line.split(" = ").next().unwrap_or_default();
         assert!(
-            seen.contains(key) || matches!(key, "version" | "minimize_effect"),
+            seen.contains(key) || key == "version",
             "add a row for {key} in crates/ui/src/settings.rs"
         );
     }
@@ -79,10 +78,10 @@ fn every_row_writes_a_key_that_config_reads_back() {
 
 #[test]
 fn a_change_keeps_comments_and_unknown_keys() {
-    let text = "# mine\r\nversion = 8\r\nfuture_key = 3\r\nbanners=yes\r\n";
+    let text = "# mine\r\nversion = 9\r\nfuture_key = 3\r\nbanners=yes\r\n";
     let _file = fresh(Some(text));
     assert!(config::set_value("banners", "false"));
-    assert_eq!(read(), "# mine\r\nversion = 8\r\nfuture_key = 3\r\nbanners = false\r\n");
+    assert_eq!(read(), "# mine\r\nversion = 9\r\nfuture_key = 3\r\nbanners = false\r\n");
 }
 
 #[test]
