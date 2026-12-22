@@ -561,7 +561,7 @@ impl App {
         let menu_s = Surface::new(WS_EX_NOACTIVATE, "macRust menu");
         NOTIFY.store(bar_s.hwnd.0 as isize, Ordering::Relaxed);
 
-        let icon_worker = IconWorker::spawn(bar_s.hwnd, WM_APP_ICON);
+        let icon_worker = IconWorker::spawn_pool(bar_s.hwnd, WM_APP_ICON, 3);
         let mac_icons = MacIcons::spawn(bar_s.hwnd, WM_APP_ICON);
         let extras = panels::Extras::new(bar_s.hwnd);
         let catalog = catalog::spawn(bar_s.hwnd, WM_APP_CATALOG, ru);

@@ -1,6 +1,7 @@
 //! Icons from the shell (IShellItemImageFactory), as premultiplied RGBA.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -112,7 +113,7 @@ pub struct Request {
     pub thumbnail: bool,
 }
 
-/// Loads icons on a background thread and wakes the UI thread with `notify_msg`.
+/// Loads icons on background threads and wakes the UI thread with `notify_msg`.
 pub struct IconWorker<T = Rgba> {
     tx: Sender<Request>,
     pub rx: Receiver<(u64, Option<T>)>,
@@ -122,27 +123,43 @@ impl IconWorker {
     pub fn spawn(notify: HWND, notify_msg: u32) -> Self {
         Self::spawn_with(notify, notify_msg, Some)
     }
+
+    /// Several threads on one queue: icons arrive out of order, and one slow
+    /// file on a cold disk does not hold up the rest.
+    pub fn spawn_pool(notify: HWND, notify_msg: u32, threads: usize) -> Self {
+        Self::spawn_threads(notify, notify_msg, threads, Some)
+    }
 }
 
 impl<T: Send + 'static> IconWorker<T> {
-    pub fn spawn_with(notify: HWND, notify_msg: u32, prepare: impl Fn(Rgba) -> Option<T> + Send + 'static) -> Self {
+    pub fn spawn_with(notify: HWND, notify_msg: u32, prepare: impl Fn(Rgba) -> Option<T> + Clone + Send + 'static) -> Self {
+        Self::spawn_threads(notify, notify_msg, 1, prepare)
+    }
+
+    fn spawn_threads(notify: HWND, notify_msg: u32, threads: usize, prepare: impl Fn(Rgba) -> Option<T> + Clone + Send + 'static) -> Self {
         let (tx, req_rx) = channel::<Request>();
+        let req_rx = Arc::new(Mutex::new(req_rx));
         let (res_tx, rx) = channel();
         let target = hwnd_to_isize(notify);
-        std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            while let Ok(r) = req_rx.recv() {
-                let icon = load(&r.parse_name, r.size, r.thumbnail).and_then(&prepare);
-                if res_tx.send((r.id, icon)).is_err() {
-                    break;
-                }
+        for _ in 0..threads {
+            let (req_rx, res_tx, prepare) = (req_rx.clone(), res_tx.clone(), prepare.clone());
+            std::thread::spawn(move || {
                 unsafe {
-                    let _ = PostMessageW(Some(hwnd_from_isize(target)), notify_msg, WPARAM(0), LPARAM(0));
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }
-            }
-        });
+                // The lock is held only while waiting for the next request.
+                let next = || req_rx.lock().ok()?.recv().ok();
+                while let Some(r) = next() {
+                    let icon = load(&r.parse_name, r.size, r.thumbnail).and_then(&prepare);
+                    if res_tx.send((r.id, icon)).is_err() {
+                        break;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd_from_isize(target)), notify_msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+        }
         Self { tx, rx }
     }
 
