@@ -23,9 +23,10 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
+    DXGI_FRAME_STATISTICS,
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain2,
 };
@@ -406,6 +407,34 @@ impl Warp {
             }
             self.ctx.End(&self.drawn);
             self.swap.Present(1, DXGI_PRESENT(0)).is_ok()
+        }
+    }
+
+    /// Frames handed to the desktop and frames it has put on the display.
+    pub fn progress(&self) -> Option<(u32, u32)> {
+        let mut seen = DXGI_FRAME_STATISTICS::default();
+        unsafe {
+            self.swap.GetFrameStatistics(&mut seen).ok()?;
+            Some((self.swap.GetLastPresentCount().ok()?, seen.PresentCount))
+        }
+    }
+
+    /// Returns once the last frame is on screen: drawn, taken by the
+    /// compositor and composed. The swap chain's own signal comes earlier, and
+    /// a window uncovered then shows through a Genie still in the air.
+    pub fn land(&self) {
+        const LONGEST: Duration = Duration::from_millis(100);
+        let since = Instant::now();
+        self.settle();
+        for _ in 0..2 {
+            if unsafe { DwmFlush() }.is_err() {
+                return;
+            }
+        }
+        while since.elapsed() < LONGEST && self.progress().is_some_and(|(sent, seen)| seen < sent) {
+            if unsafe { DwmFlush() }.is_err() {
+                return;
+            }
         }
     }
 
