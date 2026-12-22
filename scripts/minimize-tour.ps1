@@ -1,55 +1,66 @@
 # Part of desktop-tour.ps1 -Minimize: windows going into the Dock and coming
 # back, filmed frame by frame. Dot-sourced: uses that script's functions.
-Add-Type -ReferencedAssemblies System.Drawing.Common, System.Drawing.Primitives, System.Threading, System.Threading.Thread, System.Collections, System.Runtime -TypeDefinition @'
+Add-Type -TypeDefinition @'
 using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 public static class Film {
   [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint op);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr o);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, byte[] info, uint use, out IntPtr bits, IntPtr section, uint at);
   [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
   [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
-  [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint a, uint n, ref ANIM v, uint f);
-  [StructLayout(LayoutKind.Sequential)] struct ANIM { public uint size; public int on; }
-  static List<Bitmap> frames; static List<double> at; static Thread thread; static volatile bool stop;
-  static Stopwatch clock;
-  public static void Start(int w, int h, int max) {
-    frames = new List<Bitmap>(); at = new List<double>(); stop = false;
-    for (int i = 0; i < max; i++) frames.Add(new Bitmap(w, h, PixelFormat.Format24bppRgb));
-    clock = Stopwatch.StartNew();
-    thread = new Thread(() => {
-      IntPtr screen = GetDC(IntPtr.Zero);
-      foreach (var b in frames) {
-        if (stop) break;
-        using (var g = Graphics.FromImage(b)) {
-          IntPtr dc = g.GetHdc();
-          BitBlt(dc, 0, 0, w, h, screen, 0, 0, 0x40CC0020); // SRCCOPY | CAPTUREBLT
-          g.ReleaseHdc(dc);
-        }
-        at.Add(clock.Elapsed.TotalMilliseconds);
-        Thread.Sleep(4);
-      }
-      ReleaseDC(IntPtr.Zero, screen);
-    });
+  [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint a, uint n, int[] v, uint f);
+  static IntPtr[] maps, bits; static double[] at; static int count, w, h; static Thread thread; static volatile bool stop;
+  static long zero;
+  static byte[] Info() {
+    var b = new byte[40];
+    BitConverter.GetBytes(40).CopyTo(b, 0); BitConverter.GetBytes(w).CopyTo(b, 4); BitConverter.GetBytes(h).CopyTo(b, 8);
+    b[12] = 1; b[14] = 32;
+    return b;
+  }
+  public static double Now() { return (DateTime.UtcNow.Ticks - zero) / 10000.0; }
+  public static void Start(int width, int height, int max) {
+    w = width; h = height; count = 0; stop = false; zero = DateTime.UtcNow.Ticks;
+    maps = new IntPtr[max]; bits = new IntPtr[max]; at = new double[max];
+    for (int i = 0; i < max; i++) maps[i] = CreateDIBSection(IntPtr.Zero, Info(), 0, out bits[i], IntPtr.Zero, 0);
+    thread = new Thread(Loop);
     thread.Priority = ThreadPriority.AboveNormal;
     thread.Start();
   }
-  public static double Now() { return clock.Elapsed.TotalMilliseconds; }
-  public static int Stop(string prefix, double from, ImageCodecInfo codec, EncoderParameters q) {
+  static void Loop() {
+    IntPtr screen = GetDC(IntPtr.Zero), dc = CreateCompatibleDC(screen);
+    for (; count < maps.Length && !stop; count++) {
+      IntPtr old = SelectObject(dc, maps[count]);
+      BitBlt(dc, 0, 0, w, h, screen, 0, 0, 0x40CC0020); // SRCCOPY | CAPTUREBLT
+      SelectObject(dc, old);
+      at[count] = Now();
+      Thread.Sleep(4);
+    }
+    DeleteDC(dc); ReleaseDC(IntPtr.Zero, screen);
+  }
+  // Bitmaps named by the time since `from`, in ms.
+  public static int Stop(string prefix, double from) {
     stop = true; thread.Join();
-    for (int i = 0; i < at.Count; i++)
-      if (at[i] >= from - 40) frames[i].Save(string.Format("{0}-{1:0000}.jpg", prefix, Math.Max(0, at[i] - from)), codec, q);
-    foreach (var b in frames) b.Dispose();
-    return at.Count;
+    int size = w * h * 4; var px = new byte[size]; var head = new byte[14];
+    head[0] = 0x42; head[1] = 0x4D; head[10] = 54;
+    BitConverter.GetBytes(54 + size).CopyTo(head, 2);
+    for (int i = 0; i < maps.Length; i++) {
+      if (i < count && at[i] >= from - 40) {
+        Marshal.Copy(bits[i], px, 0, size);
+        using (var f = File.Create(prefix + "-" + ((int)Math.Max(0, at[i] - from)).ToString("0000") + ".bmp")) {
+          f.Write(head, 0, 14); f.Write(Info(), 0, 40); f.Write(px, 0, size);
+        }
+      }
+      DeleteObject(maps[i]);
+    }
+    return count;
   }
-  public static bool Native() {
-    var a = new ANIM(); a.size = 8;
-    SystemParametersInfo(0x48, 8, ref a, 0);
-    return a.on != 0;
-  }
+  public static bool Native() { var a = new int[] { 8, 0 }; SystemParametersInfo(0x48, 8, a, 0); return a[1] != 0; }
 }
 '@
 
@@ -59,7 +70,11 @@ function Note([string]$text) { $text | Tee-Object -Append (Join-Path $Out 'minim
 function Film([string]$name, [scriptblock]$act, [int]$ms = 1000) {
   [Film]::Start($W, $H, 90); Start-Sleep -Milliseconds 120
   $t = [Film]::Now(); & $act; Start-Sleep -Milliseconds $ms
-  $n = [Film]::Stop((Join-Path $Out $name), $t, $jpeg, $quality)
+  $n = [Film]::Stop((Join-Path $Out $name), $t)
+  Get-ChildItem (Join-Path $Out "$name-*.bmp") | ForEach-Object {
+    $b = [System.Drawing.Bitmap]::new($_.FullName); $b.Save(($_.FullName -replace 'bmp$', 'jpg'), $jpeg, $quality); $b.Dispose()
+    Remove-Item $_.FullName
+  }
   Note "$name`: $n frames"
   Start-Sleep -Milliseconds 700
 }
