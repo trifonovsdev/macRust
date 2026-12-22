@@ -73,7 +73,7 @@ pub fn is_system_cover(c: &str) -> bool {
         || matches!(c, "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "ForegroundStaging" | "SHELLDLL_DefView")
 }
 
-fn cloaked(h: HWND) -> bool {
+pub(super) fn cloaked(h: HWND) -> bool {
     let mut c = 0u32;
     unsafe {
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut u32 as *mut _, 4).is_ok() && c != 0

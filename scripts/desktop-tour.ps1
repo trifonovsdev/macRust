@@ -204,6 +204,16 @@ try {
     } | Set-Content (Join-Path $Out 'idle.txt')
   } catch { "idle sample failed: $_" | Set-Content (Join-Path $Out 'idle.txt') }
 
+  # Minimized windows: one minimized from outside gets a tile next to the
+  # Trash; Show Desktop adds none.
+  $pad = Get-Process notepad -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($pad) {
+    [void](New-Object -ComObject WScript.Shell).AppActivate($pad.Id); Start-Sleep 6
+    Keys @(0x5B, $DOWN); Point ([int]($W / 2)) 400; Shot 'dock-minimized' 1500
+    Keys @(0x5B, 0x44); Shot 'dock-show-desktop' 1500
+    Keys @(0x5B, 0x44); Shot 'dock-desktop-back' 1500
+  }
+
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force

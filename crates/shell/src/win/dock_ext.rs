@@ -481,7 +481,7 @@ impl App {
             Special::Trash => Target::Trash,
             Special::Downloads(_) => Target::Downloads,
             Special::None if t.source.is_some() => Target::App,
-            Special::None => return None,
+            Special::None | Special::Window(_) => return None,
         };
         Some((key, kind))
     }

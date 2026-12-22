@@ -18,7 +18,7 @@ use crate::{Ctx, WinRect, glyphs};
 pub enum Section {
     /// Pinned and running apps.
     Apps,
-    /// Folders and the recycle bin, right of the separator.
+    /// Folders, minimized windows and the recycle bin, right of the separator.
     Stacks,
 }
 
@@ -27,6 +27,9 @@ pub enum Fallback {
     App,
     Folder,
     Trash,
+    /// A minimized window: `picture` with `icon` as a badge, or a plain
+    /// window with `icon` on it when there is no picture.
+    Window,
 }
 
 #[derive(Clone)]
@@ -34,6 +37,8 @@ pub struct DockEntry {
     pub key: String,
     pub label: String,
     pub icon: Option<Rc<Image>>,
+    /// A minimized window's last picture.
+    pub picture: Option<Rc<Image>>,
     pub running: bool,
     pub section: Section,
     pub fallback: Fallback,
@@ -134,6 +139,8 @@ enum Cell {
 }
 
 struct Geo {
+    /// Where everything ends up: tweens at their targets, no magnification.
+    rest: bool,
     cells: Vec<(Cell, f32, f32)>,
     bg: (f32, f32, f32, f32),
     icon_bottom: f32,
@@ -203,6 +210,17 @@ const TIP_SPACE: f32 = 46.0;
 /// Width of the window that carries a dragged icon and its label.
 const GHOST_W: f32 = 200.0;
 const EDGE_MARGIN: f32 = 130.0;
+// Minimized windows, measured on macOS 26 (out/ref/macstories-finder-tahoe.png,
+// a 36 px tile), in units of the visible tile: the picture is 1.16 wide and
+// centred on the tile; the badge is 0.375 and hangs just below the tile.
+const PIC_W: f32 = 1.16;
+/// Height bound for tall windows (inferred: the reference has none).
+const PIC_H: f32 = 1.0;
+const BADGE: f32 = 0.375;
+const BADGE_INSET: f32 = 0.025;
+const BADGE_DROP: f32 = 0.05;
+/// Icons never shrink below this many points to fit the screen.
+const MIN_ICON: f32 = 16.0;
 
 pub struct Dock {
     pub cfg: DockConfig,
@@ -213,6 +231,8 @@ pub struct Dock {
     mouse: Option<(f32, f32)>,
     last_mx: f32,
     slab: RefCell<glass::DockSlab>,
+    /// Share of `cfg.icon` in use: below 1 when the Dock would not fit the screen.
+    fit: Tween,
     /// Magnification amount, 0..1.
     mag: Tween,
     tip: Tween,
@@ -253,6 +273,7 @@ impl Dock {
             mouse: None,
             last_mx: 0.0,
             slab: RefCell::default(),
+            fit: Tween::new(1.0),
             mag: Tween::new(0.0),
             tip: Tween::new(0.0),
             tip_slot: None,
@@ -277,6 +298,30 @@ impl Dock {
         self.screen_w = w;
         self.screen_h = h;
         self.scale = scale;
+        self.fit.snap(self.fit_target());
+    }
+
+    /// Icon size in use, in points.
+    fn icon_pt(&self) -> f32 {
+        self.cfg.icon * self.fit.value
+    }
+
+    fn fit_target(&self) -> f32 {
+        let n = self.slots.iter().filter(|s| !s.removing).count() as f32;
+        let room = self.screen_w / self.scale - 16.0;
+        // Width = icon * per_icon + the spread of the magnified icons, which
+        // shrinks as the resting icon grows.
+        let per_icon = n * TILE + (SEP_W + 2.0 * SIDE) * ART;
+        let magnified = self.cfg.magnified.max(self.cfg.icon);
+        let spread = if self.cfg.magnify { MAG_SPREAD - 0.45 } else { 0.0 };
+        let icon = if per_icon * self.cfg.icon + spread * (magnified - self.cfg.icon) <= room {
+            self.cfg.icon
+        } else if per_icon > spread {
+            (room - spread * magnified) / (per_icon - spread)
+        } else {
+            room / per_icon
+        };
+        (icon.clamp(MIN_ICON.min(self.cfg.icon), self.cfg.icon)) / self.cfg.icon
     }
 
     /// Height of the strip the dock keeps free at the bottom of the work area.
@@ -284,17 +329,12 @@ impl Dock {
         ((self.cfg.icon * ART * BAR + GAP_BOTTOM) * self.scale).ceil() as i32
     }
 
-    /// Visible tile size at rest, in points.
-    fn v(&self) -> f32 {
-        self.cfg.icon * ART
-    }
-
     pub fn window_rect(&self) -> WinRect {
         let s = self.scale;
-        let tile = self.cfg.icon * TILE * s;
+        let tile = self.icon_pt() * TILE * s;
         let n = self.slots.len() as f32 + 1.0;
-        let extra = (self.cfg.magnified / self.cfg.icon - 1.0).max(0.0) * MAG_SPREAD * tile / 2.0;
-        let v = self.v();
+        let extra = (self.cfg.magnified / self.icon_pt() - 1.0).max(0.0) * MAG_SPREAD * tile / 2.0;
+        let v = self.icon_pt() * ART;
         let w = (n * tile + (SEP_W * v + 2.0 * (SIDE * v + EDGE_MARGIN)) * s + 2.0 * extra).min(self.screen_w).ceil();
         let h = ((GAP_BOTTOM + (v * BAR - self.cfg.icon) / 2.0 + self.cfg.magnified.max(self.cfg.icon * 1.55) + TIP_SPACE) * s).ceil();
         WinRect { x: ((self.screen_w - w) / 2.0).round() as i32, y: (self.screen_h - h) as i32, w: w as i32, h: h as i32 }
@@ -336,6 +376,12 @@ impl Dock {
         }
         self.slots = next;
         self.restore_keys(keys);
+        let fit = self.fit_target();
+        if !self.initialized {
+            self.fit.snap(fit);
+        } else if fit != self.fit.target() {
+            self.fit.to(fit, self.secs(INSERT_S), ease_out);
+        }
         self.initialized = true;
         // The carried app may have quit, or a new one moved the drop position.
         if let Some(d) = &self.drag {
@@ -373,19 +419,27 @@ impl Dock {
         }
     }
 
+    pub fn has(&self, key: &str) -> bool {
+        self.slots.iter().any(|s| s.e.key == key && !s.removing)
+    }
+
     /// Screen rect (x, y, w, h in px) of the visible art of `key`'s icon, as
-    /// drawn now (magnified, hopping), for animations that land on it.
+    /// drawn now (magnified, hopping), for animations that land on it. An item
+    /// still sliding in answers with where it will rest.
     pub fn icon_rect(&self, key: &str) -> Option<(f32, f32, f32, f32)> {
         let wr = self.window_rect();
-        let g = self.geo(wr.w as f32, wr.h as f32);
-        g.cells.iter().find_map(|&(c, x, w)| match c {
-            Cell::Slot(i) if self.slots[i].e.key == key && !self.slots[i].removing => {
-                let (bx, by, size) = self.icon_box(&g, i, x, w);
-                let inset = size * (1.0 - ART) / 2.0;
-                Some((wr.x as f32 + bx + inset, wr.y as f32 + by + inset, size * ART, size * ART))
-            }
-            _ => None,
-        })
+        let i = self.slots.iter().position(|s| s.e.key == key && !s.removing)?;
+        let rest = !self.slots[i].appear.settled() || !self.fit.settled();
+        let g = self.geo_at(wr.w as f32, wr.h as f32, rest);
+        let &(_, x, w) = g.cells.iter().find(|c| matches!(c.0, Cell::Slot(j) if j == i))?;
+        let (bx, by, size) = self.icon_box(&g, i, x, w);
+        let (x, y, w, h) = if self.slots[i].e.fallback == Fallback::Window {
+            picture_rect(self.slots[i].e.picture.as_deref(), bx, by, size)
+        } else {
+            let inset = size * (1.0 - ART) / 2.0;
+            (bx + inset, by + inset, size * ART, size * ART)
+        };
+        Some((wr.x as f32 + x, wr.y as f32 + y, w, h))
     }
 
     /// The item now known as `old` is `new`: pinning or unpinning a running
@@ -489,7 +543,7 @@ impl Dock {
 
     /// Screen px of the carried icon box's top left corner.
     fn carried_at(&self, d: &Drag) -> (f32, f32) {
-        let size = self.cfg.icon * self.scale;
+        let size = self.icon_pt() * self.scale;
         (d.cursor.0 - d.grab.0 * size, d.cursor.1 - d.grab.1 * size)
     }
 
@@ -527,8 +581,8 @@ impl Dock {
         let apps = others().filter(|s| s.app()).count();
         let kept = others().filter(|s| s.app() && s.e.pinned).count();
         let stacks = others().filter(|s| s.e.section == Section::Stacks && !s.removing).count();
-        let tile = self.cfg.icon * TILE * self.scale;
-        let sep = if stacks > 0 { SEP_W * self.v() * self.scale } else { 0.0 };
+        let tile = self.icon_pt() * TILE * self.scale;
+        let sep = if stacks > 0 { SEP_W * self.icon_pt() * ART * self.scale } else { 0.0 };
         // Against the resting layout with the gap in it, so the answer cannot
         // oscillate while the icons are still sliding.
         let total = (apps + 1 + stacks) as f32 * tile + sep;
@@ -678,7 +732,7 @@ impl Dock {
     pub fn ghost_rect(&self) -> Option<WinRect> {
         let (x, y) = self.ghost()?.pos;
         let s = self.scale;
-        let size = self.cfg.icon * s;
+        let size = self.icon_pt() * s;
         let w = (GHOST_W * s).max(size * 1.4).ceil();
         let top = (TIP_SPACE * s).ceil();
         Some(WinRect {
@@ -693,7 +747,7 @@ impl Dock {
         pm.fill(tiny_skia::Color::TRANSPARENT);
         let (Some(wr), Some(Ghost { pos: (x, y), alpha, img, remove })) = (self.ghost_rect(), self.ghost()) else { return };
         let s = self.scale;
-        let size = self.cfg.icon * s;
+        let size = self.icon_pt() * s;
         let (ix, iy) = (x - wr.x as f32, y - wr.y as f32);
         match img {
             Some(img) => img.draw(pm, ix, iy, size, alpha, false),
@@ -773,6 +827,7 @@ impl Dock {
 
     pub fn animating(&self) -> bool {
         self.tracking()
+            || !self.fit.settled()
             || !self.mag.settled()
             || !self.tip.settled()
             || !self.slide.settled()
@@ -794,6 +849,7 @@ impl Dock {
                 self.last_mx = x;
             }
         }
+        self.fit.step(dt);
         self.mag.step(dt);
         self.tip.step(dt);
         self.slide.step(dt);
@@ -839,8 +895,14 @@ impl Dock {
     }
 
     fn geo(&self, win_w: f32, win_h: f32) -> Geo {
+        self.geo_at(win_w, win_h, false)
+    }
+
+    fn geo_at(&self, win_w: f32, win_h: f32, rest: bool) -> Geo {
         let s = self.scale;
-        let icon0 = self.cfg.icon * s;
+        let now = |t: &Tween| if rest { t.target() } else { t.value };
+        let icon_pt = self.cfg.icon * now(&self.fit);
+        let icon0 = icon_pt * s;
         let tile0 = icon0 * TILE;
         let mut cells = Vec::with_capacity(self.slots.len() + 1);
         let has_apps = self.slots.iter().any(|x| x.e.section == Section::Apps);
@@ -850,7 +912,7 @@ impl Dock {
         let gap_cells = |cells: &mut Vec<(Cell, f32, f32)>, before: Option<&str>| {
             for (k, gap) in self.gaps.iter().enumerate() {
                 if gap.before.as_deref() == before {
-                    cells.push((Cell::Gap(k), 0.0, tile0 * gap.w.value.max(0.0)));
+                    cells.push((Cell::Gap(k), 0.0, tile0 * now(&gap.w).max(0.0)));
                 }
             }
         };
@@ -861,19 +923,19 @@ impl Dock {
                 end_done = true;
             }
             if sl.e.section == Section::Stacks && !sep_done && has_apps {
-                cells.push((Cell::Separator, 0.0, SEP_W * self.v() * s));
+                cells.push((Cell::Separator, 0.0, SEP_W * icon0 * ART));
                 sep_done = true;
             }
             gap_cells(&mut cells, Some(&sl.e.key));
-            cells.push((Cell::Slot(i), 0.0, tile0 * sl.appear.value.max(0.0) * sl.space.value));
+            cells.push((Cell::Slot(i), 0.0, tile0 * now(&sl.appear).max(0.0) * now(&sl.space)));
         }
         if !end_done {
             gap_cells(&mut cells, None);
         }
         let total0: f32 = cells.iter().map(|c| c.2).sum();
         let start0 = (win_w - total0) / 2.0;
-        let amount = if self.cfg.magnify { self.mag.value.clamp(0.0, 1.0) } else { 0.0 };
-        let maxf = (self.cfg.magnified / self.cfg.icon).max(1.0);
+        let amount = if self.cfg.magnify && !rest { self.mag.value.clamp(0.0, 1.0) } else { 0.0 };
+        let maxf = (self.cfg.magnified / icon_pt).max(1.0);
         let mx = self.last_mx;
         // The gap between icon boxes keeps its width; boxes and the separator scale.
         let gap0 = tile0 - icon0;
@@ -916,12 +978,13 @@ impl Dock {
         let bg = (x0, (win_h - GAP_BOTTOM * s - bh).round() + sunk, x1 - x0, bh);
         // The box bottom: the tile is centred in the bar, the box adds the canvas margin.
         let icon_bottom = bg.1 + bh / 2.0 + icon0 / 2.0;
-        Geo { cells, bg, icon_bottom, icon0 }
+        Geo { rest, cells, bg, icon_bottom, icon0 }
     }
 
     fn icon_box(&self, g: &Geo, slot: usize, x: f32, w: f32) -> (f32, f32, f32) {
         let sl = &self.slots[slot];
-        let a = sl.appear.value.clamp(0.0, 1.0) * sl.space.value.clamp(0.0, 1.0);
+        let now = |t: &Tween| if g.rest { t.target() } else { t.value };
+        let a = now(&sl.appear).clamp(0.0, 1.0) * now(&sl.space).clamp(0.0, 1.0);
         // The cell is the box plus a gap that never scales (see geo).
         let size = (w - g.icon0 * (TILE - 1.0) * a).max(0.0);
         let lift = sl.bounce.map(launch_bounce).unwrap_or(0.0) * g.icon0 * ART * HOP;
@@ -1141,6 +1204,9 @@ impl Dock {
                         _ => None,
                     };
                     match (&sl.e.icon, stack, sl.e.fallback) {
+                        (_, _, Fallback::Window) => {
+                            window_tile(pm, &sl.e, ix, iy, size, alpha, darken, th.dark, s);
+                        }
                         (Some(img), _, _) => img.draw(pm, ix, iy, size, alpha, darken),
                         (None, Some((folder, _)), Fallback::Folder) => folder.draw(pm, ix, iy, size, alpha, darken),
                         (None, Some((_, trash)), Fallback::Trash) => trash.draw(pm, ix, iy, size, alpha, darken),
@@ -1178,6 +1244,57 @@ impl Dock {
     }
 }
 
+/// Where a minimized window's picture sits in the icon box at `ix, iy`,
+/// keeping its proportions; without one, a plain 16:10 window.
+fn picture_rect(picture: Option<&Image>, ix: f32, iy: f32, size: f32) -> (f32, f32, f32, f32) {
+    let v = size * ART;
+    let (w, h) = picture.map_or((16.0, 10.0), |p| (p.width() as f32, p.base().height() as f32));
+    let k = (PIC_W * v / w).min(PIC_H * v / h);
+    let (w, h) = (w * k, h * k);
+    (ix + (size - w) / 2.0, iy + (size - h) / 2.0, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn window_tile(pm: &mut Pixmap, e: &DockEntry, ix: f32, iy: f32, size: f32, alpha: f32, darken: bool, dark: bool, scale: f32) {
+    let (x, y, w, h) = picture_rect(e.picture.as_deref(), ix, iy, size);
+    // Whole pixels keep the hairline and the picture's edges crisp.
+    let (x, y, w, h) = (x.round(), y.round(), w.round().max(1.0), h.round().max(1.0));
+    let v = size * ART;
+    let Some(path) = gfx::squircle(x, y, w, h, (v * 0.035).max(scale)) else { return };
+    match &e.picture {
+        Some(p) => {
+            let lvl = p.level(w.max(h), darken);
+            let t = tiny_skia::Transform::from_row(w / lvl.width() as f32, 0.0, 0.0, h / lvl.height() as f32, x, y);
+            let shader = tiny_skia::Pattern::new(lvl.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, alpha, t);
+            gfx::fill_shader(pm, &path, shader);
+        }
+        None => {
+            let dim = if darken { 0.6 } else { 1.0 };
+            let tone = |v: f32| (v * dim) as u8;
+            let (body, strip) = if dark { (58.0, 74.0) } else { (248.0, 224.0) };
+            gfx::fill(pm, &path, rgba(tone(body), tone(body), tone(body), alpha));
+            gfx::fill_rect(pm, x + scale, y + scale, w - 2.0 * scale, (h * 0.17).round(), rgba(tone(strip), tone(strip), tone(strip), alpha));
+        }
+    }
+    let rim = if dark { rgba(255, 255, 255, 0.2) } else { rgba(0, 0, 0, 0.16) };
+    gfx::stroke(pm, &path, gfx::fade(rim, alpha), scale.round().max(1.0));
+    let icon = |pm: &mut Pixmap, x: f32, y: f32, side: f32| match &e.icon {
+        Some(img) => img.draw(pm, x, y, side, alpha, darken),
+        None => glyphs::app_tile(pm, x, y, side),
+    };
+    if e.picture.is_some() {
+        let (art, boxed) = (BADGE * v, BADGE * v / ART);
+        let margin = (boxed - art) / 2.0;
+        let right = x + w - BADGE_INSET * v;
+        let bottom = iy + size / 2.0 + v / 2.0 + BADGE_DROP * v;
+        icon(pm, right - art - margin, bottom - art - margin, boxed);
+    } else {
+        // The icon itself says whose window it is.
+        let boxed = h * 0.82;
+        icon(pm, x + (w - boxed) / 2.0, y + h * 0.56 - boxed / 2.0, boxed);
+    }
+}
+
 /// Adds `delta` (0..255 steps, negative darkens) to the colour of an opaque
 /// region of a premultiplied pixmap, keeping its alpha.
 fn add_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, delta: f32) {
@@ -1202,7 +1319,7 @@ mod tests {
     use super::*;
 
     fn entry(key: &str) -> DockEntry {
-        DockEntry { key: key.into(), label: key.into(), icon: None, running: false, section: Section::Apps, fallback: Fallback::App, pinned: true }
+        DockEntry { key: key.into(), label: key.into(), icon: None, picture: None, running: false, section: Section::Apps, fallback: Fallback::App, pinned: true }
     }
 
     fn icon_y(d: &Dock, key: &str) -> f32 {
@@ -1598,5 +1715,54 @@ mod tests {
         assert_eq!(d.tip_slot, Some(6));
         d.set_drop_target(None);
         settle(&mut d);
+    }
+
+    fn window_entry(key: &str, w: u32, h: u32) -> DockEntry {
+        let picture = Image::new(Pixmap::new(w, h).unwrap());
+        DockEntry { section: Section::Stacks, fallback: Fallback::Window, pinned: false, picture: Some(Rc::new(picture)), ..entry(key) }
+    }
+
+    #[test]
+    fn a_window_tile_keeps_its_proportions_inside_the_cell() {
+        let mut d = drag_dock();
+        let mut list = drag_entries(&["a"], &[]);
+        list.insert(2, window_entry("wide", 192, 108));
+        list.insert(3, window_entry("tall", 100, 200));
+        d.set_entries(list);
+        // Asked before it has slid in, it already answers with its resting place.
+        let early = d.icon_rect("wide").unwrap();
+        settle(&mut d);
+        let late = d.icon_rect("wide").unwrap();
+        assert!((early.0 - late.0).abs() <= 1.0 && (early.2 - late.2).abs() < 1e-3, "{early:?} {late:?}");
+        let v = d.cfg.icon * ART;
+        assert!((late.2 - PIC_W * v).abs() < 1e-3 && (late.2 / late.3 - 16.0 / 9.0).abs() < 1e-3);
+        let tall = d.icon_rect("tall").unwrap();
+        assert!((tall.3 - v).abs() < 1e-3 && (tall.2 / tall.3 - 0.5).abs() < 1e-3);
+        // A window tile is never carried around.
+        let (x, y) = mid(&d, "wide");
+        d.mouse_down(x, y);
+        d.mouse_move(x - 100.0, y);
+        assert!(!d.dragging());
+    }
+
+    #[test]
+    fn many_windows_still_fit_the_screen() {
+        for magnify in [false, true] {
+            let mut d = Dock::new(DockConfig { magnify, ..DockConfig::default() });
+            d.set_screen(1280.0, 720.0, 1.0);
+            d.set_entries(drag_entries(&["a", "b", "c"], &["d"]));
+            let mut list = drag_entries(&["a", "b", "c"], &["d"]);
+            list.splice(5..5, (0..30).map(|i| window_entry(&format!("w{i}"), 160, 90)));
+            d.set_entries(list);
+            settle(&mut d);
+            assert!(d.icon_pt() < d.cfg.icon);
+            let wr = d.window_rect();
+            let g = d.geo(wr.w as f32, wr.h as f32);
+            assert!(g.bg.0 >= 0.0 && g.bg.2 <= 1280.0, "{:?}", g.bg);
+            // Back to full size once they are gone.
+            d.set_entries(drag_entries(&["a", "b", "c"], &["d"]));
+            settle(&mut d);
+            assert_eq!(d.icon_pt(), d.cfg.icon);
+        }
     }
 }

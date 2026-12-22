@@ -121,6 +121,7 @@ fn desktop(refdir: &str, out: &str) {
             key: format!("app{i}"),
             label: format!("App {i}"),
             icon: Some(fake_icon(rgba(a.0, a.1, a.2, 1.0), rgba(b.0, b.1, b.2, 1.0))),
+            picture: None,
             running: true,
             section: Section::Apps,
             fallback: Fallback::App,

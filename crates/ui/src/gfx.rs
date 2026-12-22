@@ -467,6 +467,12 @@ impl Image {
         best
     }
 
+    /// The smallest prepared copy that is still sharp `size` px wide.
+    pub(crate) fn level(&self, size: f32, darken: bool) -> &Pixmap {
+        let levels = if darken { self.dark.get_or_init(|| self.levels.iter().map(darkened).collect()) } else { &self.levels };
+        Self::pick(levels, size)
+    }
+
     /// Draws the image scaled to `size` px (its larger side) with the top-left at `x, y`.
     pub fn draw(&self, pm: &mut Pixmap, x: f32, y: f32, size: f32, opacity: f32, darken: bool) {
         if size < 1.0 || opacity <= 0.0 {
@@ -474,8 +480,7 @@ impl Image {
         }
         let full = size * (1.0 + 2.0 * self.inset);
         let (x, y, size) = (x - size * self.inset, y - size * self.inset, full);
-        let levels = if darken { self.dark.get_or_init(|| self.levels.iter().map(darkened).collect()) } else { &self.levels };
-        let lvl = Self::pick(levels, size);
+        let lvl = self.level(size, darken);
         let s = size / lvl.width().max(lvl.height()) as f32;
         let paint = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
         pm.draw_pixmap(0, 0, lvl.as_ref(), &paint, Transform::from_row(s, 0.0, 0.0, s, x, y), None);

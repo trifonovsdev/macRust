@@ -14,6 +14,8 @@ mod fullscreen_logic;
 #[cfg(any(windows, test))]
 mod media_dock_logic;
 mod icon_logic;
+#[cfg(any(windows, test))]
+mod mini_logic;
 mod net_logic;
 #[cfg(any(windows, test))]
 mod switcher_logic;
