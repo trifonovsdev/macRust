@@ -11,6 +11,7 @@ use std::time::Instant;
 use macrust_ui::dock::{Dock, DockConfig, DockEntry, DockEvent, Fallback, Section};
 use macrust_ui::genie::{Path as GeniePath, Rect as GenieRect};
 use macrust_ui::scale::{Path as ScalePath, Rect as ScaleRect};
+use macrust_ui::files::cache::Bounded;
 use macrust_ui::gfx::Image;
 use macrust_ui::appmenu;
 use macrust_ui::menu::{MenuEntry, PopupMenu};
@@ -60,7 +61,7 @@ use super::update;
 use super::workarea;
 use super::util::{known_folder, log, trace};
 use super::winops;
-use crate::{fullscreen_logic, media_dock_logic};
+use crate::{backdrop_logic, fullscreen_logic, media_dock_logic};
 
 /// Not re-exported by WindowsAndMessaging in this crate version.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -121,7 +122,8 @@ const TIMER_FULLSCREEN: usize = 9;
 const TIMER_MEDIA_DOCK: usize = 10;
 const TIMER_HUD: usize = 20;
 /// Live glass refresh: 30 Hz is smooth enough for what moves behind glass.
-const BACKDROP_MS: u32 = 33;
+/// Memory for search, notification and thumbnail pictures.
+const SMALL_ICON_BUDGET: usize = 32 << 20;
 const HOTKEY_SEARCH: i32 = 1;
 
 const KEY_DOWNLOADS: &str = "special:downloads";
@@ -253,7 +255,7 @@ pub struct App {
     /// Source pixels of the dock icons, to reshape them when the theme changes.
     dock_failed: HashMap<String, Instant>,
     last_appbar_place: Option<Instant>,
-    small_icons: HashMap<String, Option<Rc<Image>>>,
+    small_icons: Bounded<Option<Rc<Image>>>,
     icon_worker: IconWorker,
     mac_icons: MacIcons,
     /// Dock icons from macOS artwork or the user's folder; a Windows icon
@@ -596,7 +598,7 @@ impl App {
             dock_icons: HashMap::new(),
             dock_failed: HashMap::new(),
             last_appbar_place: None,
-            small_icons: HashMap::new(),
+            small_icons: Bounded::new(SMALL_ICON_BUDGET),
             icon_worker,
             mac_icons,
             mac_keys: HashSet::new(),
@@ -665,7 +667,7 @@ impl App {
             // A fresh diagnostic report after every start, once things settle.
             SetTimer(Some(app.bar_s.hwnd), TIMER_REPORT, 20_000, None);
             if app.x.capture.is_some() {
-                SetTimer(Some(app.bar_s.hwnd), TIMER_BACKDROP, BACKDROP_MS, None);
+                SetTimer(Some(app.bar_s.hwnd), TIMER_BACKDROP, backdrop_logic::LIVE_MS, None);
             }
         }
         if app.settings.volume_hud {
@@ -1921,6 +1923,18 @@ impl App {
         }
     }
 
+    /// Redraws the settled search field only when the caret blinks over.
+    fn caret_tick(&mut self) {
+        if !self.spot.shown() || self.spot.animating() {
+            return;
+        }
+        let now = Instant::now();
+        let before = self.spot.caret_visible();
+        self.spot.update(now.saturating_duration_since(self.spot_clock).as_secs_f32());
+        self.spot_clock = now;
+        self.spot_s.dirty |= before != self.spot.caret_visible();
+    }
+
     fn pump_search_events(&mut self) {
         for e in std::mem::take(&mut self.spot.events) {
             match e {
@@ -2043,7 +2057,10 @@ impl App {
             if key.starts_with("note:") || key.starts_with("img:") {
                 notes_changed = true;
             }
-            self.small_icons.insert(key, img);
+            // Base level, mips and the pressed copies: about three times the base.
+            let cost = img.as_ref().map_or(64, |i| (i.width() * i.width()) as usize * 12);
+            let shown = &self.row_icon_keys;
+            self.small_icons.insert(key, img, cost, |k| shown.iter().any(|s| s.as_deref() == Some(k)));
         }
         if dock_changed {
             self.rebuild_dock();
@@ -2670,7 +2687,7 @@ impl App {
                 }
                 TIMER_FULLSCREEN if is_bar => self.observe_fullscreen(false),
                 TIMER_MEDIA_DOCK if is_bar => self.sample_media_dock(),
-                TIMER_CARET => self.spot_s.dirty = self.spot.shown(),
+                TIMER_CARET => self.caret_tick(),
                 TIMER_HUD => self.hud_timer(),
                 TIMER_BANNER => self.banner_timer(),
                 TIMER_BACKDROP => self.backdrop_tick(),

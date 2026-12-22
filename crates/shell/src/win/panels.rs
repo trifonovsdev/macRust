@@ -26,9 +26,9 @@ use super::super::surface::Surface;
 use super::super::system;
 use super::super::util::trace;
 use super::super::wifi::{Cmd as WifiCmd, WifiList};
-use crate::wifi_logic;
+use crate::{backdrop_logic, wifi_logic};
 use super::super::tray::{Tray, TrayButton, TrayEvent};
-use super::{App, ESC_ONLY, MENU_FROM_BAR, MENU_RECT, TIMER_BANNER, WM_APP_MEDIA, WM_APP_NOTES, WM_APP_TRAY, WM_APP_WIFI, image_from};
+use super::{App, ESC_ONLY, MENU_FROM_BAR, MENU_RECT, TIMER_BACKDROP, TIMER_BANNER, WM_APP_MEDIA, WM_APP_NOTES, WM_APP_TRAY, WM_APP_WIFI, image_from};
 
 /// Notifications kept for the Notification Center.
 const KEEP: usize = 100;
@@ -69,6 +69,9 @@ pub(super) struct Extras {
     backdrop_hashes: HashMap<isize, u64>,
     /// Earliest next live-glass update: heavy updates space themselves out.
     backdrop_next: Instant,
+    /// Ticks in a row that found the screen unchanged, and the timer's period.
+    backdrop_quiet: u32,
+    backdrop_ms: u32,
 }
 
 impl Extras {
@@ -99,6 +102,8 @@ impl Extras {
             capture: Capture::new(),
             backdrop_hashes: HashMap::new(),
             backdrop_next: Instant::now(),
+            backdrop_quiet: 0,
+            backdrop_ms: backdrop_logic::LIVE_MS,
         }
     }
 
@@ -223,12 +228,16 @@ impl App {
         }
         let glass = [&self.dock_s, &self.menu_s, &self.x.cc_s, &self.x.nc_s, &self.x.wifi_s, &self.x.banner_s];
         if !glass.iter().any(|s| s.shown) {
+            self.backdrop_pace(false);
             return; // A game or a film covers the screen: copy nothing.
         }
         let Some(cap) = &mut self.x.capture else { return };
-        if !cap.poll() {
+        let changed = cap.poll();
+        self.backdrop_pace(changed);
+        if !changed {
             return;
         }
+        let Some(cap) = &mut self.x.capture else { return };
         let hashes = &mut self.x.backdrop_hashes;
         let mut fresh = |cap: &mut Capture, s: &Surface| -> Option<Pixmap> {
             if !s.shown {
@@ -283,6 +292,15 @@ impl App {
         self.stat("backdrop", t);
         // At most about a quarter of one core while things move behind glass.
         self.x.backdrop_next = Instant::now() + t.elapsed() * 3;
+    }
+
+    /// Slows the backdrop timer on a still screen and speeds it up again.
+    fn backdrop_pace(&mut self, changed: bool) {
+        self.x.backdrop_quiet = if changed { 0 } else { self.x.backdrop_quiet.saturating_add(1) };
+        let ms = backdrop_logic::interval(self.x.backdrop_quiet);
+        if ms != self.x.backdrop_ms && unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_BACKDROP, ms, None) } != 0 {
+            self.x.backdrop_ms = ms;
+        }
     }
 
     /// Every frame the Genie is on screen: screen capture leaves the overlay

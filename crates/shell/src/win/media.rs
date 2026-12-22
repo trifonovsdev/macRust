@@ -88,7 +88,8 @@ pub enum Command {
 const MAX_ART_PX: u32 = 256;
 const MAX_ART_BYTES: u64 = 16 << 20;
 const ART_CACHE: usize = 4;
-const TICK: Duration = Duration::from_millis(250);
+/// Shortest sleep, so a step that panics before advancing its due time cannot spin.
+const MIN_WAIT: Duration = Duration::from_millis(50);
 const VOLUME_EVERY: Duration = Duration::from_secs(1);
 const PLAYING_EVERY: Duration = Duration::from_secs(1);
 const NET_EVERY: Duration = Duration::from_secs(3);
@@ -210,7 +211,9 @@ impl Worker {
         };
         loop {
             let mut cmds = Vec::new();
-            match rx.recv_timeout(TICK) {
+            // Sleep until a source is due; a command wakes the channel at once.
+            let next = due.volume.min(due.playing).min(due.net).min(due.brightness);
+            match rx.recv_timeout(next.saturating_duration_since(Instant::now()).max(MIN_WAIT)) {
                 Ok(c) => cmds.push(c),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,

@@ -3,6 +3,8 @@
 #[cfg(any(windows, test))]
 mod apps_logic;
 #[cfg(any(windows, test))]
+mod backdrop_logic;
+#[cfg(any(windows, test))]
 mod drop_logic;
 mod files_logic;
 #[cfg(any(windows, test))]
