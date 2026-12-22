@@ -258,6 +258,15 @@ try {
   Start-Process $Exe -ArgumentList '--files', "`"$intl`""; Start-Sleep 5; Shot 'finder-scripts' 2000
   Keys @($CTRL, 0x57); Start-Sleep 1
 
+  # Do Not Disturb, switched in the settings file and announced by Settings:
+  # the moon in the bar, then the tile in Control Center.
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 3
+  1..5 | ForEach-Object { Keys @($DOWN) }
+  Keys @($TAB); Keys @($TAB); Keys @(0x20); Shot 'focus-settings' 2000
+  Keys @($CTRL, 0x57); Start-Sleep 1
+  Shot 'focus-moon'
+  (Get-Content (Join-Path $data 'settings.txt')) -replace '^focus = .*', 'focus = false' | Set-Content (Join-Path $data 'settings.txt')
+
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force

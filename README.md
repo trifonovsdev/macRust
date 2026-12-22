@@ -97,7 +97,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 
 - Wi-Fi, Bluetooth, dark mode, screenshot, calculator and lock, the brightness of external monitors and laptop screens, and volume.
 - Now Playing for any app that reports media to Windows, with cover art and controls.
-- Notifications from every app, grouped by app, with banners and a calendar. Windows shows its own banners too; turn on Do Not Disturb in Windows to see only macRust's.
+- Notifications from every app, grouped by app, with banners and a calendar. Do Not Disturb, in Control Center or Settings, hides banners and keeps collecting notifications; a moon in the menu bar shows it is on. Windows shows its own banners too. On recent Windows 11 builds macRust reads Windows' Do Not Disturb and follows it, but cannot switch it; to see only macRust's banners, turn it on in Windows and turn off `follow_windows_focus`.
 - The volume keys show a Tahoe indicator under the menu bar.
 
 <sub>The desktop, menu, Mission Control, Finder and search pictures were taken on Windows by <a href="scripts/desktop-tour.ps1">a script</a> that drives the real program. The two panels above come from the film.</sub>
@@ -140,6 +140,8 @@ The window writes `%APPDATA%\macRust\settings.txt`. You can also edit the file b
 | `tray_icons` | `true` | Show tray icons in the menu bar |
 | `show_desktop_button` | `true` | The strip at the right end of the menu bar that shows the desktop |
 | `banners` | `true` | Show new notifications as banners |
+| `focus` | `false` | Do Not Disturb: keep banners hidden |
+| `follow_windows_focus` | `true` | Windows' Do Not Disturb turns it on too |
 | `volume_hud` | `true` | Show macRust's indicator for the volume keys |
 | `app_switcher` | `true` | Use macRust's Alt+Tab |
 | `mission_control_keys` | `true` | Ctrl+↑ and Ctrl+↓ |
@@ -170,7 +172,6 @@ The goal is to match macOS 26 Tahoe. Not there yet:
 - The menu bar and the Dock on more than one monitor.
 - The Apps grid that replaced Launchpad.
 - Desktop widgets.
-- Focus.
 - Signed builds. Updates are checked against a SHA-256 file from the same release, which catches broken downloads but not a compromised account.
 
 Windows also sets some limits. Apps that draw their own menus (browsers, Electron and Store apps) do not expose them, so those apps get the common commands instead.

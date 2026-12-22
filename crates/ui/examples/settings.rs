@@ -9,7 +9,7 @@ use macrust_ui::theme::Theme;
 use macrust_ui::tiny_skia::Pixmap;
 use macrust_ui::{Ctx, Key, Mods};
 
-const VALUES: &str = "appearance = auto\nicon_size = 52\nmagnified_size = 72\nmagnification = true\ndock_autohide = false\nreserve_dock_space = true\nanimate_opening = false\napp_switcher = true\nmission_control_keys = true\nhide_taskbar = true\ntray_icons = true\nvolume_hud = true\nhot_corner_tl = mission\nhot_corner_tr = notifications\nhot_corner_bl = none\nhot_corner_br = desktop\nfile_manager = macrust\nwindow_opening = true\nbanners = true\nauto_update = true\n";
+const VALUES: &str = "appearance = auto\nicon_size = 52\nmagnified_size = 72\nmagnification = true\ndock_autohide = false\nreserve_dock_space = true\nanimate_opening = false\napp_switcher = true\nmission_control_keys = true\nhide_taskbar = true\ntray_icons = true\nvolume_hud = true\nhot_corner_tl = mission\nhot_corner_tr = notifications\nhot_corner_bl = none\nhot_corner_br = desktop\nfile_manager = macrust\nwindow_opening = true\nbanners = true\nfocus = false\nfollow_windows_focus = true\nauto_update = true\n";
 
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "out/settings".into());
