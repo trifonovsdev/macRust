@@ -1,5 +1,5 @@
-//! What is on screen under our glass, live: the primary output through the
-//! DXGI Desktop Duplication API. Our own windows opt out of it
+//! What is on screen under our glass, live: one output, the Dock's, through
+//! the DXGI Desktop Duplication API. Our own windows opt out of it
 //! (`exclude_from_capture`), so the glass sees the windows and wallpaper
 //! behind it and never itself. Frames stay in memory and are never saved.
 
@@ -7,15 +7,16 @@ use macrust_ui::WinRect;
 use macrust_ui::genie;
 use macrust_ui::tiny_skia::Pixmap;
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -35,32 +36,37 @@ pub struct Capture {
     cur: usize,
     /// Top-left of the output in virtual-screen coordinates.
     origin: (i32, i32),
+    /// The display to duplicate; None: the first output, as with one monitor.
+    target: Option<WinRect>,
     /// Staging textures by size: the glass surfaces and window snapshots
     /// alternate, and creating one per read is not free.
     staging: Vec<(u32, u32, ID3D11Texture2D)>,
     failures: u32,
 }
 
+fn make_device(adapter: Option<&IDXGIAdapter>) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut ctx) = (None, None);
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            // A given adapter excludes a driver type.
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )?;
+    }
+    device.zip(ctx).ok_or_else(|| windows::core::Error::from(DXGI_ERROR_NOT_FOUND))
+}
+
 impl Capture {
     pub fn new() -> Option<Capture> {
-        let mut device = None;
-        let mut ctx = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )
-        }
-        .map_err(|e| log(format!("capture: no D3D11 device: {e}")))
-        .ok()?;
-        let mut c = Capture { device: device?, ctx: ctx?, dup: None, frames: [None, None], cur: 0, origin: (0, 0), staging: Vec::new(), failures: 0 };
+        let (device, ctx) = make_device(None).map_err(|e| log(format!("capture: no D3D11 device: {e}"))).ok()?;
+        let mut c = Capture { device, ctx, dup: None, frames: [None, None], cur: 0, origin: (0, 0), target: None, staging: Vec::new(), failures: 0 };
         c.duplicate();
         c.dup.is_some().then_some(c)
     }
@@ -68,8 +74,10 @@ impl Capture {
     fn duplicate(&mut self) {
         self.dup = None;
         let r: windows::core::Result<(IDXGIOutputDuplication, (i32, i32))> = (|| unsafe {
-            let adapter = self.device.cast::<IDXGIDevice>()?.GetAdapter()?;
-            let output = adapter.EnumOutputs(0)?;
+            let output = match self.target {
+                Some(at) => self.output_at(at)?,
+                None => self.device.cast::<IDXGIDevice>()?.GetAdapter()?.EnumOutputs(0)?,
+            };
             let desc = output.GetDesc()?;
             let dup = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&self.device)?;
             Ok((dup, (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top)))
@@ -88,6 +96,69 @@ impl Capture {
                     log(format!("capture: duplicate output: {e}"));
                 }
             }
+        }
+    }
+
+    /// The output that shows `at`. A laptop may drive its monitors from two
+    /// adapters: then the device moves to the other one.
+    unsafe fn output_at(&mut self, at: WinRect) -> windows::core::Result<IDXGIOutput> {
+        unsafe {
+            let own = self.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.AdapterLuid;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            for a in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+                for o in 0.. {
+                    let Ok(output) = adapter.EnumOutputs(o) else { break };
+                    let d = output.GetDesc()?;
+                    let r = d.DesktopCoordinates;
+                    if (r.left, r.top, r.right - r.left, r.bottom - r.top) != (at.x, at.y, at.w, at.h) {
+                        continue;
+                    }
+                    // Frames of a rotated output come unrotated: no live glass there.
+                    if d.Rotation.0 > DXGI_MODE_ROTATION_IDENTITY.0 {
+                        return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "rotated output"));
+                    }
+                    let id = adapter.GetDesc1()?.AdapterLuid;
+                    if (id.LowPart, id.HighPart) != (own.LowPart, own.HighPart) {
+                        let (device, ctx) = make_device(Some(&adapter.cast()?))?;
+                        self.device = device;
+                        self.ctx = ctx;
+                        self.staging.clear();
+                        self.frames = [None, None];
+                    }
+                    return Ok(output);
+                }
+            }
+            Err(windows::core::Error::new(DXGI_ERROR_NOT_FOUND, "no output for this display"))
+        }
+    }
+
+    /// Captures the display at `at` from now on. The glass has the wallpaper
+    /// until its first frame. True if that is another display than before. A
+    /// single monitor needs no choice, unless there were several.
+    pub fn follow(&mut self, at: WinRect, several: bool) -> bool {
+        if self.target == Some(at) || (!several && self.target.is_none()) {
+            return false;
+        }
+        self.target = Some(at);
+        self.frames = [None, None];
+        self.failures = 0;
+        self.duplicate();
+        true
+    }
+
+    /// Whether `r` lies on the captured display.
+    pub fn sees(&self, r: WinRect) -> bool {
+        let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+        self.target.is_none_or(|t| x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h)
+    }
+
+    /// The captured display, for the diagnostic report.
+    pub fn describe(&self) -> String {
+        let live = if self.dup.is_some() { "live" } else { "lost" };
+        match self.target {
+            Some(t) => format!("{live}, display at {},{}", t.x, t.y),
+            None => format!("{live}, first output"),
         }
     }
 

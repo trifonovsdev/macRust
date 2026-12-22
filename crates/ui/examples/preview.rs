@@ -1004,6 +1004,52 @@ fn menu_scenes(out: &str) {
     }
 }
 
+/// The bar of the active display above the bar of another one.
+fn display_bars(out: &str) {
+    for (scale, dark, strings, lang) in [(1.0, true, &Strings::RU, "ru"), (2.0, true, &Strings::EN, "en"), (1.0, false, &Strings::EN, "en"), (2.0, false, &Strings::RU, "ru")] {
+        let (w, h) = ((1440.0 * scale) as u32, (30.0 * scale) as u32);
+        let wall = if dark { wallpaper::procedural(w, h, true) } else { flat_wall(w, h, [214, 226, 238]) };
+        let mut ctx = Ctx::new(Text::bundled(), Theme { dark }, strings);
+        ctx.vibrancy = Some(Vibrancy::new(&wall));
+        let mut main = MenuBar::new();
+        main.set_screen(w as f32, scale, &ctx);
+        let ru = lang == "ru";
+        main.set_status(
+            Status {
+                app: if ru { "Проводник" } else { "Finder" }.into(),
+                menus: if ru { ["Файл", "Правка", "Вид", "Переход"] } else { ["File", "Edit", "View", "Go"] }.map(String::from).to_vec(),
+                own_window_menu: false,
+                lang: if ru { "RU" } else { "EN" }.into(),
+                battery: Some((82, false)),
+                wifi: Some(true),
+                clock: strings.clock(5, 21, 10, 14, 32),
+                mic: true,
+                camera: false,
+            },
+            &ctx,
+        );
+        let ic = fake_icon(rgba(90, 190, 255, 1.0), rgba(30, 140, 230, 1.0), 4);
+        main.set_tray(vec![TrayItem { id: 1, icon_dark: tpl(&ic, [0, 0, 0]), icon_light: tpl(&ic, [255, 255, 255]), stamp: 1 }], &ctx);
+        main.set_desktop_button(true, &ctx);
+        main.update_contrast(&ctx);
+        let mut other = MenuBar::new();
+        other.set_screen(w as f32, scale, &ctx);
+        other.mirror(&main, &ctx);
+        other.update_contrast(&ctx);
+        other.set_dimmed(true);
+        let mut pic = Pixmap::new(w, 2 * h).unwrap();
+        for (i, bar) in [&main, &other].into_iter().enumerate() {
+            let y = i as i32 * h as i32;
+            blit(&mut pic, &wall, WinRect { x: 0, y, w: w as i32, h: h as i32 });
+            let r = bar.window_rect();
+            let mut pm = pixmap_for(r);
+            bar.draw(&mut pm, &ctx);
+            blit(&mut pic, &pm, WinRect { y, ..r });
+        }
+        pic.save_png(format!("{out}/displays-{}-{lang}-{scale}x.png", if dark { "dark" } else { "light" })).unwrap();
+    }
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "out".into());
     std::fs::create_dir_all(&out).unwrap();
@@ -1013,6 +1059,10 @@ fn main() {
     }
     if std::env::args().nth(2).as_deref() == Some("menus") {
         menu_scenes(&out);
+        return;
+    }
+    if std::env::args().nth(2).as_deref() == Some("displays") {
+        display_bars(&out);
         return;
     }
     // `preview <dir> tahoe` or `preview <dir> cc` renders only those scenes.

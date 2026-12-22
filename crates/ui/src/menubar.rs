@@ -6,6 +6,7 @@ use tiny_skia::Pixmap;
 
 use crate::gfx::{self, Image, rgba};
 use crate::text::Weight;
+use crate::wallpaper::Vibrancy;
 use crate::{Ctx, WinRect, glyphs};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +97,8 @@ const DATE_TIME_GAP: f32 = 8.5;
 /// clear of the clock's text.
 const DESKTOP_W: f32 = 10.0;
 const LINE_H: f32 = 12.0;
+/// Strength of everything on the bar of an inactive display. Not measured.
+const DIMMED: f32 = 0.45;
 /// The recording dot sits right of the Control Center glyph.
 const DOT: f32 = 4.5;
 const DOT_GAP: f32 = 5.0;
@@ -145,6 +148,8 @@ pub struct MenuBar {
     dark_text: bool,
     tray: Vec<TrayItem>,
     desktop_button: bool,
+    /// The bar of a display that is not the active one.
+    dimmed: bool,
     pub events: Vec<BarEvent>,
 }
 
@@ -163,6 +168,7 @@ impl MenuBar {
             dark_text: true,
             tray: Vec::new(),
             desktop_button: false,
+            dimmed: false,
             events: Vec::new(),
         }
     }
@@ -176,6 +182,19 @@ impl MenuBar {
     pub fn set_desktop_button(&mut self, on: bool, ctx: &Ctx) {
         self.desktop_button = on;
         self.relayout(ctx);
+    }
+
+    /// Shows what `other` shows, laid out for this bar's own display.
+    pub fn mirror(&mut self, other: &MenuBar, ctx: &Ctx) {
+        self.status = other.status.clone();
+        self.tray = other.tray.clone();
+        self.desktop_button = other.desktop_button;
+        self.relayout(ctx);
+    }
+
+    /// Returns true when it changed.
+    pub fn set_dimmed(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.dimmed, on) != on
     }
 
     pub fn height_px(&self) -> i32 {
@@ -225,10 +244,15 @@ impl MenuBar {
 
     /// Picks dark or light text from the wallpaper behind the bar.
     pub fn update_contrast(&mut self, ctx: &Ctx) {
-        self.dark_text = match &ctx.vibrancy {
-            Some(v) => v.luma(0.0, 0.0, self.width, HEIGHT * self.scale) > 0.52,
-            None => !ctx.theme.dark,
-        };
+        match &ctx.vibrancy {
+            Some(v) => self.contrast_with(v),
+            None => self.dark_text = !ctx.theme.dark,
+        }
+    }
+
+    /// The same for a display whose wallpaper is not the one in `Ctx`.
+    pub fn contrast_with(&mut self, wall: &Vibrancy) {
+        self.dark_text = wall.luma(0.0, 0.0, self.width, HEIGHT * self.scale) > 0.52;
     }
 
     /// Left and Right move between open menus and wrap around.
@@ -432,6 +456,7 @@ impl MenuBar {
         let fs = FONT * s;
         let base = (h / 2.0 + ctx.text.cap_height(fs) / 2.0).round();
         let mid = base - ctx.text.cap_height(fs) / 2.0 + GLYPH_DROP * s;
+        let mut dot = None;
         for sl in &self.items {
             let (item, x0, x1) = (sl.item, sl.c0, sl.c1);
             if item == BarItem::Desktop {
@@ -490,9 +515,7 @@ impl MenuBar {
                     if self.status.mic || self.status.camera {
                         // Orange: microphone; green: camera (it implies the microphone too).
                         let c = if self.status.camera { rgba(52, 199, 89, 1.0) } else { rgba(255, 149, 0, 1.0) };
-                        if let Some(p) = gfx::circle(x1 - DOT * s / 2.0, mid, DOT * s / 2.0) {
-                            gfx::fill(pm, &p, c);
-                        }
+                        dot = gfx::circle(x1 - DOT * s / 2.0, mid, DOT * s / 2.0).map(|p| (p, c));
                     }
                 }
                 BarItem::Privacy | BarItem::Desktop => {}
@@ -513,6 +536,19 @@ impl MenuBar {
                     }
                 }
             }
+        }
+        if self.dimmed {
+            // The finished strip, so that overlapping strokes do not show; 1 keeps it clickable.
+            for px in pm.data_mut().chunks_exact_mut(4) {
+                for v in px.iter_mut() {
+                    *v = (*v as f32 * DIMMED).round() as u8;
+                }
+                px[3] = px[3].max(1);
+            }
+        }
+        // The recording dot is never dimmed.
+        if let Some((p, c)) = dot {
+            gfx::fill(pm, &p, c);
         }
     }
 
@@ -653,6 +689,27 @@ mod tests {
             bar.mouse_up(x, 0.0);
             assert_eq!(bar.events, vec![BarEvent::Click(BarItem::Desktop)]);
         }
+    }
+
+    #[test]
+    fn a_mirrored_bar_fits_its_own_display_and_dims() {
+        let (mut main, ctx) = bar(1.0);
+        main.set_desktop_button(true, &ctx);
+        let mut other = MenuBar::new();
+        other.set_screen(2560.0 * 1.5, 1.5, &ctx);
+        other.mirror(&main, &ctx);
+        assert_eq!(other.status(), main.status());
+        assert_eq!(other.height_px(), 36);
+        assert_eq!(slot(&other, BarItem::Desktop).c1, 3840.0);
+        let ink = |b: &MenuBar| {
+            let mut pm = Pixmap::new(3840, 36).unwrap();
+            b.draw(&mut pm, &ctx);
+            pm.data().chunks_exact(4).map(|p| p[3] as u32).max().unwrap()
+        };
+        let full = ink(&other);
+        assert!(other.set_dimmed(true) && !other.set_dimmed(true));
+        let dim = ink(&other);
+        assert!(dim < full * 6 / 10 && dim > full / 4, "{dim} of {full}");
     }
 
     #[test]

@@ -137,7 +137,7 @@ pub(super) fn dock_native_reason() -> &'static str {
 /// touched. A runner that cannot supply a thumbnail is a native fallback.
 #[cfg(test)]
 pub(super) fn probe_thumbnail(source: HWND) -> Result<(i32, i32), String> {
-    let stage = Overlay::new(64, 64, 0)?;
+    let stage = Overlay::new(64, 64, Place::default())?;
     let thumb = unsafe { DwmRegisterThumbnail(stage.hwnd, source) }
         .map(Thumb)
         .map_err(|e| hr(&e))?;
@@ -197,6 +197,15 @@ fn overlay_class() -> PCWSTR {
     name
 }
 
+/// Where the overlay goes: the corner of the Dock's display and the height of
+/// the menu bar on it, px.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Place {
+    x: i32,
+    y: i32,
+    top: i32,
+}
+
 /// Created, used and destroyed on the scale thread only.
 struct Overlay {
     hwnd: HWND,
@@ -204,21 +213,21 @@ struct Overlay {
     h: i32,
     /// Rows above this stay out of the window: a window covering the whole
     /// monitor makes Explorer announce a full-screen app and hide our bars.
-    top: i32,
+    at: Place,
     shown: bool,
 }
 
 impl Overlay {
-    fn new(w: i32, h: i32, top: i32) -> Result<Overlay, String> {
-        let top = top.clamp(0, h - 1);
+    fn new(w: i32, h: i32, at: Place) -> Result<Overlay, String> {
+        let top = at.top.clamp(0, h - 1);
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 overlay_class(),
                 w!("macRust scale"),
                 WS_POPUP,
-                0,
-                top,
+                at.x,
+                at.y + top,
                 w,
                 h - top,
                 None,
@@ -236,7 +245,7 @@ impl Overlay {
                 let _ = DestroyWindow(hwnd);
                 return Err(format!("SetLayeredWindowAttributes failed ({})", hr(&e)));
             }
-            Ok(Overlay { hwnd, w, h, top, shown: false })
+            Ok(Overlay { hwnd, w, h, at: Place { top, ..at }, shown: false })
         }
     }
 
@@ -274,7 +283,12 @@ impl Overlay {
     /// Screen rect to client coordinates.
     fn dest(&self, r: Rect) -> RECT {
         let (l, t, rr, b) = r.edges();
-        RECT { left: l, top: t - self.top, right: rr, bottom: b - self.top }
+        let (dx, dy) = self.origin();
+        RECT { left: l - dx, top: t - dy, right: rr - dx, bottom: b - dy }
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        (self.at.x, self.at.y + self.at.top)
     }
 }
 
@@ -681,7 +695,7 @@ enum Cmd {
 struct Msg {
     cmd: Cmd,
     screen: (i32, i32),
-    top: i32,
+    at: Place,
     sent: Instant,
 }
 
@@ -762,15 +776,17 @@ impl Host {
         MAX_RUNS.saturating_sub(self.runs.len())
     }
 
-    fn ensure_overlay(&mut self, screen: (i32, i32), top: i32) -> bool {
-        if self.overlay.as_ref().is_none_or(|o| (o.w, o.h, o.top) != (screen.0, screen.1, top.clamp(0, screen.1 - 1))) {
-            if self.overlay.as_ref().is_some_and(|o| o.shown) {
-                // Never under a running animation: the next one gets it.
-                return true;
+    fn ensure_overlay(&mut self, screen: (i32, i32), at: Place) -> bool {
+        let want = Place { top: at.top.clamp(0, screen.1 - 1), ..at };
+        if self.overlay.as_ref().is_none_or(|o| (o.w, o.h, o.at) != (screen.0, screen.1, want)) {
+            if let Some(o) = self.overlay.as_ref().filter(|o| o.shown) {
+                // Never under a running animation: the next one gets it. On
+                // another display there is nothing to draw on until then.
+                return (o.at.x, o.at.y) == (at.x, at.y);
             }
             self.armed = None;
             self.overlay = None;
-            match Overlay::new(screen.0, screen.1, top) {
+            match Overlay::new(screen.0, screen.1, at) {
                 Ok(o) => self.overlay = Some(o),
                 Err(e) => trace(format!("scale: no overlay: {e}")),
             }
@@ -784,11 +800,11 @@ impl Host {
         match m.cmd {
             Cmd::Prepare => {
                 if dock_animation_allowed() && !self.overlay.as_ref().is_some_and(|o| o.shown) {
-                    self.ensure_overlay(m.screen, m.top);
+                    self.ensure_overlay(m.screen, m.at);
                 }
             }
             Cmd::Arm { it, reply } => {
-                let ok = self.arm(it, m.screen, m.top, latency);
+                let ok = self.arm(it, m.screen, m.at, latency);
                 self.publish();
                 let _ = reply.send(ok);
             }
@@ -801,7 +817,7 @@ impl Host {
             Cmd::Minimize { items, already, via, since } => {
                 self.taken.extend(items.iter().map(|it| hwnd_to_isize(it.hwnd)));
                 if !already && dock_animation_allowed() {
-                    self.minimize(items, already, m.screen, m.top, via, since, latency);
+                    self.minimize(items, already, m.screen, m.at, via, since, latency);
                 } else if !already {
                     for it in items { it.record.target.minimize() }
                 }
@@ -811,7 +827,7 @@ impl Host {
                 self.taken.push(target.raw);
                 if target.current().is_some_and(winops::is_minimized)
                     && (!dock_animation_allowed()
-                        || !self.restore(it, activate_from, m.screen, m.top, since, latency))
+                        || !self.restore(it, activate_from, m.screen, m.at, since, latency))
                 {
                     self.request_restore(target, activate_from);
                 }
@@ -921,7 +937,7 @@ impl Host {
         items: Vec<Item>,
         already: bool,
         screen: (i32, i32),
-        top: i32,
+        at: Place,
         via: &'static str,
         since: Instant,
         latency: f32,
@@ -929,7 +945,7 @@ impl Host {
         self.armed = None;
         let mut plain = Vec::new();
         let mut started = Vec::new();
-        let ok = self.ensure_overlay(screen, top);
+        let ok = self.ensure_overlay(screen, at);
         for it in items {
             let h = it.hwnd;
             let target = it.record.target;
@@ -968,9 +984,9 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn restore(&mut self, it: Item, activate_from: Option<isize>, screen: (i32, i32), top: i32, since: Instant, latency: f32) -> bool {
+    fn restore(&mut self, it: Item, activate_from: Option<isize>, screen: (i32, i32), at: Place, since: Instant, latency: f32) -> bool {
         self.armed = None;
-        if self.room() == 0 || !self.ensure_overlay(screen, top) {
+        if self.room() == 0 || !self.ensure_overlay(screen, at) {
             return false;
         }
         let h = it.hwnd;
@@ -993,9 +1009,9 @@ impl Host {
         true
     }
 
-    fn arm(&mut self, it: Item, screen: (i32, i32), top: i32, latency: f32) -> bool {
+    fn arm(&mut self, it: Item, screen: (i32, i32), at: Place, latency: f32) -> bool {
         self.armed = None;
-        if self.room() == 0 || !self.ensure_overlay(screen, top) {
+        if self.room() == 0 || !self.ensure_overlay(screen, at) {
             return false;
         }
         match self.start(it, Dir::Minimize, "title-bar button", false, latency) {
@@ -1122,7 +1138,8 @@ impl Host {
                     let last = r.last_frame.map(rect_text).unwrap_or_else(|| "?".into());
                     let off = match (r.last_frame, winops::frame_rect(r.hwnd)) {
                         (Some(l), Some(f)) => {
-                            let l = RECT { left: l.left, top: l.top + ov.top, right: l.right, bottom: l.bottom + ov.top };
+                            let (dx, dy) = ov.origin();
+                            let l = RECT { left: l.left + dx, top: l.top + dy, right: l.right + dx, bottom: l.bottom + dy };
                             format!(
                                 "{},{} size {},{}",
                                 f.x - l.left,
@@ -1258,7 +1275,7 @@ pub struct Scale {
     pub enabled: bool,
     /// Older hook route: false so this version never installs it.
     session: bool,
-    top: i32,
+    at: Place,
     link: Option<Link>,
     shared: Arc<Mutex<Shared>>,
     parked: VecDeque<DockFrame>,
@@ -1292,7 +1309,7 @@ impl Scale {
                 }
             ));
         }
-        Scale { enabled, session, top: 0, link, shared, parked: VecDeque::new() }
+        Scale { enabled, session, at: Place::default(), link, shared, parked: VecDeque::new() }
     }
 
     fn spawn(dock: HWND, notify: HWND, shared: Arc<Mutex<Shared>>) -> Result<Link, String> {
@@ -1328,7 +1345,7 @@ impl Scale {
 
     fn send(&self, cmd: Cmd, screen: (i32, i32)) -> bool {
         let Some(l) = self.alive() else { return false };
-        if l.tx.send(Msg { cmd, screen, top: self.top, sent: Instant::now() }).is_err() {
+        if l.tx.send(Msg { cmd, screen, at: self.at, sent: Instant::now() }).is_err() {
             return false;
         }
         unsafe { SetEvent(l.wake.0) }.is_ok()
@@ -1345,8 +1362,9 @@ impl Scale {
         )
     }
 
-    pub fn set_top(&mut self, px: i32) {
-        self.top = px;
+    /// The Dock's display: its corner on the desktop and its menu bar's height.
+    pub fn set_place(&mut self, origin: (i32, i32), top: i32) {
+        self.at = Place { x: origin.0, y: origin.1, top };
     }
 
     /// Title-bar minimizes play the effect too.
@@ -1358,7 +1376,7 @@ impl Scale {
     /// overlay) before Windows' animation is given back.
     pub fn shutdown(&mut self) {
         if let Some(l) = self.link.take() {
-            let _ = l.tx.send(Msg { cmd: Cmd::Shutdown, screen: (0, 0), top: 0, sent: Instant::now() });
+            let _ = l.tx.send(Msg { cmd: Cmd::Shutdown, screen: (0, 0), at: Place::default(), sent: Instant::now() });
             unsafe {
                 let _ = SetEvent(l.wake.0);
             }

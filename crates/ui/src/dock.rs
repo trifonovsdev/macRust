@@ -227,6 +227,8 @@ pub struct Dock {
     scale: f32,
     screen_w: f32,
     screen_h: f32,
+    /// Top left corner of its display on the desktop, px.
+    at: (i32, i32),
     slots: Vec<Slot>,
     mouse: Option<(f32, f32)>,
     last_mx: f32,
@@ -269,6 +271,7 @@ impl Dock {
             scale: 1.0,
             screen_w: 1920.0,
             screen_h: 1080.0,
+            at: (0, 0),
             slots: Vec::new(),
             mouse: None,
             last_mx: 0.0,
@@ -301,6 +304,13 @@ impl Dock {
         self.fit.snap(self.fit_target());
     }
 
+    /// The Dock's display starts at `x, y` of the desktop. Rects and points
+    /// called "screen" are desktop px; the wallpaper is sampled from the
+    /// display's own corner.
+    pub fn set_origin(&mut self, x: i32, y: i32) {
+        self.at = (x, y);
+    }
+
     /// Icon size in use, in points.
     fn icon_pt(&self) -> f32 {
         self.cfg.icon * self.fit.value
@@ -330,6 +340,12 @@ impl Dock {
     }
 
     pub fn window_rect(&self) -> WinRect {
+        let r = self.local_rect();
+        WinRect { x: r.x + self.at.0, y: r.y + self.at.1, ..r }
+    }
+
+    /// The window on its own display.
+    fn local_rect(&self) -> WinRect {
         let s = self.scale;
         let tile = self.icon_pt() * TILE * s;
         let n = self.slots.len() as f32 + 1.0;
@@ -483,7 +499,7 @@ impl Dock {
     fn rest_bar(&self) -> (f32, f32, f32) {
         let wr = self.window_rect();
         let g = self.geo(wr.w as f32, wr.h as f32);
-        let top = self.screen_h - GAP_BOTTOM * self.scale - g.bg.3;
+        let top = self.at.1 as f32 + self.screen_h - GAP_BOTTOM * self.scale - g.bg.3;
         (wr.x as f32 + g.bg.0, top.round(), g.bg.2)
     }
 
@@ -491,7 +507,7 @@ impl Dock {
     pub fn edge_strip(&self) -> WinRect {
         let (x, _, w) = self.rest_bar();
         let h = (2.0 * self.scale).round().max(1.0) as i32;
-        WinRect { x: x.round() as i32, y: self.screen_h as i32 - h, w: w.round() as i32, h }
+        WinRect { x: x.round() as i32, y: self.at.1 + self.screen_h as i32 - h, w: w.round() as i32, h }
     }
 
     /// The pointer is over the Dock window.
@@ -502,7 +518,7 @@ impl Dock {
     /// A pointer here (screen px) keeps an auto-hidden Dock up.
     pub fn holds(&self, x: f32, y: f32) -> bool {
         let (bx, top, w) = self.rest_bar();
-        x >= bx && x < bx + w && y >= top && y < self.screen_h
+        x >= bx && x < bx + w && y >= top && y < self.at.1 as f32 + self.screen_h
     }
 
     // -----------------------------------------------------------------------
@@ -586,7 +602,7 @@ impl Dock {
         // Against the resting layout with the gap in it, so the answer cannot
         // oscillate while the icons are still sliding.
         let total = (apps + 1 + stacks) as f32 * tile + sep;
-        let x = d.cursor.0 - (self.screen_w - total) / 2.0;
+        let x = d.cursor.0 - self.at.0 as f32 - (self.screen_w - total) / 2.0;
         let at = ((x / tile).floor().max(0.0) as usize).min(apps);
         match pinned {
             true => (at.min(kept), false),
@@ -756,7 +772,7 @@ impl Dock {
         if remove {
             let tile_top = iy + size * (1.0 - ART) / 2.0;
             self.bubble(pm, ctx, ctx.strings.remove, ix + size / 2.0, tile_top, 1.0, |sx, sy| {
-                ctx.vibrancy.as_ref().map(|v| v.sample_frost(wr.x as f32 + sx, wr.y as f32 + sy))
+                ctx.vibrancy.as_ref().map(|v| v.sample_frost((wr.x - self.at.0) as f32 + sx, (wr.y - self.at.1) as f32 + sy))
             });
         }
     }
@@ -812,6 +828,11 @@ impl Dock {
     /// What is behind the dock window right now, window-sized.
     pub fn set_backdrop(&mut self, behind: &Pixmap) {
         self.backdrop = Some(glass::Backdrop::new(behind));
+    }
+
+    /// Back to the wallpaper material: the picture is of another display.
+    pub fn clear_backdrop(&mut self) {
+        self.backdrop = None;
     }
 
     /// While a Dock menu is open the zoom holds; it collapses when the menu
@@ -1142,7 +1163,7 @@ impl Dock {
 
     pub fn draw(&self, pm: &mut Pixmap, ctx: &Ctx) {
         pm.fill(tiny_skia::Color::TRANSPARENT);
-        let wr = self.window_rect();
+        let wr = self.local_rect();
         let (ww, wh) = (pm.width() as f32, pm.height() as f32);
         let g = self.geo(ww, wh);
         let s = self.scale;
@@ -1674,6 +1695,29 @@ mod tests {
         d.rekey("d", "D.exe");
         d.set_entries(drag_entries(&["a", "b", "c"], &["D.exe", "e"]));
         assert!(!d.animating() && d.slots.len() == 7);
+    }
+
+    #[test]
+    fn on_another_display_everything_moves_with_it_and_looks_the_same() {
+        let mut ctx = Ctx::new(crate::text::Text::bundled(), crate::theme::Theme { dark: true }, &crate::strings::Strings::EN);
+        ctx.vibrancy = Some(crate::wallpaper::Vibrancy::new(&crate::wallpaper::procedural(1920, 1080, true)));
+        let draw = |d: &Dock| {
+            let r = d.window_rect();
+            let mut pm = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+            d.draw(&mut pm, &ctx);
+            pm
+        };
+        let mut d = Dock::new(DockConfig::default());
+        d.set_entries((0..6).map(|i| entry(&format!("k{i}"))).collect());
+        d.set_screen(1920.0, 1080.0, 1.0);
+        let (win, icon, strip, top, pic) = (d.window_rect(), d.icon_rect("k2").unwrap(), d.edge_strip(), d.bar_top(), draw(&d));
+        d.set_origin(-1920, -300);
+        assert_eq!(d.window_rect(), WinRect { x: win.x - 1920, y: win.y - 300, ..win });
+        assert_eq!(d.edge_strip(), WinRect { x: strip.x - 1920, y: strip.y - 300, ..strip });
+        assert_eq!(d.icon_rect("k2").unwrap(), (icon.0 - 1920.0, icon.1 - 300.0, icon.2, icon.3));
+        assert_eq!(d.bar_top(), top - 300.0);
+        assert!(d.holds(-960.0, 779.0) && !d.holds(-960.0, 780.0) && !d.holds(960.0, 1079.0));
+        assert!(draw(&d).data() == pic.data());
     }
 
     #[test]
