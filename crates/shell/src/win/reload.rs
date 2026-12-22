@@ -69,6 +69,9 @@ impl App {
         if (old.minimize_to_app, old.apps_in_dock) != (now.minimize_to_app, now.apps_in_dock) {
             self.rebuild_dock();
         }
+        if (old.focus, old.follow_windows_focus) != (now.focus, now.follow_windows_focus) {
+            self.focus_changed();
+        }
         self.bar.set_desktop_button(now.desktop_button, &self.ctx);
         if old.tray_icons != now.tray_icons {
             self.set_tray_host(now.tray_icons);

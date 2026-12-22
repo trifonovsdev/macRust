@@ -280,7 +280,14 @@ pub fn groups(page: Page, v: &Values, s: &SettingsStrings, version: &str) -> Vec
                 switch("window_opening", s.window_opening, s.window_opening_note),
             ],
         )],
-        Page::Notifications => vec![group(None, vec![switch("banners", s.banners, s.banners_note)])],
+        Page::Notifications => vec![group(
+            None,
+            vec![
+                switch("banners", s.banners, s.banners_note),
+                switch("focus", s.focus, s.focus_note),
+                switch("follow_windows_focus", s.follow_windows_focus, s.follow_windows_focus_note),
+            ],
+        )],
         Page::Updates => vec![group(None, vec![switch("auto_update", s.auto_update, s.auto_update_note)])],
         Page::About => {
             let row = |label, note, control| Row { key: None, label, note, control, enabled: true };

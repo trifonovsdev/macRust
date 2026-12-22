@@ -23,6 +23,8 @@ pub enum BarItem {
     Control,
     /// Orange/green dot while an app records the microphone or camera.
     Privacy,
+    /// The moon shown while Do Not Disturb is on.
+    Focus,
     /// A notification-area icon of another app, by tray id.
     Tray(u64),
     /// Opens the Notification Center.
@@ -74,6 +76,8 @@ pub struct Status {
     pub clock: String,
     pub mic: bool,
     pub camera: bool,
+    /// Do Not Disturb is on.
+    pub focus: bool,
 }
 
 // Points, measured on Tahoe 26.0 (TAHOE-SPEC.md section 2).
@@ -114,6 +118,8 @@ const BADGE_FONT: f32 = 11.0;
 const SEARCH: (f32, f32, f32) = (14.0, 0.12, 0.78);
 const WIFI_W: f32 = 16.0;
 const SWITCHES_W: f32 = 12.5;
+/// The moon, as `SEARCH`: 12 pt of ink (inferred; no capture of it).
+const FOCUS: (f32, f32, f32) = (15.0, 0.1, 0.8);
 
 /// One laid-out item: hit area `a..b` and the drawn content `c0..c1`, window px.
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +326,9 @@ impl MenuBar {
         if self.status.wifi.is_some() {
             push(BarItem::Wifi, WIFI_W * s, &mut items, &mut r);
         }
+        if self.status.focus {
+            push(BarItem::Focus, FOCUS.0 * FOCUS.2 * s, &mut items, &mut r);
+        }
         if !self.status.lang.is_empty() {
             let w = t.measure(badge_text(&self.status.lang), BADGE_FONT * s, Weight::Medium) + 2.0 * BADGE_PAD * s;
             push(BarItem::Lang, w.round(), &mut items, &mut r);
@@ -494,6 +503,10 @@ impl MenuBar {
                             gfx::fill(pm, &p, c);
                         }
                     }
+                }
+                BarItem::Focus => {
+                    let (gx, gy, gs) = gl(FOCUS);
+                    glyphs::moon(pm, gx, gy, gs, fg);
                 }
                 BarItem::Privacy | BarItem::Desktop => {}
                 BarItem::Tray(id) => {

@@ -203,6 +203,7 @@ fn desktop(sc: &Scene, out: &str, name: &str, with_menu: bool, with_spot: bool, 
             clock: Strings::RU.clock(5, 21, 10, 14, 32),
             mic: true,
             camera: false,
+            focus: false,
         },
         &sc.ctx,
     );
@@ -353,6 +354,7 @@ fn panels(sc: &Scene, out: &str, name: &str) {
             clock: Strings::RU.clock(5, 21, 10, 14, 32),
             mic: false,
             camera: true,
+            focus: true,
         },
         &sc.ctx,
     );
@@ -369,6 +371,8 @@ fn panels(sc: &Scene, out: &str, name: &str) {
         volume: Some(0.62),
         muted: false,
         brightness: Some(0.8),
+        focus: true,
+        focus_windows: false,
         playing: Some(NowPlayingView {
             title: "Midnight City".into(),
             artist: "M83".into(),
@@ -675,6 +679,7 @@ fn bar_with(sc: &Scene, lang: &str, mic: bool, open: Option<BarItem>, tray_px: u
             clock: sc.ctx.strings.clock(6, 21, 10, 14, 36),
             mic,
             camera: false,
+            focus: mic,
         },
         &sc.ctx,
     );
@@ -815,6 +820,47 @@ fn tahoe_nc_on(sc: &Scene, out: &str, name: &str, with_notes: bool, today: Today
     let w = (420.0 * s) as u32;
     let h = (r.y + nh) as u32;
     crop(&screen, sc.w as i32 - w as i32, 0, w, h.min(sc.h as u32)).save_png(format!("{out}/{name}.png")).unwrap();
+}
+
+/// Notification Center with an app's notifications stacked, then opened.
+fn group_scenes(out: &str) {
+    for (strings, lang, scale) in [(&Strings::EN, "en", 1.0), (&Strings::RU, "ru", 2.0)] {
+        for dark in [true, false] {
+            let (w, h) = (1920.0 * scale, 1080.0 * scale);
+            let sc = scene_on(wallpaper::procedural(w as u32, h as u32, dark), scale, dark, strings);
+            let mut all = notes();
+            let tg = all[0].clone();
+            for (id, body) in [(10, "Ок, посмотрю вечером"), (11, "中文 と 日本語")] {
+                all.insert(1, NoteView { id, body: body.into(), ..tg.clone() });
+            }
+            let today = Today { year: 2026, month: 10, day: 21, weekday: 6 };
+            let mut nc = NotificationCenter::new(all, today, scale, sc.h - 24.0 * scale);
+            for _ in 0..240 {
+                nc.update(1.0 / 120.0);
+            }
+            let m = (macrust_ui::panel::MARGIN * scale).round();
+            let render = |nc: &NotificationCenter, name: &str| {
+                let (nw, nh) = nc.window_size(&sc.ctx);
+                let r = WinRect { x: sc.w as i32 - nw, y: 0, w: nw, h: nh.min(sc.h as i32) };
+                let mut nc_pm = pixmap_for(r);
+                let mut screen = sc.wall.clone();
+                nc.draw(&mut nc_pm, &sc.ctx);
+                blit(&mut screen, &nc_pm, r);
+                crop(&screen, r.x, 0, r.w as u32, r.h as u32).save_png(format!("{out}/{name}-{lang}-{}.png", if dark { "dark" } else { "light" })).unwrap();
+            };
+            let size = nc.window_size(&sc.ctx);
+            nc.set_backdrop(&crop(&sc.wall, sc.w as i32 - size.0, 0, size.0 as u32, size.1 as u32));
+            render(&nc, "stack");
+            let (x, y) = (m + 100.0 * scale, m + 60.0 * scale);
+            nc.mouse_move(&sc.ctx, x, y);
+            nc.mouse_down(&sc.ctx, x, y);
+            nc.mouse_up(&sc.ctx, x, y);
+            nc.mouse_leave();
+            let size = nc.window_size(&sc.ctx);
+            nc.set_backdrop(&crop(&sc.wall, sc.w as i32 - size.0, 0, size.0 as u32, size.1.min(sc.h as i32) as u32));
+            render(&nc, "open");
+        }
+    }
 }
 
 /// Renders compared against the Tahoe reference frames.
@@ -1013,6 +1059,10 @@ fn main() {
     }
     if std::env::args().nth(2).as_deref() == Some("menus") {
         menu_scenes(&out);
+        return;
+    }
+    if std::env::args().nth(2).as_deref() == Some("groups") {
+        group_scenes(&out);
         return;
     }
     // `preview <dir> tahoe` or `preview <dir> cc` renders only those scenes.
@@ -1262,4 +1312,8 @@ fn control_scenes(out: &str) {
     let owner = ControlState { wifi: Some((false, None)), bluetooth: Some(true), volume: Some(1.0), brightness: None, dark: true, ..Default::default() };
     cc_scene(out, "black-ru", "black", 2.0, &Strings::RU, owner.clone());
     cc_scene(out, "black-ru-1x", "black", 1.0, &Strings::RU, owner);
+    // Do Not Disturb on: ours, and Windows' own.
+    let quiet = ControlState { focus: true, ..base.clone() };
+    cc_scene(out, "focus-ru-1x", "blue", 1.0, &Strings::RU, ControlState { dark: false, ..quiet.clone() });
+    cc_scene(out, "focus-en", "bb", 2.0, &Strings::EN, ControlState { focus_windows: true, ..quiet });
 }

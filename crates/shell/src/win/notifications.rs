@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
+use windows::UI::Notifications::{ToastNotificationManager, ToastNotificationMode};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -34,6 +35,8 @@ pub enum Update {
     New(Vec<Toast>),
     /// Ids no longer in the database (the user dismissed them in Windows).
     Removed(Vec<i64>),
+    /// Windows' Do Not Disturb was switched; off until the first of these.
+    Focus(bool),
 }
 
 pub struct Watcher {
@@ -168,8 +171,18 @@ fn run(tx: Sender<Update>, hwnd: isize, msg: u32) {
     let mut last_max: Option<i64> = None;
     let mut known: Vec<i64> = Vec::new();
     let mut last_stamp = Vec::new();
+    let mut focus = false;
 
     loop {
+        // Before the database: what arrives now is judged by the mode now.
+        if let Some(now) = windows_focus()
+            && now != focus
+        {
+            focus = now;
+            if !send(Update::Focus(now)) {
+                return;
+            }
+        }
         let st = stamp(&db);
         if last_max.is_none() || st != last_stamp {
             let polled = poll(&db, &mut mode, &mut last_max, &mut known);
@@ -201,6 +214,14 @@ fn run(tx: Sender<Update>, hwnd: isize, msg: u32) {
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// Windows' Do Not Disturb ("priority only" or "alarms only"). None on
+/// builds without `NotificationMode` (it came with a late Windows 11); there is
+/// no documented way to set it.
+fn windows_focus() -> Option<bool> {
+    let mode = ToastNotificationManager::GetDefault().and_then(|m| m.NotificationMode()).ok()?;
+    Some(mode != ToastNotificationMode::Unrestricted)
 }
 
 fn poll(db: &Path, mode: &mut Mode, last_max: &mut Option<i64>, known: &mut Vec<i64>) -> Result<Vec<Update>, String> {

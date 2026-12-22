@@ -10,6 +10,8 @@ mod backdrop_logic;
 mod drop_logic;
 mod files_logic;
 #[cfg(any(windows, test))]
+mod fonts_logic;
+#[cfg(any(windows, test))]
 mod hotcorners_logic;
 #[cfg(any(windows, test))]
 mod fullscreen_logic;

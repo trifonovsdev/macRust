@@ -53,6 +53,12 @@ const CARD_PAD: f32 = 14.0;
 const ICON: f32 = 34.0;
 const GAP: f32 = 8.0;
 const HEADER: f32 = 30.0;
+/// A collapsed group: how far each card behind shows below the one in front,
+/// and how much narrower it is per side. Inferred: no Tahoe capture of a
+/// stack exists (TAHOE-SPEC.md section 5, NF), nor of the open group's header.
+const PEEK: f32 = 7.0;
+const PEEK_INSET: f32 = 9.0;
+const DEPTH: usize = 2;
 const CAL_H: f32 = SMALL;
 /// Calendar widget, pt (BB 26.0 at 2 px/pt, widget x 705-1012, y 86-393):
 /// month cap 7.5 pt, weekday and date caps 7-7.25 pt.
@@ -226,10 +232,25 @@ fn cal_rows(rows: usize) -> (f32, f32) {
     }
 }
 
+/// One thing in the column. `i` is a note's index; a group is named by the
+/// index of its newest note.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Row {
+    /// `behind` cards peek out under it: it stands for a whole group.
+    Card { i: usize, y: f32, h: f32, behind: usize },
+    /// Heads an open group: the app's name, "Show less" and "Clear".
+    Header { i: usize, y: f32 },
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Card(usize),
     Close(usize),
+    /// A collapsed group, which a click opens.
+    Stack(usize),
+    CloseStack(usize),
+    ShowLess(usize),
+    ClearGroup(usize),
     Clear,
 }
 
@@ -242,13 +263,15 @@ pub struct NotificationCenter {
     backdrop: Option<Backdrop>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    /// Apps whose group is open.
+    open: Vec<String>,
     pub events: Vec<NoteEvent>,
 }
 
 impl NotificationCenter {
     /// `max_h`: tallest window allowed, px.
     pub fn new(notes: Vec<NoteView>, today: Today, scale: f32, max_h: f32) -> Self {
-        Self { scale, notes, today, max_h, reveal: Reveal::new(), backdrop: None, hover: None, pressed: None, events: Vec::new() }
+        Self { scale, notes, today, max_h, reveal: Reveal::new(), backdrop: None, hover: None, pressed: None, open: Vec::new(), events: Vec::new() }
     }
 
     /// What is behind the window, window-sized; the cards are glass over it.
@@ -261,28 +284,54 @@ impl NotificationCenter {
         self.today = today;
     }
 
-    /// Card positions (index, y, h) in window px, plus the calendar's y.
-    fn layout(&self, ctx: &Ctx) -> (Vec<(usize, f32, f32)>, f32) {
+    /// Note indices per app, apps in the order of their newest note.
+    fn groups(&self) -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            match out.iter_mut().find(|g| self.notes[g[0]].app == n.app) {
+                Some(g) => g.push(i),
+                None => out.push(vec![i]),
+            }
+        }
+        out
+    }
+
+    /// The column in window px, as far as it fits, plus the calendar's y.
+    fn layout(&self, ctx: &Ctx) -> (Vec<Row>, f32) {
         let s = self.scale;
         let m = MARGIN * s;
         let limit = self.max_h - m - (CAL_H + WIDGET_GAP) * s;
         let mut y = m;
-        let mut cards = Vec::new();
+        let mut rows = Vec::new();
         if !self.notes.is_empty() {
             y += HEADER * s;
         }
-        for (i, n) in self.notes.iter().enumerate() {
-            let h = card_h(ctx, n, s);
-            if y + h > limit {
-                break;
+        'column: for g in self.groups() {
+            let first = g[0];
+            let open = g.len() > 1 && self.open.contains(&self.notes[first].app);
+            let behind = if open { 0 } else { (g.len() - 1).min(DEPTH) };
+            if open {
+                // A header with no card under it would say nothing.
+                if y + HEADER * s + card_h(ctx, &self.notes[first], s) > limit {
+                    break;
+                }
+                rows.push(Row::Header { i: first, y });
+                y += HEADER * s;
             }
-            cards.push((i, y, h));
-            y += h + GAP * s;
+            for &i in if open { &g[..] } else { &g[..1] } {
+                let h = card_h(ctx, &self.notes[i], s);
+                let below = behind as f32 * PEEK * s;
+                if y + h + below > limit {
+                    break 'column;
+                }
+                rows.push(Row::Card { i, y, h, behind });
+                y += h + below + GAP * s;
+            }
         }
-        if !cards.is_empty() {
+        if !rows.is_empty() {
             y += (WIDGET_GAP - GAP) * s;
         }
-        (cards, y)
+        (rows, y)
     }
 
     pub fn window_size(&self, ctx: &Ctx) -> (i32, i32) {
@@ -302,21 +351,59 @@ impl NotificationCenter {
         (MARGIN * s + WIDTH * s - w + self.dx(), MARGIN * s, w, 22.0 * s)
     }
 
+    /// "Show less" and "Clear" of an open group whose header starts at `y`.
+    fn header_buttons(&self, ctx: &Ctx, y: f32) -> [(f32, f32, f32, f32); 2] {
+        let s = self.scale;
+        let width = |t: &str| ctx.text.measure(t, 12.0 * s, Weight::Medium) + 20.0 * s;
+        let (less, clear) = (width(ctx.strings.show_less), width(ctx.strings.clear_all));
+        let right = (MARGIN + WIDTH) * s + self.dx();
+        [(right - clear - 6.0 * s - less, y, less, 22.0 * s), (right - clear, y, clear, 22.0 * s)]
+    }
+
+    /// Whether the pointer is on card `i`, which then shows its close button.
+    fn hovering(&self, i: usize) -> bool {
+        matches!(self.hover, Some(Hit::Card(k) | Hit::Close(k) | Hit::Stack(k) | Hit::CloseStack(k)) if k == i)
+    }
+
     fn hit(&self, ctx: &Ctx, x: f32, y: f32) -> Option<Hit> {
         if !self.notes.is_empty() && inside(self.clear_rect(ctx), x, y) {
             return Some(Hit::Clear);
         }
-        let cx = MARGIN * self.scale + self.dx();
-        let (cards, _) = self.layout(ctx);
-        for &(i, cy, h) in &cards {
-            if self.hover.is_some_and(|hv| matches!(hv, Hit::Card(k) | Hit::Close(k) if k == i)) && inside(close_rect(cx, cy, self.scale), x, y) {
-                return Some(Hit::Close(i));
-            }
-            if inside((cx, cy, WIDTH * self.scale, h), x, y) {
-                return Some(Hit::Card(i));
+        let s = self.scale;
+        let cx = MARGIN * s + self.dx();
+        for row in self.layout(ctx).0 {
+            match row {
+                Row::Header { i, y: hy } => {
+                    let [less, clear] = self.header_buttons(ctx, hy);
+                    if inside(less, x, y) {
+                        return Some(Hit::ShowLess(i));
+                    }
+                    if inside(clear, x, y) {
+                        return Some(Hit::ClearGroup(i));
+                    }
+                }
+                Row::Card { i, y: cy, h, behind } => {
+                    let stack = behind > 0;
+                    if self.hovering(i) && inside(close_rect(cx, cy, s), x, y) {
+                        return Some(if stack { Hit::CloseStack(i) } else { Hit::Close(i) });
+                    }
+                    if inside((cx, cy, WIDTH * s, h + behind as f32 * PEEK * s), x, y) {
+                        return Some(if stack { Hit::Stack(i) } else { Hit::Card(i) });
+                    }
+                }
             }
         }
         None
+    }
+
+    /// Removes every notification of note `i`'s app, telling the host of each.
+    fn dismiss_group(&mut self, i: usize) {
+        let Some(app) = self.notes.get(i).map(|n| n.app.clone()) else { return };
+        for n in self.notes.iter().filter(|n| n.app == app) {
+            self.events.push(NoteEvent::Dismiss(n.id));
+        }
+        self.notes.retain(|n| n.app != app);
+        self.open.retain(|a| *a != app);
     }
 
     pub fn mouse_move(&mut self, ctx: &Ctx, x: f32, y: f32) {
@@ -341,6 +428,13 @@ impl NotificationCenter {
                     self.events.push(NoteEvent::Dismiss(n.id));
                 }
             }
+            Hit::Stack(i) => self.open.extend(self.notes.get(i).map(|n| n.app.clone())),
+            Hit::ShowLess(i) => {
+                if let Some(n) = self.notes.get(i) {
+                    self.open.retain(|a| *a != n.app);
+                }
+            }
+            Hit::CloseStack(i) | Hit::ClearGroup(i) => self.dismiss_group(i),
             Hit::Clear => {
                 self.notes.clear();
                 self.events.push(NoteEvent::ClearAll);
@@ -365,30 +459,59 @@ impl NotificationCenter {
         self.reveal.update(dt);
     }
 
+    fn draw_pill(&self, pm: &mut Pixmap, ctx: &Ctx, r: (f32, f32, f32, f32), label: &str, pressed: bool) {
+        let s = self.scale;
+        let th = ctx.theme;
+        plate(pm, ctx, self.backdrop.as_ref(), r.0, r.1, r.2, r.3, r.3 / 2.0, s);
+        if pressed && let Some(p) = gfx::squircle(r.0, r.1, r.2, r.3, r.3 / 2.0) {
+            gfx::fill(pm, &p, th.separator());
+        }
+        let fs = 12.0 * s;
+        ctx.text.draw(pm, label, r.0 + 10.0 * s, r.1 + r.3 / 2.0 + ctx.text.cap_height(fs) / 2.0, fs, Weight::Medium, th.label(), None);
+    }
+
+    fn draw_header(&self, pm: &mut Pixmap, ctx: &Ctx, i: usize, y: f32) {
+        let s = self.scale;
+        let [less, clear] = self.header_buttons(ctx, y);
+        let x = MARGIN * s + self.dx() + 6.0 * s;
+        let fs = 15.0 * s;
+        let name = ctx.text.ellipsize(&self.notes[i].app, fs, Weight::Bold, less.0 - x - 8.0 * s);
+        let base = (y + 11.0 * s + ctx.text.cap_height(fs) / 2.0).round();
+        // White over a shadow: the name sits straight on the wallpaper.
+        ctx.text.draw(pm, &name, x, base + s.round(), fs, Weight::Bold, rgba(0, 0, 0, 0.45), None);
+        ctx.text.draw(pm, &name, x, base, fs, Weight::Bold, rgba(255, 255, 255, 1.0), None);
+        self.draw_pill(pm, ctx, less, ctx.strings.show_less, self.pressed == Some(Hit::ShowLess(i)));
+        self.draw_pill(pm, ctx, clear, ctx.strings.clear_all, self.pressed == Some(Hit::ClearGroup(i)));
+    }
+
     pub fn draw(&self, pm: &mut Pixmap, ctx: &Ctx) {
         pm.fill(tiny_skia::Color::TRANSPARENT);
         let s = self.scale;
-        let th = ctx.theme;
         let x = MARGIN * s + self.dx();
-        let (cards, cal_y) = self.layout(ctx);
+        let (rows, cal_y) = self.layout(ctx);
         // Keep the gaps between cards clickable so the panel does not flicker
         // between the pointer's targets.
         gfx::put_rect(pm, x, MARGIN * s, WIDTH * s, cal_y - MARGIN * s, [0, 0, 0, 1]);
         if !self.notes.is_empty() {
-            let r = self.clear_rect(ctx);
-            plate(pm, ctx, self.backdrop.as_ref(), r.0, r.1, r.2, r.3, r.3 / 2.0, s);
-            if self.pressed == Some(Hit::Clear)
-                && let Some(p) = gfx::squircle(r.0, r.1, r.2, r.3, r.3 / 2.0)
-            {
-                gfx::fill(pm, &p, th.separator());
-            }
-            let fs = 12.0 * s;
-            ctx.text.draw(pm, ctx.strings.clear_all, r.0 + 10.0 * s, r.1 + r.3 / 2.0 + ctx.text.cap_height(fs) / 2.0, fs, Weight::Medium, th.label(), None);
+            self.draw_pill(pm, ctx, self.clear_rect(ctx), ctx.strings.clear_all, self.pressed == Some(Hit::Clear));
         }
-        for &(i, cy, _) in &cards {
-            let hovered = matches!(self.hover, Some(Hit::Card(k) | Hit::Close(k)) if k == i);
-            let pressed = self.pressed == Some(Hit::Card(i));
-            draw_card(pm, ctx, self.backdrop.as_ref(), &self.notes[i], x, cy, s, hovered, pressed);
+        for row in rows {
+            match row {
+                Row::Header { i, y } => self.draw_header(pm, ctx, i, y),
+                Row::Card { i, y, h, behind } => {
+                    // Deepest first; the glass in front covers all but the edge.
+                    for k in (1..=behind).rev() {
+                        let (inset, drop) = (k as f32 * PEEK_INSET * s, k as f32 * PEEK * s);
+                        let (bx, by, bw, r) = (x + inset, y + drop, WIDTH * s - 2.0 * inset, CARD_R * s);
+                        plate(pm, ctx, self.backdrop.as_ref(), bx, by, bw, h, r, s);
+                        if let Some(p) = gfx::squircle(bx, by, bw, h, r) {
+                            gfx::fill(pm, &p, rgba(0, 0, 0, 0.06 * k as f32));
+                        }
+                    }
+                    let pressed = matches!(self.pressed, Some(Hit::Card(k) | Hit::Stack(k)) if k == i);
+                    draw_card(pm, ctx, self.backdrop.as_ref(), &self.notes[i], x, y, s, self.hovering(i), pressed);
+                }
+            }
         }
         // Under the date in the menu bar: the right end of the column. macOS
         // fills widget rows from the left, but a lone small widget there sat
@@ -485,6 +608,66 @@ impl Banner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn center() -> (Ctx, NotificationCenter) {
+        let ctx = Ctx::new(crate::text::Text::bundled(), crate::theme::Theme { dark: true }, &crate::strings::Strings::EN);
+        let note = |id, app: &str| NoteView { id, app: app.into(), title: "t".into(), body: "b".into(), time: "now".into(), icon: None, image: None };
+        let notes = vec![note(1, "Chat"), note(2, "Mail"), note(3, "Chat"), note(4, "Chat"), note(5, "Chat")];
+        let nc = NotificationCenter::new(notes, Today { year: 2026, month: 10, day: 21, weekday: 6 }, 2.0, 4000.0);
+        (ctx, nc)
+    }
+
+    fn click(nc: &mut NotificationCenter, ctx: &Ctx, x: f32, y: f32) {
+        nc.mouse_move(ctx, x, y);
+        nc.mouse_down(ctx, x, y);
+        nc.mouse_up(ctx, x, y);
+    }
+
+    fn shown(nc: &NotificationCenter, ctx: &Ctx) -> Vec<(i64, usize)> {
+        nc.layout(ctx).0.iter().filter_map(|r| if let Row::Card { i, behind, .. } = *r { Some((nc.notes[i].id, behind)) } else { None }).collect()
+    }
+
+    /// Settled, so the column is not sliding.
+    fn settled() -> (Ctx, NotificationCenter) {
+        let (ctx, mut nc) = center();
+        for _ in 0..240 {
+            nc.update(1.0 / 60.0);
+        }
+        (ctx, nc)
+    }
+
+    fn top_card(nc: &NotificationCenter, ctx: &Ctx) -> (f32, f32) {
+        let y = nc.layout(ctx).0.iter().find_map(|r| if let Row::Card { y, .. } = *r { Some(y) } else { None }).unwrap();
+        ((MARGIN + 100.0) * 2.0, y + 40.0)
+    }
+
+    #[test]
+    fn an_app_stacks_and_a_click_opens_it() {
+        let (ctx, mut nc) = settled();
+        assert_eq!(shown(&nc, &ctx), [(1, 2), (2, 0)]);
+        let closed = nc.window_size(&ctx).1;
+        let (x, y) = top_card(&nc, &ctx);
+        click(&mut nc, &ctx, x, y);
+        assert!(nc.events.is_empty());
+        assert_eq!(shown(&nc, &ctx), [(1, 0), (3, 0), (4, 0), (5, 0), (2, 0)]);
+        assert!(nc.window_size(&ctx).1 > closed);
+        let Row::Header { y: hy, .. } = nc.layout(&ctx).0[0] else { panic!("no header") };
+        let [less, _] = nc.header_buttons(&ctx, hy);
+        click(&mut nc, &ctx, less.0 + 4.0, less.1 + 4.0);
+        assert_eq!(shown(&nc, &ctx), [(1, 2), (2, 0)]);
+    }
+
+    #[test]
+    fn clearing_a_group_dismisses_each_of_its_notes() {
+        let (ctx, mut nc) = settled();
+        let (x, y) = top_card(&nc, &ctx);
+        click(&mut nc, &ctx, x, y);
+        let Row::Header { y: hy, .. } = nc.layout(&ctx).0[0] else { panic!("no header") };
+        let [_, clear] = nc.header_buttons(&ctx, hy);
+        click(&mut nc, &ctx, clear.0 + 4.0, clear.1 + 4.0);
+        assert_eq!(nc.events, [1, 3, 4, 5].map(NoteEvent::Dismiss));
+        assert_eq!(shown(&nc, &ctx), [(2, 0)]);
+    }
 
     #[test]
     fn month_lengths() {

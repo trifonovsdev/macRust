@@ -47,6 +47,8 @@ pub(super) struct Extras {
     /// Newest first.
     toasts: Vec<Toast>,
     hidden: HashSet<i64>,
+    /// Windows' own Do Not Disturb, as far as it can be read.
+    windows_focus: bool,
     cc: Option<ControlCenter>,
     pub(super) cc_s: Surface,
     nc: Option<NotificationCenter>,
@@ -86,6 +88,7 @@ impl Extras {
             watcher: Watcher::start(notify, WM_APP_NOTES),
             toasts: Vec::new(),
             hidden: HashSet::new(),
+            windows_focus: false,
             cc: None,
             cc_s: Surface::new(WS_EX_NOACTIVATE, "macRust Control Center"),
             nc: None,
@@ -569,6 +572,8 @@ impl App {
             volume: snap.volume,
             muted: snap.muted,
             brightness: snap.brightness,
+            focus: self.focus_on(),
+            focus_windows: self.settings.follow_windows_focus && self.x.windows_focus,
             playing: snap.now_playing.map(|p| NowPlayingView {
                 title: if p.title.is_empty() { p.app.clone() } else { p.title },
                 artist: p.artist,
@@ -615,6 +620,7 @@ impl App {
             return;
         }
         self.close_menu(false);
+        self.x.media.send(Command::ControlOpen(true));
         self.x.media.send(Command::Refresh);
         let st = self.control_state();
         let mut cc = ControlCenter::new(st, self.screen.scale);
@@ -661,6 +667,12 @@ impl App {
                     self.rebuild_dock();
                     self.x.cc_s.dirty = true;
                 }
+                ControlEvent::Focus(on) => {
+                    self.settings.focus = on;
+                    super::super::config::set_value("focus", if on { "true" } else { "false" });
+                    super::super::settings_win::notify();
+                    self.focus_changed();
+                }
                 ControlEvent::Screenshot => {
                     self.close_panels(true);
                     system::open("ms-screenclip:");
@@ -679,6 +691,7 @@ impl App {
                         "wifi" => "ms-settings:network-wifi",
                         "bluetooth" => "ms-settings:bluetooth",
                         "display" => "ms-settings:display",
+                        "notifications" => "ms-settings:notifications",
                         "" => "ms-settings:",
                         _ => "ms-settings:sound",
                     });
@@ -720,14 +733,44 @@ impl App {
         self.x.toasts.iter().filter(|t| !self.x.hidden.contains(&t.id)).cloned().collect()
     }
 
+    /// Do Not Disturb: ours, or Windows' when it is followed.
+    pub(super) fn focus_on(&self) -> bool {
+        self.settings.focus || (self.settings.follow_windows_focus && self.x.windows_focus)
+    }
+
+    /// Brings the bar, the open Control Center and the banners in line.
+    pub(super) fn focus_changed(&mut self) {
+        if self.focus_on() {
+            self.x.queue.clear();
+            if let Some(b) = &mut self.x.banner {
+                b.close();
+                self.x.banner_s.dirty = true;
+                self.stop_banner_timer();
+            }
+        }
+        if self.x.cc.is_some() {
+            let st = self.control_state();
+            if let Some(cc) = &mut self.x.cc {
+                cc.set_state(st);
+            }
+            self.x.cc_s.dirty = true;
+        }
+        self.refresh_status();
+        self.bar_s.dirty = true;
+    }
+
     pub(super) fn on_notes(&mut self) {
         let mut changed = false;
         while let Ok(u) = self.x.watcher.rx.try_recv() {
-            changed = true;
+            changed |= !matches!(u, Update::Focus(_));
             match u {
+                Update::Focus(on) => {
+                    self.x.windows_focus = on;
+                    self.focus_changed();
+                }
                 Update::Initial(v) => self.x.toasts = v,
                 Update::New(v) => {
-                    let quiet = system::banners_unwelcome();
+                    let quiet = system::banners_unwelcome() || self.focus_on();
                     for t in v {
                         if self.settings.banners && !quiet && !self.fullscreen && self.x.nc.is_none() && self.x.queue.len() < 3 {
                             self.x.queue.push_back(t.clone());
@@ -931,6 +974,7 @@ impl App {
         for a in apps {
             let _ = writeln!(info, "{}", super::report::file_name(a));
         }
+        let _ = writeln!(info, "\n[focus] ours {} windows {} follow {}", self.settings.focus, self.x.windows_focus, self.settings.follow_windows_focus);
         let _ = writeln!(info, "\n[privacy] microphone {} camera {}", self.x.privacy.0, self.x.privacy.1);
         let _ = writeln!(info, "[panels] control open {} notifications open {} banner {}", self.x.cc.is_some(), self.x.nc.is_some(), self.x.banner.is_some());
     }
@@ -1021,6 +1065,9 @@ impl App {
         let was_open = self.x.cc.is_some() || self.x.nc.is_some() || self.x.wifi.is_some();
         if self.x.wifi.is_some() {
             self.x.wifi_list.send(WifiCmd::Active(false));
+        }
+        if self.x.cc.is_some() {
+            self.x.media.send(Command::ControlOpen(false));
         }
         if was_open {
             trace(format!("panels close (animated {animated})"));
@@ -1199,6 +1246,13 @@ impl App {
         }
     }
 
+    pub(super) fn extras_redraw(&mut self) {
+        self.x.cc_s.dirty = true;
+        self.x.nc_s.dirty = true;
+        self.x.banner_s.dirty = true;
+        self.x.wifi_s.dirty = true;
+    }
+
     pub(super) fn extras_render(&mut self) {
         let bar_h = self.bar.height_px();
         if self.x.cc_s.dirty
@@ -1209,6 +1263,25 @@ impl App {
             cc.draw(&mut self.x.cc_s.pm, &self.ctx);
             clear_rows(&mut self.x.cc_s.pm, bar_h - r.y);
             self.x.cc_s.present();
+        }
+        if self.x.nc_s.dirty
+            && let Some(nc) = &self.x.nc
+        {
+            let r = self.column_rect(nc.window_size(&self.ctx));
+            let resized = (r.w, r.h) != (self.x.nc_s.rect.w, self.x.nc_s.rect.h);
+            let open = !nc.closing();
+            if resized {
+                // A group opened or closed: the glass needs what is behind the
+                // new size, and clicks on it must not count as outside.
+                if let Some(behind) = system::capture(r)
+                    && let Some(nc) = &mut self.x.nc
+                {
+                    nc.set_backdrop(&behind);
+                }
+                if open {
+                    self.arm_outside_click(r);
+                }
+            }
         }
         if self.x.nc_s.dirty
             && let Some(nc) = &self.x.nc

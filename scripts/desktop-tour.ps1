@@ -259,6 +259,25 @@ try {
   Click ([int]($W / 2 - 243)) ([int]($H / 2 - 110)) -Right; Shot 'apps-menu' 1000
   Keys @($ESC); Start-Sleep -Milliseconds 500; Keys @($ESC); Shot 'apps-closed' 1000
 
+  # File names in scripts the bundled font lacks (the files are spelled by
+  # code point: this script is plain ASCII).
+  $intl = Join-Path $env:USERPROFILE 'Documents\Names'
+  New-Item -ItemType Directory -Force -Path $intl | Out-Null
+  foreach ($cp in @(@(0x4E2D, 0x6587), @(0x65E5, 0x672C, 0x8A9E, 0x3072, 0x3089), @(0xD55C, 0xAD6D, 0xC5B4), @(0x0E44, 0x0E17, 0x0E22))) {
+    'x' | Set-Content (Join-Path $intl ((-join ($cp | ForEach-Object { [char]$_ })) + '.txt'))
+  }
+  Start-Process $Exe -ArgumentList '--files', "`"$intl`""; Start-Sleep 5; Shot 'finder-scripts' 2000
+  Keys @($CTRL, 0x57); Start-Sleep 1
+
+  # Do Not Disturb, switched in the settings file and announced by Settings:
+  # the moon in the bar, then the tile in Control Center.
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 3
+  1..5 | ForEach-Object { Keys @($DOWN) }
+  Keys @($TAB); Keys @($TAB); Keys @(0x20); Shot 'focus-settings' 2000
+  Keys @($CTRL, 0x57); Start-Sleep 1
+  Shot 'focus-moon'
+  (Get-Content (Join-Path $data 'settings.txt')) -replace '^focus = .*', 'focus = false' | Set-Content (Join-Path $data 'settings.txt')
+
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
