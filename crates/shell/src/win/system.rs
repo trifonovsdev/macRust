@@ -410,8 +410,7 @@ fn enable_shutdown_privilege() {
 }
 
 /// A presentation or an exclusive fullscreen game: Windows holds its own
-/// toasts back then, and so do we. Not Do Not Disturb: the README tells people
-/// to turn that on to see only our banners.
+/// toasts back then, and so do we. Do Not Disturb is `App::focus_on`.
 pub fn banners_unwelcome() -> bool {
     use windows::Win32::UI::Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_PRESENTATION_MODE || s == QUNS_RUNNING_D3D_FULL_SCREEN)

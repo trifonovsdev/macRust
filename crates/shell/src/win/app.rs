@@ -1037,7 +1037,7 @@ impl App {
         self.refresh_status();
     }
 
-    fn refresh_status(&mut self) {
+    pub(super) fn refresh_status(&mut self) {
         let (wd, day, mon, h, m, _) = system::local_time();
         let lang_window = self.fg.unwrap_or_else(|| unsafe { GetForegroundWindow() });
         self.net_tick += 1;
@@ -1053,6 +1053,7 @@ impl App {
             clock: self.ctx.strings.clock(wd, day, mon, h, m),
             mic: self.x.privacy.0,
             camera: self.x.privacy.1,
+            focus: self.focus_on(),
         };
         if self.bar.set_status(st, &self.ctx) {
             self.bar_s.dirty = true;
@@ -2189,7 +2190,7 @@ impl App {
                 self.mini_desktop_shown();
                 hotcorners::show_desktop();
             }
-            BarItem::Control | BarItem::Privacy => self.toggle_control(),
+            BarItem::Control | BarItem::Privacy | BarItem::Focus => self.toggle_control(),
             BarItem::Tray(id) => self.tray_click(id, false),
             _ => {}
         }

@@ -203,6 +203,7 @@ fn desktop(sc: &Scene, out: &str, name: &str, with_menu: bool, with_spot: bool, 
             clock: Strings::RU.clock(5, 21, 10, 14, 32),
             mic: true,
             camera: false,
+            focus: false,
         },
         &sc.ctx,
     );
@@ -353,6 +354,7 @@ fn panels(sc: &Scene, out: &str, name: &str) {
             clock: Strings::RU.clock(5, 21, 10, 14, 32),
             mic: false,
             camera: true,
+            focus: true,
         },
         &sc.ctx,
     );
@@ -369,6 +371,8 @@ fn panels(sc: &Scene, out: &str, name: &str) {
         volume: Some(0.62),
         muted: false,
         brightness: Some(0.8),
+        focus: true,
+        focus_windows: false,
         playing: Some(NowPlayingView {
             title: "Midnight City".into(),
             artist: "M83".into(),
@@ -675,6 +679,7 @@ fn bar_with(sc: &Scene, lang: &str, mic: bool, open: Option<BarItem>, tray_px: u
             clock: sc.ctx.strings.clock(6, 21, 10, 14, 36),
             mic,
             camera: false,
+            focus: mic,
         },
         &sc.ctx,
     );
@@ -1307,4 +1312,8 @@ fn control_scenes(out: &str) {
     let owner = ControlState { wifi: Some((false, None)), bluetooth: Some(true), volume: Some(1.0), brightness: None, dark: true, ..Default::default() };
     cc_scene(out, "black-ru", "black", 2.0, &Strings::RU, owner.clone());
     cc_scene(out, "black-ru-1x", "black", 1.0, &Strings::RU, owner);
+    // Do Not Disturb on: ours, and Windows' own.
+    let quiet = ControlState { focus: true, ..base.clone() };
+    cc_scene(out, "focus-ru-1x", "blue", 1.0, &Strings::RU, ControlState { dark: false, ..quiet.clone() });
+    cc_scene(out, "focus-en", "bb", 2.0, &Strings::EN, ControlState { focus_windows: true, ..quiet });
 }
