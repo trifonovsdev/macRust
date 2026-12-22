@@ -13,6 +13,7 @@ pub mod undo;
 pub mod field;
 pub mod format;
 pub mod layout;
+pub mod menu;
 pub mod model;
 pub mod strings;
 pub mod view;

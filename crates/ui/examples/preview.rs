@@ -762,6 +762,29 @@ fn tahoe_bar(sc: &Scene, out: &str, name: &str, open: Option<BarItem>) {
     crop(&screen, sc.w as i32 - w as i32, 0, w, br.h as u32).save_png(format!("{out}/{name}.png")).unwrap();
 }
 
+/// The Show Desktop strip: at rest, under the pointer, pressed.
+fn desktop_strip(sc: &Scene, out: &str, name: &str) {
+    let mut sheet = Pixmap::new((220.0 * sc.scale) as u32, 0x20 * 3 * sc.scale as u32).unwrap();
+    for state in 0..3 {
+        let mut bar = bar_with(sc, "RU", false, None, 16);
+        bar.set_desktop_button(true, &sc.ctx);
+        if state > 0 {
+            bar.mouse_move(sc.w - 1.0, 0.0);
+        }
+        if state > 1 {
+            bar.mouse_down(sc.w - 1.0, 0.0);
+        }
+        let br = bar.window_rect();
+        let mut screen = crop(&sc.wall, 0, 0, br.w as u32, br.h as u32);
+        let mut bpm = pixmap_for(br);
+        bar.draw(&mut bpm, &sc.ctx);
+        blit(&mut screen, &bpm, br);
+        let end = crop(&screen, br.w - sheet.width() as i32, 0, sheet.width(), br.h as u32);
+        blit(&mut sheet, &end, WinRect { x: 0, y: state * (32.0 * sc.scale) as i32, w: end.width() as i32, h: br.h });
+    }
+    sheet.save_png(format!("{out}/{name}.png")).unwrap();
+}
+
 /// Notification Center hanging under the clock, as the shell places it.
 fn tahoe_nc(sc: &Scene, out: &str, name: &str, with_notes: bool) {
     tahoe_nc_on(sc, out, name, with_notes, Today { year: 2026, month: 10, day: 21, weekday: 6 });
@@ -795,9 +818,11 @@ fn tahoe_nc_on(sc: &Scene, out: &str, name: &str, with_notes: bool, today: Today
 fn tahoe_set(out: &str) {
     let pink2 = scene_on(stripes(3840, 2160), 2.0, true, &Strings::EN);
     tahoe_menu(&pink2, out, "tahoe-menu-dark-2x");
+    desktop_strip(&pink2, out, "desktop-strip-dark-2x");
     let ru2 = scene_on(stripes(3840, 2160), 2.0, true, &Strings::RU);
     tahoe_menu(&ru2, out, "tahoe-menu-dark-ru-2x");
     let light2 = scene_on(wallpaper::procedural(3840, 2160, false), 2.0, false, &Strings::EN);
+    desktop_strip(&light2, out, "desktop-strip-light-2x");
     tahoe_menu(&light2, out, "tahoe-menu-light-2x");
     let mut black = Pixmap::new(1920, 1080).unwrap();
     black.fill(Color::from_rgba8(0, 0, 0, 255));

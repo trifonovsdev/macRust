@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use macrust_ui::appmenu::{self, Command, Item, Kind, Place, Title};
 use macrust_ui::menu::{MenuEntry, MenuEvent, PopupMenu, SUB_OVERLAP};
 use macrust_ui::menubar::BarItem;
+use macrust_ui::symbols::Symbol;
 use macrust_ui::{Key, WinRect};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Profile};
@@ -250,17 +251,19 @@ impl App {
 
     pub(super) fn tile_menu(&self, on: bool) -> MenuEntry {
         let s = self.ctx.strings;
-        let row = |label: &str, i: u32| MenuEntry::item(label, T_TILE_BASE + i);
+        let row = |label: &str, i: u32, symbol| MenuEntry::item(label, T_TILE_BASE + i).icon(symbol);
         MenuEntry::item(s.move_resize, 0).enabled(on).submenu(vec![
-            row(s.tile_left, 0).shortcut("Win+←"),
-            row(s.tile_right, 1).shortcut("Win+→"),
-            row(s.tile_top, 2),
-            row(s.tile_bottom, 3),
+            MenuEntry::header(s.halves),
+            row(s.tile_left, 0, Symbol::TileLeft).shortcut("Win+←"),
+            row(s.tile_right, 1, Symbol::TileRight).shortcut("Win+→"),
+            row(s.tile_top, 2, Symbol::TileTop),
+            row(s.tile_bottom, 3, Symbol::TileBottom),
             MenuEntry::sep(),
-            row(s.tile_top_left, 4),
-            row(s.tile_top_right, 5),
-            row(s.tile_bottom_left, 6),
-            row(s.tile_bottom_right, 7),
+            MenuEntry::header(s.quarters),
+            row(s.tile_top_left, 4, Symbol::TileTopLeft),
+            row(s.tile_top_right, 5, Symbol::TileTopRight),
+            row(s.tile_bottom_left, 6, Symbol::TileBottomLeft),
+            row(s.tile_bottom_right, 7, Symbol::TileBottomRight),
         ])
     }
 

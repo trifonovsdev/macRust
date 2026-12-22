@@ -451,6 +451,13 @@ impl Browser {
         }
     }
 
+    /// Quick Look chosen in the context menu.
+    pub fn show_quick_look(&mut self) {
+        if self.preview_entry().is_some() {
+            self.set_quick_look(true);
+        }
+    }
+
     /// Whether the open context menu belongs to an item of this folder.
     pub fn menu_on_item(&self) -> bool {
         self.menu_target.is_some()

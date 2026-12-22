@@ -10,6 +10,9 @@ authors.workspace = true
 [dependencies]
 macrust-ui = { path = "../ui" }
 
+# Already in the tree through tiny-skia's PNG code; writes the archives of "Compress".
+flate2 = "1.1.11"
+
 [build-dependencies]
 embed-resource = "3.0.6"
 

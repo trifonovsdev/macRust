@@ -14,6 +14,7 @@ use macrust_ui::scale::{Path as ScalePath, Rect as ScaleRect};
 use macrust_ui::gfx::Image;
 use macrust_ui::appmenu;
 use macrust_ui::menu::{MenuEntry, PopupMenu};
+use macrust_ui::symbols::Symbol;
 use macrust_ui::menubar::{BarEvent, BarItem, MenuBar, Status};
 use macrust_ui::search::{self, Index, Kind};
 use macrust_ui::spotlight::{Glyph, Row, SpotEvent, Spotlight};
@@ -682,6 +683,7 @@ impl App {
         self.corners_sync();
         let (w, h, s) = (self.screen.w as f32, self.screen.h as f32, self.screen.scale);
         self.bar.set_screen(w, s, &self.ctx);
+        self.bar.set_desktop_button(self.settings.desktop_button, &self.ctx);
         self.dock.set_screen(w, h, s);
         self.spot.set_screen(w, h, s);
         BAR_H.store(self.bar.height_px(), Ordering::Relaxed);
@@ -1607,19 +1609,19 @@ impl App {
         let has_fg = self.fg.is_some();
         match item {
             BarItem::Logo => vec![
-                MenuEntry::item(s.about, T_ABOUT),
+                MenuEntry::item(s.about, T_ABOUT).icon(Symbol::Computer),
                 MenuEntry::sep(),
-                MenuEntry::item(s.settings, T_SETTINGS),
-                MenuEntry::item(s.store, T_STORE),
+                MenuEntry::item(s.settings, T_SETTINGS).icon(Symbol::Gear),
+                MenuEntry::item(s.store, T_STORE).icon(Symbol::Bag),
                 MenuEntry::sep(),
-                MenuEntry::item(s.force_quit, T_FORCE_QUIT).shortcut("Ctrl+Shift+Esc"),
+                MenuEntry::item(s.force_quit, T_FORCE_QUIT).icon(Symbol::XCircle).shortcut("Ctrl+Shift+Esc"),
                 MenuEntry::sep(),
-                MenuEntry::item(s.sleep, T_SLEEP),
-                MenuEntry::item(s.restart, T_RESTART),
-                MenuEntry::item(s.shut_down, T_SHUTDOWN),
+                MenuEntry::item(s.sleep, T_SLEEP).icon(Symbol::Sleep),
+                MenuEntry::item(s.restart, T_RESTART).icon(Symbol::Restart),
+                MenuEntry::item(s.shut_down, T_SHUTDOWN).icon(Symbol::Power),
                 MenuEntry::sep(),
-                MenuEntry::item(s.lock, T_LOCK).shortcut("Win+L"),
-                MenuEntry::item(s.log_out, T_LOGOUT),
+                MenuEntry::item(s.lock, T_LOCK).icon(Symbol::Lock).shortcut("Win+L"),
+                MenuEntry::item(s.log_out, T_LOGOUT).icon(Symbol::Person),
                 MenuEntry::sep(),
                 self.check_updates_entry(),
                 self.install_update_entry(),
@@ -1636,7 +1638,7 @@ impl App {
             ],
             _ => {
                 let mut e = vec![
-                    MenuEntry::item(s.minimize, T_MINIMIZE).enabled(has_fg).shortcut("Win+↓"),
+                    MenuEntry::item(s.minimize, T_MINIMIZE).icon(Symbol::Minimize).enabled(has_fg).shortcut("Win+↓"),
                     MenuEntry::item(s.zoom, T_ZOOM).enabled(has_fg),
                     MenuEntry::item(s.center, T_CENTER).enabled(has_fg),
                     MenuEntry::sep(),
@@ -2122,6 +2124,10 @@ impl App {
             BarItem::Battery => system::open("ms-settings:batterysaver"),
             BarItem::Wifi => self.toggle_wifi(),
             BarItem::Clock => self.toggle_notes(),
+            BarItem::Desktop => {
+                self.mission_abort();
+                hotcorners::show_desktop();
+            }
             BarItem::Control | BarItem::Privacy => self.toggle_control(),
             BarItem::Tray(id) => self.tray_click(id, false),
             _ => {}

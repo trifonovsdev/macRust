@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -16,13 +16,13 @@ use macrust_ui::files::model;
 use macrust_ui::files::undo::{self, Refusal, Stamp, Step, Undo, duplicate_name};
 use macrust_ui::files::{Place, Section};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetDriveTypeW, GetLongPathNameW};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, GetDriveTypeW, GetLongPathNameW, MOVE_FILE_FLAGS, MoveFileExW, SetFileAttributesW};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, IPersistFile,
     TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, ReleaseStgMedium};
@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SH
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_SFObject, BHID_SFUIObject, CFSTR_PREFERREDDROPEFFECT, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL,
-    CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DROPFILES,
+    CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, DesktopWallpaper, IDesktopWallpaper, IProgressDialog, IShellLinkW, PROGDLG_AUTOTIME, PROGDLG_NOMINIMIZE, ShellLink, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DROPFILES,
     DragQueryFileW, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING,
     FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
     FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos, FileOperation, GCS_VERBW, HDROP, IContextMenu, IContextMenu2,
@@ -39,15 +39,14 @@ use windows::Win32::UI::Shell::{
     SIGDN, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, AppendMenuW, PostMessageW,
+    CreatePopupMenu, DestroyMenu, PostMessageW,
     SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW,
-    SetForegroundWindow,
 };
-use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, w};
+use windows::core::{GUID, HSTRING, Interface, PCSTR, PCWSTR, PSTR, w};
 
 use super::super::util::{from_wide, hwnd_from_isize, hwnd_to_isize, wide};
 use super::{APP_NAME, trace};
-use crate::files_logic;
+use crate::{files_logic, zip_logic};
 
 fn display(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
     unsafe {
@@ -68,7 +67,7 @@ pub fn item(path: &str) -> Option<IShellItem> {
 }
 
 /// Why a file operation could not be done.
-enum Problem {
+pub(super) enum Problem {
     Shell(windows::core::Error),
     /// The path resolves to some other file (a trailing dot or space).
     Ambiguous,
@@ -96,7 +95,7 @@ fn require(path: &str) -> Result<IShellItem, Problem> {
 }
 
 /// One shell item array for several paths, and how many of them are gone.
-fn item_array(paths: &[String]) -> Result<(IShellItemArray, usize), Problem> {
+pub(super) fn item_array(paths: &[String]) -> Result<(IShellItemArray, usize), Problem> {
     let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
     let mut missing = 0;
     let mut bad = None;
@@ -254,8 +253,18 @@ fn post_done(done: Done) {
     }
 }
 
+/// Counts work that runs on another thread for `hwnd`, so the process
+/// outlives its last window. Ends with `external_done` on that thread.
+pub fn external_begin(hwnd: HWND) {
+    RUNNING.with(|r| *r.borrow_mut().entry(hwnd_to_isize(hwnd)).or_default() += 1);
+}
+
+pub(super) fn external_done(owner: isize) -> Finish {
+    Finish(Some(Done { owner, ok: true, undo: Vec::new() }))
+}
+
 /// Reports even when the operation thread panics, so the count cannot stick.
-struct Finish(Option<Done>);
+pub(super) struct Finish(Option<Done>);
 
 impl Drop for Finish {
     fn drop(&mut self) {
@@ -651,6 +660,10 @@ fn empty_clipboard_if(seq: u32) {
 }
 
 /// Files on the clipboard, whether they were cut, and the sequence number.
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
+}
+
 pub fn clipboard_files(hwnd: HWND) -> Option<(Vec<String>, bool, u32)> {
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
@@ -715,50 +728,20 @@ pub fn menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     })
 }
 
-/// One of our own items in the folder background menu.
-pub enum Extra {
-    Item { id: u32, label: String, checked: bool },
-    Sub { label: String, items: Vec<Extra> },
-    Separator,
-}
-
 pub enum Pick {
     Nothing,
     Rename,
     /// Ours to run: the folder watchers must let go of the volume first.
     Eject,
-    Ours(u32),
     /// The shell ran the command.
     Shell,
 }
 
-const FIRST_SHELL: u32 = 0x1000;
+pub(super) const FIRST_SHELL: u32 = 0x1000;
 /// Not in the windows crate: the Unicode fields of CMINVOKECOMMANDINFOEX are valid.
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
-fn append(menu: HMENU, items: &[Extra]) {
-    unsafe {
-        for e in items {
-            match e {
-                Extra::Item { id, label, checked } => {
-                    let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-                    let _ = AppendMenuW(menu, flags, *id as usize, &HSTRING::from(label.as_str()));
-                }
-                Extra::Sub { label, items } => {
-                    if let Ok(sub) = CreatePopupMenu() {
-                        append(sub, items);
-                        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label.as_str()));
-                    }
-                }
-                Extra::Separator => {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-            }
-        }
-    }
-}
-
-fn shell_menu(hwnd: HWND, folder: &str, paths: &[String]) -> Result<IContextMenu, Problem> {
+pub(super) fn shell_menu(hwnd: HWND, folder: &str, paths: &[String]) -> Result<IContextMenu, Problem> {
     unsafe {
         if paths.is_empty() {
             let it = require(folder)?;
@@ -771,7 +754,7 @@ fn shell_menu(hwnd: HWND, folder: &str, paths: &[String]) -> Result<IContextMenu
     }
 }
 
-fn verb(cm: &IContextMenu, id: u32) -> Option<String> {
+pub(super) fn verb(cm: &IContextMenu, id: u32) -> Option<String> {
     let mut buf = [0u16; 128];
     unsafe {
         cm.GetCommandString(id as usize, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32).ok()?;
@@ -783,7 +766,7 @@ fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> boo
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
-fn invoke(cm: &IContextMenu, hwnd: HWND, id: u32, dir: &str, pt: POINT) -> windows::core::Result<()> {
+pub(super) fn invoke(cm: &IContextMenu, hwnd: HWND, id: u32, dir: &str, pt: POINT) -> windows::core::Result<()> {
     let dirw = wide(dir);
     let mut mask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
     if key_down(VK_CONTROL) {
@@ -807,9 +790,10 @@ fn invoke(cm: &IContextMenu, hwnd: HWND, id: u32, dir: &str, pt: POINT) -> windo
     unsafe { cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }
 }
 
-/// Shows the shell's context menu for `paths` in `folder` (none: the folder
-/// background, with `extras` on top) at screen point `pt`.
-pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[String], extras: &[Extra], pt: POINT, can_rename: bool) -> Pick {
+/// Shows Windows' own context menu for `paths` in `folder` (none: the folder
+/// background) at screen point `pt`: the way out for commands that programs
+/// draw themselves and ours cannot show.
+pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[String], pt: POINT, can_rename: bool) -> Pick {
     let cm = match shell_menu(hwnd, folder, paths) {
         Ok(cm) => Some(cm),
         Err(e) => {
@@ -822,14 +806,12 @@ pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[
         }
     };
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return Pick::Nothing };
-    append(menu, extras);
-    let at = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(menu)) }.max(0) as u32;
     if let Some(cm) = &cm {
         let mut flags = if can_rename { CMF_NORMAL | CMF_CANRENAME } else { CMF_NORMAL };
         if key_down(VK_SHIFT) {
             flags |= CMF_EXTENDEDVERBS;
         }
-        let hr = unsafe { cm.QueryContextMenu(menu, at, FIRST_SHELL, 0x7FFF, flags) };
+        let hr = unsafe { cm.QueryContextMenu(menu, 0, FIRST_SHELL, 0x7FFF, flags) };
         if hr.is_err() {
             trace(format!("context menu: query failed 0x{:08x}", hr.0));
         }
@@ -840,7 +822,6 @@ pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[
     ACTIVE.with(|a| *a.borrow_mut() = None);
     let pick = match (&cm, cmd) {
         (_, 0) => Pick::Nothing,
-        (_, c) if c < FIRST_SHELL => Pick::Ours(c),
         (Some(cm), c) => {
             let id = c - FIRST_SHELL;
             let v = verb(cm, id).unwrap_or_default();
@@ -864,7 +845,6 @@ pub fn context_menu(hwnd: HWND, s: &'static FileStrings, folder: &str, paths: &[
             Pick::Nothing => "dismissed",
             Pick::Rename => "rename",
             Pick::Eject => "eject",
-            Pick::Ours(_) => "own command",
             Pick::Shell => "shell command",
         },
         t.elapsed().as_millis()
@@ -987,27 +967,256 @@ pub fn temp_dirs() -> Vec<String> {
 /// The menu after a right-button drag: Some(true) moves, Some(false) copies,
 /// None does nothing. Pumps messages, so call with nothing borrowed.
 pub fn drop_menu(hwnd: HWND, s: &'static FileStrings, pt: POINT, copy: bool, mv: bool) -> Option<bool> {
+    use macrust_ui::menu::MenuEntry;
+    use macrust_ui::symbols::Symbol;
     const COPY: u32 = 1;
     const MOVE: u32 = 2;
+    let mut rows = Vec::new();
+    if copy {
+        rows.push(MenuEntry::item(s.copy_here, COPY).icon(Symbol::Copy));
+    }
+    if mv {
+        rows.push(MenuEntry::item(s.move_here, MOVE).icon(Symbol::Folder));
+    }
+    rows.extend([MenuEntry::sep(), MenuEntry::item(s.cancel, 3)]);
+    match super::popup::track(hwnd, rows, pt, super::window::scale_of(hwnd), &mut super::popup::Ready)? {
+        COPY => Some(false),
+        MOVE => Some(true),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compress, aliases, conversion
+
+fn local_stamp(path: &std::path::Path) -> (u16, u16) {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let t = std::fs::metadata(path).map(|m| m.last_write_time()).unwrap_or(0);
+    let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut l) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        if copy {
-            let _ = AppendMenuW(menu, MF_STRING, COPY as usize, &HSTRING::from(s.copy_here));
-        }
-        if mv {
-            let _ = AppendMenuW(menu, MF_STRING, MOVE as usize, &HSTRING::from(s.move_here));
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 3, &HSTRING::from(s.cancel));
-        // Lets a click elsewhere dismiss the menu; Windows may refuse when the
-        // drag came from another process, and Cancel is still there.
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
-        let _ = DestroyMenu(menu);
-        match cmd {
-            COPY => Some(false),
-            MOVE => Some(true),
-            _ => None,
+        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut l).is_err() {
+            return (0, 0x21);
         }
     }
+    zip_logic::dos_stamp(l.wYear.into(), l.wMonth.into(), l.wDay.into(), l.wHour.into(), l.wMinute.into(), l.wSecond.into())
+}
+
+/// CLSID_ProgressDialog, not in the windows crate.
+const PROGRESS_DIALOG: GUID = GUID::from_u128(0xf8383852_fcd3_11d1_a6b9_006097df5bd4);
+
+/// Windows' progress window; it shows itself only when the work takes long.
+struct Progress(Option<IProgressDialog>);
+
+impl Progress {
+    fn start(owner: isize, title: &str) -> Self {
+        let d = unsafe {
+            CoCreateInstance::<_, IProgressDialog>(&PROGRESS_DIALOG, None, CLSCTX_ALL).ok().filter(|d| {
+                let _ = d.SetTitle(&HSTRING::from(title));
+                d.StartProgressDialog(Some(hwnd_from_isize(owner)), None, PROGDLG_AUTOTIME | PROGDLG_NOMINIMIZE, None).is_ok()
+            })
+        };
+        Self(d)
+    }
+
+    /// False once the user pressed Cancel.
+    fn at(&self, done: u64, total: u64) -> bool {
+        let Some(d) = &self.0 else { return true };
+        unsafe {
+            let _ = d.SetProgress64(done, total.max(1));
+            !d.HasUserCancelled().as_bool()
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if let Some(d) = &self.0 {
+            unsafe {
+                let _ = d.StopProgressDialog();
+            }
+        }
+    }
+}
+
+fn io_problem(s: &'static FileStrings, e: std::io::Error) -> Problem {
+    match e.raw_os_error() {
+        Some(code) => Problem::Shell(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code as u32))),
+        None => Problem::Message(s.op_failed),
+    }
+}
+
+/// Deletes an unfinished file unless it was renamed into place.
+struct Unfinished(Option<std::path::PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A free name in `dir`, tried in macOS' order.
+fn taken_in(dir: &str) -> impl Fn(&str) -> bool + '_ {
+    move |n| stamp(&model::join(dir, n)).is_some()
+}
+
+/// Packs `sources` into a ZIP next to them.
+pub fn compress(hwnd: HWND, s: &'static FileStrings, dir: String, sources: Vec<String>) {
+    let n = sources.len();
+    spawn_op(hwnd, s, "compress", n, move |owner| {
+        if sources.iter().any(|p| files_logic::ambiguous(p)) {
+            return Err(Problem::Ambiguous);
+        }
+        let progress = Progress::start(owner, s.compressing);
+        let roots: Vec<std::path::PathBuf> = sources.iter().map(Into::into).collect();
+        let aborted = || Ok(Report { aborted: true, ..Report::default() });
+        let items = match zip_logic::collect(&roots, &mut || !progress.at(0, 1)) {
+            Ok(i) => i,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return aborted(),
+            Err(e) => return Err(io_problem(s, e)),
+        };
+        let total = items.iter().map(|i| i.len).sum();
+        let part = std::path::PathBuf::from(model::join(&dir, &format!("~macRust-{}-{}.tmp", std::process::id(), unsafe {
+            windows::Win32::System::SystemInformation::GetTickCount64()
+        })));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+            .open(&part)
+            .map_err(|e| io_problem(s, e))?;
+        let mut unfinished = Unfinished(Some(part.clone()));
+        let mut last = Instant::now();
+        let written = zip_logic::write(file, &items, local_stamp, &mut |done| {
+            // Asking the dialog costs a call into it; ten times a second is enough.
+            if last.elapsed() < Duration::from_millis(100) {
+                return true;
+            }
+            last = Instant::now();
+            progress.at(done, total)
+        });
+        match written {
+            Ok(f) => drop(f),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return aborted(),
+            Err(e) => return Err(io_problem(s, e)),
+        }
+        let names: Vec<&str> = sources.iter().map(|p| model::leaf(p)).collect();
+        let to = model::join(&dir, &zip_logic::archive_name(&names, s.archive_name, taken_in(&dir)));
+        unsafe {
+            // Without REPLACE_EXISTING: a file that appeared meanwhile stays.
+            MoveFileExW(&HSTRING::from(part.as_path()), &HSTRING::from(to.as_str()), MOVE_FILE_FLAGS(0))?;
+            unfinished.0 = None;
+            let _ = SetFileAttributesW(&HSTRING::from(to.as_str()), FILE_ATTRIBUTE_ARCHIVE);
+        }
+        Ok(Report { undo: created(to), ..Report::default() })
+    });
+}
+
+fn created(path: String) -> Vec<Step> {
+    stamp(&path).map(|stamp| Step::Created { path, stamp }).into_iter().collect()
+}
+
+/// Shortcuts next to the items, as "Make Alias" does.
+pub fn make_alias(hwnd: HWND, s: &'static FileStrings, sources: Vec<String>) {
+    let n = sources.len();
+    spawn_op(hwnd, s, "alias", n, move |_| {
+        let mut undo = Vec::new();
+        let mut missing = 0;
+        for path in &sources {
+            let (Some(_), Some(dir)) = (resolve(path)?, model::parent(path)) else {
+                missing += 1;
+                continue;
+            };
+            let name = duplicate_name(&format!("{}.lnk", model::leaf(path)), false, s.alias_word, taken_in(&dir));
+            let to = model::join(&dir, &name);
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL)?;
+                link.SetPath(&HSTRING::from(path.as_str()))?;
+                if let Some(d) = model::parent(path) {
+                    let _ = link.SetWorkingDirectory(&HSTRING::from(d));
+                }
+                link.cast::<IPersistFile>()?.Save(&HSTRING::from(to.as_str()), true)?;
+            }
+            undo.extend(created(to));
+        }
+        Ok(Report { undo, missing, aborted: false })
+    });
+}
+
+/// Writes a PNG or JPEG copy of a picture next to it.
+pub fn convert(hwnd: HWND, s: &'static FileStrings, path: String, jpeg: bool) {
+    spawn_op(hwnd, s, "convert", 1, move |_| {
+        require(&path)?;
+        let dir = model::parent(&path).ok_or_else(not_found)?;
+        let leaf = model::leaf(&path);
+        let stem = &leaf[..model::stem_len(leaf)];
+        let ext = if jpeg { "jpg" } else { "png" };
+        let first = format!("{stem}.{ext}");
+        let taken = taken_in(&dir);
+        let name = if taken(&first) { duplicate_name(&first, false, s.copy_word, &taken) } else { first };
+        let to = model::join(&dir, &name);
+        let mut unfinished = Unfinished(Some(to.clone().into()));
+        unsafe { write_picture(&path, &to, jpeg)? };
+        unfinished.0 = None;
+        Ok(Report { undo: created(to), ..Report::default() })
+    });
+}
+
+unsafe fn write_picture(from: &str, to: &str, jpeg: bool) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapEncoderNoCache, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+    };
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
+        let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(from), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let source: IWICBitmapSource =
+            if jpeg { WICConvertBitmapSource(&GUID_WICPixelFormat24bppBGR, &frame)? } else { frame.cast()? };
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(to), GENERIC_WRITE.0)?;
+        let format = if jpeg { GUID_ContainerFormatJpeg } else { GUID_ContainerFormatPng };
+        let encoder = wic.CreateEncoder(&format, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut out = None;
+        encoder.CreateNewFrame(&mut out, std::ptr::null_mut())?;
+        let out = out.ok_or_else(not_found)?;
+        out.Initialize(None)?;
+        out.SetSize(w, h)?;
+        let (mut dx, mut dy) = (96.0, 96.0);
+        if frame.GetResolution(&mut dx, &mut dy).is_ok() {
+            let _ = out.SetResolution(dx, dy);
+        }
+        out.WriteSource(&source, std::ptr::null())?;
+        out.Commit()?;
+        encoder.Commit()
+    }
+}
+
+/// Makes a picture the wallpaper of every monitor.
+pub fn desktop_picture(hwnd: HWND, s: &'static FileStrings, path: String) {
+    spawn_op(hwnd, s, "wallpaper", 1, move |_| {
+        unsafe {
+            let d: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+            d.SetWallpaper(None, &HSTRING::from(path.as_str()))?;
+        }
+        Ok(Report::default())
+    });
+}
+
+/// Starts a program with administrator rights; Windows asks first.
+pub fn run_as_admin(path: String) {
+    let _ = std::thread::Builder::new().name("files-open".into()).spawn(move || {
+        let r = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            ShellExecuteW(None, w!("runas"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+        };
+        trace(format!("run as administrator: code {}", r.0 as isize));
+    });
 }

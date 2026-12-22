@@ -133,6 +133,7 @@ Edit `%APPDATA%\macRust\settings.txt` and restart macRust.
 | `hide_taskbar` | `true` | Hide the Windows taskbar while macRust runs |
 | `appearance` | `auto` | `auto`, `light` or `dark` |
 | `tray_icons` | `true` | Show tray icons in the menu bar |
+| `show_desktop_button` | `true` | The strip at the right end of the menu bar that shows the desktop |
 | `banners` | `true` | Show new notifications as banners |
 | `volume_hud` | `true` | Show macRust's indicator for the volume keys |
 | `app_switcher` | `true` | Use macRust's Alt+Tab |

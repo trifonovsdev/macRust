@@ -21,6 +21,8 @@ mod wifi_logic;
 mod update_logic;
 #[cfg(any(windows, test))]
 mod workarea_logic;
+#[cfg(any(windows, test))]
+mod zip_logic;
 #[cfg(windows)]
 mod win;
 

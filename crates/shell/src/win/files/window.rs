@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use macrust_ui::files::format::Civil;
 use macrust_ui::files::layout::View;
+use macrust_ui::files::menu;
 use macrust_ui::files::model::{self, Column};
 use macrust_ui::files::refresh::Gate;
+use macrust_ui::files::strings::FileStrings;
 use macrust_ui::files::view::deep::SearchCommand;
 use macrust_ui::files::view::{Load, vk};
 use macrust_ui::files::{Action, Browser, Hit};
@@ -54,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -70,7 +72,9 @@ use super::dragdrop::DropTarget;
 use super::fsenum::{self, Batch, Watcher};
 use super::motion::{self, Geometry, TransitionFence};
 use super::pacer::{self, Pacer};
-use super::shellops::{self, Extra, Pick};
+use super::popup;
+use super::shellmenu::{self, ShellMenu};
+use super::shellops::{self, Pick};
 use super::{APP_NAME, AUMID, Origin, Shared, trace, with_shared};
 use crate::files_logic;
 
@@ -1168,106 +1172,157 @@ fn client_to_screen(hwnd: HWND, x: f32, y: f32) -> POINT {
     p
 }
 
-const ID_ICONS: u32 = 1;
-const ID_LIST: u32 = 2;
-const ID_COLUMNS: u32 = 3;
-const ID_SORT: u32 = 10;
-const ID_FOLDERS_FIRST: u32 = 14;
-const ID_HIDDEN: u32 = 20;
-const ID_PATHBAR: u32 = 21;
-const ID_PREVIEW: u32 = 22;
-const ID_NEW_FOLDER: u32 = 30;
-const ID_REFRESH: u32 = 32;
-const ID_EXPLORER: u32 = 40;
-const ID_UNDO: u32 = 50;
-const ID_FOLDER_WITH: u32 = 51;
-const ID_DUPLICATE: u32 = 52;
-const ID_COPY_PATH: u32 = 53;
-
-fn item_extras(b: &Browser) -> Vec<Extra> {
-    let s = b.strings;
-    let item = |id, label: &str, key: &str| Extra::Item { id, label: format!("{label}{key}"), checked: false };
-    vec![
-        item(ID_FOLDER_WITH, s.new_folder_with_selection, ""),
-        item(ID_DUPLICATE, s.duplicate, "\tCtrl+D"),
-        item(ID_COPY_PATH, s.copy_as_path, "\tCtrl+Shift+C"),
-        Extra::Separator,
-    ]
-}
-
-fn background_extras(b: &Browser) -> Vec<Extra> {
-    let s = b.strings;
-    let sort = b.list.sort;
-    let col = |c: Column, i: u32| Extra::Item { id: ID_SORT + i, label: s.column(c).into(), checked: sort.column == c };
-    let mut extras = Vec::new();
-    if !b.undo.is_empty() {
-        extras.push(Extra::Item { id: ID_UNDO, label: format!("{}\tCtrl+Z", s.undo), checked: false });
-    }
-    extras.extend([
-        Extra::Item { id: ID_NEW_FOLDER, label: format!("{}\tCtrl+Shift+N", s.new_folder), checked: false },
-        Extra::Separator,
-        Extra::Item { id: ID_ICONS, label: format!("{}\tCtrl+1", s.view_icons), checked: b.view == View::Icons },
-        Extra::Item { id: ID_LIST, label: format!("{}\tCtrl+2", s.view_list), checked: b.view == View::List },
-        Extra::Item { id: ID_COLUMNS, label: format!("{}\tCtrl+3", s.view_columns), checked: b.view == View::Columns },
-        Extra::Sub {
-            label: s.sort_by.into(),
-            items: vec![
-                col(Column::Name, 0),
-                col(Column::Modified, 1),
-                col(Column::Size, 2),
-                col(Column::Kind, 3),
-                Extra::Separator,
-                Extra::Item { id: ID_FOLDERS_FIRST, label: s.folders_first.into(), checked: sort.folders_first },
-            ],
-        },
-        Extra::Item { id: ID_HIDDEN, label: format!("{}\tCtrl+Shift+.", s.show_hidden), checked: b.list.show_hidden },
-        Extra::Item { id: ID_PREVIEW, label: format!("{}\tAlt+P", s.show_preview), checked: b.show_preview },
-        Extra::Item { id: ID_PATHBAR, label: s.show_path_bar.into(), checked: b.show_pathbar },
-        Extra::Item { id: ID_REFRESH, label: format!("{}\tF5", s.refresh), checked: false },
-        Extra::Separator,
-        Extra::Item { id: ID_EXPLORER, label: s.open_in_explorer.into(), checked: false },
-        Extra::Separator,
-    ]);
-    extras
-}
-
-fn own_command(b: &mut Browser, id: u32) -> Vec<Action> {
-    match id {
-        ID_ICONS => b.set_view(View::Icons),
-        ID_LIST => b.set_view(View::List),
-        ID_COLUMNS => b.set_view(View::Columns),
-        i if (ID_SORT..ID_SORT + 4).contains(&i) => {
-            let c = [Column::Name, Column::Modified, Column::Size, Column::Kind][(i - ID_SORT) as usize];
+/// A menu command that only changes this window.
+fn own_command(b: &mut Browser, tag: u32) -> Vec<Action> {
+    match tag {
+        menu::ICONS => b.set_view(View::Icons),
+        menu::LIST => b.set_view(View::List),
+        menu::COLUMNS => b.set_view(View::Columns),
+        t if (menu::SORT..menu::SORT + 4).contains(&t) => {
+            let c = [Column::Name, Column::Modified, Column::Size, Column::Kind][(t - menu::SORT) as usize];
             b.sort_by(c)
         }
-        ID_FOLDERS_FIRST => {
+        menu::FOLDERS_FIRST => {
             let mut s = b.list.sort;
             s.folders_first = !s.folders_first;
             b.list.set_sort(s);
             b.dirty = true;
             vec![Action::SaveOptions]
         }
-        ID_HIDDEN => b.toggle_hidden(),
-        ID_PREVIEW => b.toggle_preview(),
-        ID_PATHBAR => b.toggle_pathbar(),
-        ID_NEW_FOLDER => b.new_folder(),
-        ID_UNDO => b.undo_last(),
-        ID_FOLDER_WITH => b.new_folder_with_selection(),
-        ID_DUPLICATE => b.duplicate(),
-        ID_COPY_PATH => b.copy_as_path(),
-        ID_REFRESH => vec![Action::Refresh],
-        ID_EXPLORER => {
-            let p = b.path.clone();
-            std::thread::spawn(move || {
-                let args = HSTRING::from(format!("\"{p}\""));
-                unsafe {
-                    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
-                }
-            });
+        menu::HIDDEN => b.toggle_hidden(),
+        menu::PREVIEW => b.toggle_preview(),
+        menu::PATHBAR => b.toggle_pathbar(),
+        menu::NEW_FOLDER => b.new_folder(),
+        menu::PASTE => vec![Action::Paste { into: b.path.clone() }],
+        menu::UNDO => b.undo_last(),
+        menu::FOLDER_WITH => b.new_folder_with_selection(),
+        menu::REFRESH => vec![Action::Refresh],
+        menu::RENAME => {
+            b.rename_menu_target();
+            Vec::new()
+        }
+        menu::QUICK_LOOK => {
+            b.show_quick_look();
             Vec::new()
         }
         _ => Vec::new(),
     }
+}
+
+fn open_in_explorer(path: String) {
+    std::thread::spawn(move || {
+        let args = HSTRING::from(format!("\"{path}\""));
+        unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    });
+}
+
+/// Shows the menu of `paths` (none: the folder itself) and carries out the
+/// chosen command.
+fn context_menu(hwnd: HWND, strings: &'static FileStrings, paths: Vec<String>, x: f32, y: f32) {
+    let paste = paths.is_empty() && shellops::clipboard_has_files();
+    let Some((folder, on_item, rows)) = with_win(hwnd, |w, _| {
+        let on_item = w.b.menu_on_item();
+        let rows = if paths.is_empty() {
+            menu::background(&w.b, paste)
+        } else if on_item {
+            menu::items(&w.b)
+        } else {
+            let eject = w.b.sections.iter().flat_map(|s| &s.places).any(|p| p.eject && model::same_path(&p.path, &paths[0]));
+            menu::place(strings, eject)
+        };
+        (w.b.path.clone(), on_item, rows)
+    }) else {
+        return;
+    };
+    // Places and search results lie in other folders than the open one.
+    let folder = paths.first().and_then(|p| model::parent(p)).unwrap_or(folder);
+    // The pressed row shows before the menu covers it.
+    finish(hwnd);
+    let pt = client_to_screen(hwnd, x, y);
+    let ambiguous = paths.iter().any(|p| files_logic::ambiguous(p));
+    let mut shell = ShellMenu::load(hwnd, folder.clone(), paths.clone(), mods().shift, strings);
+    let Some(tag) = popup::track(hwnd, rows, pt, scale_of(hwnd), &mut shell) else { return };
+    let subject = || if paths.is_empty() { vec![folder.clone()] } else { paths.clone() };
+    let first = || paths.first().cloned();
+    let run = |pick| {
+        shellops::external_begin(hwnd);
+        shell.run(pick, pt);
+    };
+    trace(format!("menu command {tag:#x} on {} items", paths.len()));
+    if ambiguous && !matches!(tag, menu::OPEN | menu::NEW_WINDOW | menu::COPY_PATH | menu::QUICK_LOOK) {
+        shellops::notify(hwnd, strings.ambiguous_name.into());
+        return;
+    }
+    let actions = match tag {
+        menu::OPEN => with_win(hwnd, |w, _| match first() {
+            Some(p) if !on_item => w.b.navigate(&p),
+            _ => w.b.open_selection(false),
+        })
+        .unwrap_or_default(),
+        menu::NEW_WINDOW => first().map(Action::NewWindow).into_iter().collect(),
+        menu::TRASH => vec![Action::Delete { paths, permanent: false }],
+        menu::DUPLICATE => vec![Action::Duplicate(paths)],
+        menu::COPY => vec![Action::Clipboard { paths, cut: false }],
+        menu::COPY_PATH => vec![Action::CopyAsPath(subject())],
+        menu::EJECT => first().map(Action::Eject).into_iter().collect(),
+        menu::RUN_AS => {
+            first().into_iter().for_each(shellops::run_as_admin);
+            Vec::new()
+        }
+        menu::INFO => {
+            shellmenu::properties(hwnd, subject());
+            Vec::new()
+        }
+        menu::COMPRESS => {
+            shellops::compress(hwnd, strings, folder, paths);
+            Vec::new()
+        }
+        menu::ALIAS => {
+            shellops::make_alias(hwnd, strings, paths);
+            Vec::new()
+        }
+        menu::TO_PNG | menu::TO_JPEG => {
+            first().into_iter().for_each(|p| shellops::convert(hwnd, strings, p, tag == menu::TO_JPEG));
+            Vec::new()
+        }
+        menu::DESKTOP_PICTURE => {
+            first().into_iter().for_each(|p| shellops::desktop_picture(hwnd, strings, p));
+            Vec::new()
+        }
+        menu::EXPLORER => {
+            open_in_explorer(folder);
+            Vec::new()
+        }
+        menu::SHARE => {
+            run(shellmenu::Pick::Share { failed: strings.share_failed });
+            Vec::new()
+        }
+        menu::OTHER_APP => {
+            first().into_iter().for_each(|p| shellmenu::open_as(hwnd, p));
+            Vec::new()
+        }
+        menu::WINDOWS_MENU => match shellops::context_menu(hwnd, strings, &folder, &paths, pt, on_item) {
+            Pick::Rename => with_win(hwnd, |w, _| own_command(&mut w.b, menu::RENAME)).unwrap_or_default(),
+            Pick::Eject => first().map(Action::Eject).into_iter().collect(),
+            Pick::Shell => {
+                with_win(hwnd, |w, _| w.schedule_refresh());
+                Vec::new()
+            }
+            Pick::Nothing => Vec::new(),
+        },
+        t if t >= menu::SHELL_BASE => {
+            run(shellmenu::Pick::Command(t - menu::SHELL_BASE));
+            Vec::new()
+        }
+        t if t >= menu::APP_BASE => {
+            run(shellmenu::Pick::Program((t - menu::APP_BASE) as usize));
+            Vec::new()
+        }
+        t => with_win(hwnd, |w, _| own_command(&mut w.b, t)).unwrap_or_default(),
+    };
+    perform(hwnd, actions);
 }
 
 /// Carries out what the browser asked for. Calls that run a modal loop
@@ -1313,44 +1368,7 @@ fn perform(hwnd: HWND, actions: Vec<Action>) {
                 }
                 None => trace("paste: no files on the clipboard"),
             },
-            Action::ContextMenu { paths, x, y } => {
-                let Some((folder, extras, can_rename)) = with_win(hwnd, |w, _| {
-                    let on_item = w.b.menu_on_item();
-                    let extras = if paths.is_empty() {
-                        background_extras(&w.b)
-                    } else if on_item {
-                        item_extras(&w.b)
-                    } else {
-                        Vec::new()
-                    };
-                    (w.b.path.clone(), extras, on_item)
-                }) else {
-                    continue;
-                };
-                let pt = client_to_screen(hwnd, x, y);
-                // A sidebar place's menu: the place itself, in its parent.
-                let folder = if paths.len() == 1 && model::parent(&paths[0]).is_none_or(|p| !model::same_path(&p, &folder)) {
-                    model::parent(&paths[0]).unwrap_or(folder)
-                } else {
-                    folder
-                };
-                match shellops::context_menu(hwnd, strings, &folder, &paths, &extras, pt, can_rename) {
-                    Pick::Ours(id) => {
-                        let more = with_win(hwnd, |w, _| own_command(&mut w.b, id)).unwrap_or_default();
-                        perform(hwnd, more);
-                    }
-                    Pick::Rename => {
-                        with_win(hwnd, |w, _| w.b.rename_menu_target());
-                    }
-                    Pick::Eject => perform(hwnd, paths.first().cloned().map(Action::Eject).into_iter().collect()),
-                    Pick::Shell => {
-                        // Shell commands (paste, new, delete) change the folder;
-                        // the watcher catches it, this covers a missed notice.
-                        with_win(hwnd, |w, _| w.schedule_refresh());
-                    }
-                    Pick::Nothing => {}
-                }
-            }
+            Action::ContextMenu { paths, x, y } => context_menu(hwnd, strings, paths, x, y),
             Action::DragOut(paths) => {
                 unsafe {
                     let _ = ReleaseCapture();
@@ -1661,6 +1679,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_ACTIVATE => {
             let active = wp.0 & 0xffff != 0;
+            if !active {
+                popup::dismiss();
+            }
             with_win(hwnd, |w, _| {
                 w.b.active = active;
                 w.b.dirty = true;
@@ -1841,6 +1862,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     return Some(LRESULT(0));
                 }
             }
+            if m.alt && !m.ctrl && key == vk::RETURN {
+                let paths = with_win(hwnd, |w, _| if w.b.editing() { Vec::new() } else { w.b.selected_paths() }).unwrap_or_default();
+                if !paths.is_empty() {
+                    shellmenu::properties(hwnd, paths);
+                }
+                return Some(LRESULT(0));
+            }
             const VK_APPS: u32 = 0x5D;
             const VK_F10: u32 = 0x79;
             let r = if key == VK_APPS || (key == VK_F10 && m.shift) {
@@ -1856,6 +1884,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 None => None,
             }
         }
+        // DefWindowProc beeps at Alt+P and Alt+Enter: this window has no menu
+        // bar. Alt+Space stays the window menu.
+        WM_SYSCHAR if wp.0 != 0x20 => Some(LRESULT(0)),
         WM_CHAR => {
             let unit = wp.0 as u16;
             let c = with_win(hwnd, |w, _| {

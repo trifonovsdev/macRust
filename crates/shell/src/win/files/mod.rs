@@ -7,6 +7,8 @@ mod dragdrop;
 mod fsenum;
 mod motion;
 mod pacer;
+mod popup;
+mod shellmenu;
 mod shellops;
 mod window;
 
@@ -688,6 +690,7 @@ pub fn run(args: &[String]) {
     shared.refresh_drives();
     SHARED.with(|s| *s.borrow_mut() = Some(shared));
     window::register_class();
+    popup::register_class();
     trace(format!("started in {} ms", t0.elapsed().as_millis()));
     window::open_at(path, select, origin);
 

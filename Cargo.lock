@@ -193,6 +193,7 @@ name = "macrust"
 version = "0.9.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "macrust-ui",
  "rusqlite",
  "windows",
