@@ -14,6 +14,7 @@ mod minbutton;
 mod net;
 mod notifications;
 mod scale;
+mod settings_win;
 mod surface;
 mod system;
 mod tracker;
@@ -92,6 +93,11 @@ pub fn run() {
     // or anything else the shell owns.
     if let Some(i) = args.iter().position(|a| a == "--files") {
         files::run(&args[i + 1..]);
+        return;
+    }
+
+    if has("--settings") {
+        settings_win::run();
         return;
     }
 

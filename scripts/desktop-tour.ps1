@@ -176,6 +176,19 @@ try {
   Start-Process $Exe -ArgumentList '--files', "`"$dl`"" -ErrorAction Continue; Start-Sleep 4
   foreach ($v in 0x32, 0x33, 0x31) { Keys @($CTRL, $v); Shot ('finder-view-{0}' -f ($v - 0x30)) }
 
+  # Settings: opened twice (one window), every page by keyboard, a change
+  # applied live to the running shell and put back.
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 3
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 2
+  Shot 'settings-appearance'
+  Keys @($DOWN); Shot 'settings-dock'
+  # Tab to "Hide the Dock automatically" and flip it with Space.
+  1..4 | ForEach-Object { Keys @($TAB) }
+  Keys @(0x20); Shot 'settings-dock-autohide' 2000
+  Keys @(0x20); Start-Sleep 2; Keys @($ESC)
+  foreach ($page in 'menubar', 'corners', 'finder', 'notifications', 'updates', 'about') { Keys @($DOWN); Shot "settings-$page" }
+  Keys @($CTRL, 0x57); Start-Sleep 1
+
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force

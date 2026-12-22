@@ -98,6 +98,8 @@ mod hotcorners;
 mod mission;
 #[path = "switcher.rs"]
 mod switcher;
+#[path = "reload.rs"]
+mod reload;
 
 /// Render time of one surface, for the diagnostic report.
 #[derive(Default)]
@@ -140,6 +142,7 @@ const T_QUIT_SHELL: u32 = 10;
 const T_REPORT: u32 = 11;
 const T_CHECK_UPDATES: u32 = 12;
 const T_INSTALL_UPDATE: u32 = 13;
+const T_WINDOWS_SETTINGS: u32 = 14;
 const T_CONFIRM: u32 = 20;
 const T_CANCEL: u32 = 21;
 const T_HIDE: u32 = 30;
@@ -1610,6 +1613,7 @@ impl App {
                 MenuEntry::item(s.about, T_ABOUT),
                 MenuEntry::sep(),
                 MenuEntry::item(s.settings, T_SETTINGS),
+                MenuEntry::item(s.windows_settings, T_WINDOWS_SETTINGS),
                 MenuEntry::item(s.store, T_STORE),
                 MenuEntry::sep(),
                 MenuEntry::item(s.force_quit, T_FORCE_QUIT).shortcut("Ctrl+Shift+Esc"),
@@ -1740,7 +1744,8 @@ impl App {
         let fg_windows: Vec<HWND> = self.fg_app().map(|a| a.windows.clone()).unwrap_or_default();
         match tag {
             T_ABOUT => system::open("ms-settings:about"),
-            T_SETTINGS => system::open("ms-settings:"),
+            T_SETTINGS => super::settings_win::open(),
+            T_WINDOWS_SETTINGS => system::open("ms-settings:"),
             T_STORE => system::open("ms-windows-store:"),
             T_FORCE_QUIT => system::open("taskmgr.exe"),
             T_SLEEP => system::power(Power::Sleep),
@@ -2463,6 +2468,10 @@ impl App {
                 // The new Explorer was in front for a moment and got the icons.
                 t.announce();
             }
+            return Some(LRESULT(0));
+        }
+        if is_bar && msg != 0 && msg == super::settings_win::changed_message() {
+            self.reload_settings();
             return Some(LRESULT(0));
         }
         match msg {

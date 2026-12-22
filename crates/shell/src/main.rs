@@ -2,6 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod apps_logic;
+#[cfg(all(test, not(windows)))]
+mod config_tests;
 #[cfg(any(windows, test))]
 mod drop_logic;
 mod files_logic;
