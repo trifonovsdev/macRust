@@ -68,7 +68,7 @@ const BLINK: f32 = 0.53;
 const OPEN_S: f32 = 0.2;
 const CLOSE_S: f32 = 0.15;
 
-mod reveal;
+pub(crate) mod reveal;
 use reveal::Pose;
 
 pub struct Spotlight {

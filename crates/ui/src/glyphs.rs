@@ -326,6 +326,41 @@ pub fn settings_tile(pm: &mut Pixmap, x: f32, y: f32, s: f32) {
     logo(pm, x + s * 0.22, y + s * 0.22, s * 0.56, rgba(240, 240, 245, 1.0));
 }
 
+/// The Dock's Apps tile: nine small tiles on a slate plate, on the icon grid
+/// (our own drawing).
+pub fn apps_tile(pm: &mut Pixmap, x: f32, y: f32, s: f32) {
+    let (i, v) = (s * 0.0975, s * 0.805);
+    if let Some(p) = gfx::squircle(x + i, y + i, v, v, v * 0.225) {
+        fill_grad(pm, &p, y + i, y + i + v, rgba(92, 104, 132, 1.0), rgba(44, 50, 70, 1.0));
+    }
+    let colors = [
+        (255, 105, 97), (255, 170, 60), (255, 214, 70),
+        (90, 200, 120), (70, 190, 225), (80, 140, 255),
+        (150, 120, 245), (235, 120, 200), (225, 228, 235),
+    ];
+    let (cell, gap, pad) = (v * 0.19, v * 0.07, v * 0.145);
+    for (n, (r, g, b)) in colors.into_iter().enumerate() {
+        let cx = x + i + pad + (n % 3) as f32 * (cell + gap);
+        let cy = y + i + pad + (n / 3) as f32 * (cell + gap);
+        if let Some(p) = gfx::squircle(cx, cy, cell, cell, cell * 0.28) {
+            gfx::fill(pm, &p, rgba(r, g, b, 1.0));
+        }
+    }
+}
+
+/// Four outlined tiles, the mark of the Apps window's field.
+pub fn apps_mono(pm: &mut Pixmap, x: f32, y: f32, s: f32, c: Color) {
+    let (cell, gap, w) = (s * 0.38, s * 0.14, s * 0.085);
+    let o = (s - 2.0 * cell - gap) / 2.0;
+    for n in 0..4 {
+        let cx = x + o + (n % 2) as f32 * (cell + gap);
+        let cy = y + o + (n / 2) as f32 * (cell + gap);
+        if let Some(p) = gfx::squircle(cx, cy, cell, cell, cell * 0.28) {
+            gfx::stroke(pm, &p, c, w);
+        }
+    }
+}
+
 fn fill_stops(pm: &mut Pixmap, path: &tiny_skia::Path, y0: f32, y1: f32, stops: &[(f32, Color)]) {
     let stops = stops.iter().map(|&(t, c)| GradientStop::new(t, c)).collect();
     if let Some(sh) = LinearGradient::new(Point::from_xy(0.0, y0), Point::from_xy(0.0, y1), stops, SpreadMode::Pad, Transform::identity()) {

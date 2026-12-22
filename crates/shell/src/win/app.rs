@@ -84,6 +84,8 @@ pub const WM_APP_WIFI: u32 = WM_APP + 15;
 pub const WM_APP_APPMENU: u32 = WM_APP + 30;
 // WM_APP + 17 and + 18 are minbutton::WM_APP_PRESS / WM_APP_RELEASE, + 19 is scale::WM_APP_SCALE.
 
+#[path = "apps_win.rs"]
+mod apps_win;
 #[path = "menus.rs"]
 mod menus;
 #[path = "volume.rs"]
@@ -195,6 +197,8 @@ enum MenuOwner {
     Bar(BarItem),
     Dock(String),
     Confirm(Confirm),
+    /// The Apps window's menus: an app's, or (None) the view menu.
+    Apps(Option<String>),
 }
 
 enum Anchor {
@@ -217,6 +221,8 @@ enum Special {
     Trash,
     /// A minimized window's tile.
     Window(isize),
+    /// The Apps window.
+    Apps,
 }
 
 #[derive(Clone)]
@@ -244,6 +250,7 @@ pub struct App {
     spot: Spotlight,
     spot_s: Surface,
     spot_clock: Instant,
+    apps: apps_win::AppsHost,
     menu: Option<PopupMenu>,
     menu_s: Surface,
     menu_owner: Option<MenuOwner>,
@@ -593,6 +600,7 @@ impl App {
             spot: Spotlight::new(),
             spot_s,
             spot_clock: Instant::now(),
+            apps: apps_win::AppsHost::new(),
             menu: None,
             menu_s,
             menu_owner: None,
@@ -699,6 +707,8 @@ impl App {
         self.bar.set_desktop_button(self.settings.desktop_button, &self.ctx);
         self.dock.set_screen(w, h, s);
         self.spot.set_screen(w, h, s);
+        self.hide_apps();
+        self.apps.ui.set_screen(w, h, s);
         BAR_H.store(self.bar.height_px(), Ordering::Relaxed);
         self.genie.set_top(self.bar.height_px());
         self.genie.prepare((self.screen.w, self.screen.h));
@@ -982,6 +992,7 @@ impl App {
                 },
             );
         }
+        self.apps_entry(&mut entries, &mut targets);
         self.mini_entries(&mut entries, &mut targets);
         entries.push(DockEntry {
             key: KEY_TRASH.into(),
@@ -1028,7 +1039,11 @@ impl App {
             self.fg = Some(root);
             self.genie.note_window(root);
             let (exe, aumid) = tracker::identify(root);
-            self.fg_name = exe.map(|e| tracker::app_name(&mut self.names, &e, aumid.as_deref())).unwrap_or_default();
+            self.fg_name = exe.as_deref().map(|e| tracker::app_name(&mut self.names, e, aumid.as_deref())).unwrap_or_default();
+            if let Some(exe) = &exe {
+                let name = self.fg_name.clone();
+                self.apps_note_foreground(exe, aumid.as_deref(), &name);
+            }
         }
         self.foreground_menus();
         self.switcher_foreground();
@@ -1103,7 +1118,11 @@ impl App {
         });
         trace(format!("dock click {}: {}", report::file_name(key), n.unwrap_or_else(|| "not running".into())));
         let Some(t) = self.targets.get(key).cloned() else { return };
+        if !matches!(t.special, Special::Apps) {
+            self.hide_apps();
+        }
         match t.special {
+            Special::Apps => self.toggle_apps(),
             Special::Downloads(p) => self.open_stack(p),
             Special::Trash => self.launch_target(key, "shell:RecycleBinFolder"),
             Special::Window(h) => self.mini_open(key, h),
@@ -1727,6 +1746,7 @@ impl App {
             Special::Window(_) => {
                 vec![MenuEntry::item(s.open, T_DOCK_OPEN), MenuEntry::sep(), MenuEntry::item(s.close_window, T_DOCK_CLOSE)]
             }
+            Special::Apps => vec![MenuEntry::item(s.open, T_DOCK_OPEN), MenuEntry::sep(), MenuEntry::item(s.remove_from_dock, T_DOCK_UNPIN)],
             Special::None => {
                 let mut e = Vec::new();
                 let app = t.app.as_deref().and_then(|k| self.app_by_key(k)).cloned();
@@ -1777,6 +1797,10 @@ impl App {
 
     fn handle_pick(&mut self, tag: u32, owner: Option<MenuOwner>) {
         let fg_windows: Vec<HWND> = self.fg_app().map(|a| a.windows.clone()).unwrap_or_default();
+        if let Some(MenuOwner::Apps(target)) = owner {
+            self.apps_pick(tag, target);
+            return;
+        }
         match tag {
             T_ABOUT => system::open("ms-settings:about"),
             T_SETTINGS => super::settings_win::open(),
@@ -1875,6 +1899,7 @@ impl App {
             // "Open" on Downloads is the folder itself, not its stack.
             T_DOCK_OPEN => match &t.special {
                 Special::Downloads(p) => self.launch_target(key, p),
+                Special::Apps => self.show_apps(),
                 _ => self.dock_click(key),
             },
             T_DOCK_CLOSE => {
@@ -1894,6 +1919,7 @@ impl App {
                     self.rebuild_dock();
                 }
             }
+            T_DOCK_UNPIN if matches!(t.special, Special::Apps) => self.apps_remove_from_dock(),
             T_DOCK_UNPIN => {
                 self.pins.retain(|p| p.source.key() != key);
                 config::save_pins(&self.pins);
@@ -2066,6 +2092,10 @@ impl App {
         while let Ok((id, rgba)) = self.icon_worker.rx.try_recv() {
             let Some((key, dock)) = self.icon_reqs.remove(&id) else { continue };
             self.icon_pending.remove(&key);
+            if let Some(k) = key.strip_prefix(apps_win::ICON_PREFIX) {
+                self.apps_icon(k, rgba);
+                continue;
+            }
             if dock && self.mac_keys.contains(&key) {
                 continue;
             }
@@ -2121,6 +2151,7 @@ impl App {
                 Batch::Apps(list) => {
                     self.index.remove_kind(Kind::App);
                     self.index.remove_kind(Kind::Setting);
+                    self.apps_catalogue(&list);
                     self.index.extend(list);
                 }
                 Batch::Files { entries, first } => {
@@ -2255,6 +2286,7 @@ impl App {
         self.genie.animating()
             || self.dock.animating()
             || self.spot.animating()
+            || self.apps.ui.animating()
             || self.menu.as_ref().is_some_and(|m| m.animating())
             || self.x.animating()
             || self.m.animating()
@@ -2290,6 +2322,7 @@ impl App {
             m.update(dt);
             self.menu_s.dirty = true;
         }
+        self.apps_frame();
         self.subs_update(dt);
         self.hud_update(dt);
         self.extras_update(dt);
@@ -2354,6 +2387,7 @@ impl App {
             self.spot_s.present();
             self.stat("search", t);
         }
+        self.apps_render();
         if self.menu_s.dirty
             && let Some(m) = &self.menu
         {
@@ -2506,6 +2540,9 @@ impl App {
             self.sub_mouse(hwnd, msg, wp, x, y);
             return Some(LRESULT(0));
         }
+        if self.is_apps_window(hwnd) {
+            return self.apps_message(msg, wp, lp);
+        }
         if let Some(r) = self.dock_ext_message(hwnd, msg, wp, lp) {
             return Some(r);
         }
@@ -2586,6 +2623,7 @@ impl App {
             WM_LBUTTONDOWN => {
                 let (x, y) = lparam_point(lp);
                 if is_bar {
+                    self.hide_apps();
                     self.bar.mouse_down(x, y);
                     self.bar_s.dirty = true;
                 } else if is_dock {
@@ -2802,6 +2840,7 @@ impl App {
             WM_APP_CATALOG => self.catalog_arrived(),
             WM_APP_DISMISS => {
                 trace("outside click: close menus and panels");
+                self.apps_menu_dismissed();
                 self.close_menu(true);
             }
             WM_APP_MENUKEY => {
@@ -2879,6 +2918,7 @@ impl App {
             || self.dock_s.dirty
             || self.menu_s.dirty
             || self.spot_s.shown != self.spot.shown()
+            || self.apps_has_work()
             || (self.spot_s.dirty && self.spot.shown())
             || self.x.dirty()
             || self.m.dirty()

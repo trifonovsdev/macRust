@@ -64,6 +64,12 @@ Updates install themselves at the next start. A build that fails to start is rol
 - It can hide itself: right-click the separator and choose **Turn Hiding On**.
 - Popular apps get their real macOS icons, downloaded once from the Mac App Store or the app's repository. Other icons are cut to the macOS shape.
 
+### Apps
+
+- The **Apps** item next to Finder opens every installed app in a panel: recently used ones first, then all of them by name, as a grid or a list.
+- Type to filter and press <kbd>Enter</kbd> to open the first match. Arrows move across the grid, <kbd>Esc</kbd> or a click outside closes it.
+- Right-click an app to open it, keep it in the Dock or show its file.
+
 ### Mission Control and the app switcher
 
 ![Mission Control with live window thumbnails](docs/mission-control.png)
@@ -134,6 +140,7 @@ The window writes `%APPDATA%\macRust\settings.txt`. You can also edit the file b
 | `magnification` | `true` | Magnify Dock icons under the pointer |
 | `dock_autohide` | `false` | Hide the Dock until the pointer rests at the bottom edge |
 | `minimize_to_app` | `false` | Minimize windows into their app's icon instead of giving each a tile next to the Trash |
+| `apps_in_dock` | `true` | The Apps item next to Finder in the Dock |
 | `reserve_dock_space` | `true` | Keep maximized windows above the Dock |
 | `hide_taskbar` | `true` | Hide the Windows taskbar while macRust runs |
 | `appearance` | `auto` | `auto`, `light` or `dark` |
@@ -168,7 +175,7 @@ In the same folder:
 The goal is to match macOS 26 Tahoe. Not there yet:
 
 - The menu bar and the Dock on more than one monitor.
-- The Apps grid that replaced Launchpad.
+- Categories in the Apps window (Windows does not say what kind an app is), and opening it from a key or a hot corner.
 - Desktop widgets.
 - Focus and grouped notifications.
 - Brightness of a laptop's built-in display.

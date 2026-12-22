@@ -348,6 +348,7 @@ impl App {
     }
 
     fn mission_toggle(&mut self, kind: Kind) {
+        self.hide_apps();
         match &mut self.mc.open {
             Some(o) if !o.motion.is_open() && o.kind == kind => {
                 o.motion.set_open(true);

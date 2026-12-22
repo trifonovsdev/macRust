@@ -226,6 +226,7 @@ pub fn groups(page: Page, v: &Values, s: &SettingsStrings, version: &str) -> Vec
                     switch("dock_autohide", s.autohide, s.autohide_note),
                     switch("reserve_dock_space", s.reserve, s.reserve_note),
                     switch("minimize_to_app", s.minimize_to_app, s.minimize_to_app_note),
+                    switch("apps_in_dock", s.apps_in_dock, s.apps_in_dock_note),
                     switch("animate_opening", s.launch_bounce, s.launch_bounce_note),
                 ],
             ),

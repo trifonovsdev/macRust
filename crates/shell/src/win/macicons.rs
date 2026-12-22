@@ -116,7 +116,7 @@ fn ident(parse_name: &str) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-fn link_target(parse_name: &str) -> Option<String> {
+pub(super) fn link_target(parse_name: &str) -> Option<String> {
     let item: IShellItem2 = shell_item(parse_name)?.cast().ok()?;
     unsafe {
         let p = item.GetString(&PKEY_Link_TargetParsingPath).ok()?;
