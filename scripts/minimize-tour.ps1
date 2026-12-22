@@ -141,7 +141,7 @@ if (-not $shell.HasExited) { $shell | Stop-Process -Force; Start-Sleep 4 }
 "version = 9`nauto_update = false`nminimize_effect = scale" | Set-Content (Join-Path $data 'settings.txt')
 $shell = Start-Process $Exe -PassThru; Start-Sleep 8
 Note "started again: animation $([Film]::Native())"
-Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
+Front; Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
 Film 'scale-in' { Tap }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'scale-out' { Tap }
