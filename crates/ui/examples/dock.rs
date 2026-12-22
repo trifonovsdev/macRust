@@ -154,9 +154,34 @@ fn run(d: &mut Dock, seconds: f32) {
     }
 }
 
+/// The minimized windows once more with English labels.
+fn english(out: &str) {
+    let mut sc = Scene::new(false, 1.0);
+    sc.ctx.strings = &Strings::EN;
+    let mut list = minimized();
+    for e in &mut list {
+        e.label = match e.key.as_str() {
+            "win0" => "Vacation photos — Browser".into(),
+            "win1" => "Notes".into(),
+            "win2" => "Terminal".into(),
+            "dl" => Strings::EN.downloads.into(),
+            "trash" => Strings::EN.trash.into(),
+            _ => e.label.clone(),
+        };
+    }
+    let mut d = sc.dock();
+    d.set_entries(list);
+    run(&mut d, 0.6);
+    let (x, y) = sc.mid(&d, "win0");
+    d.mouse_move(x, y);
+    run(&mut d, 0.4);
+    sc.shot(&d).save_png(format!("{out}/dock-windows-en.png")).unwrap();
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "out".into());
     std::fs::create_dir_all(&out).unwrap();
+    english(&out);
     for (dark, scale) in [(true, 1.0), (false, 1.0), (true, 2.0), (false, 2.0)] {
         let sc = Scene::new(dark, scale);
         let tag = format!("{}-{}x", if dark { "dark" } else { "light" }, scale as u32);
