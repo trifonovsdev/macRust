@@ -73,6 +73,14 @@ pub fn procedural(w: u32, h: u32, dark: bool) -> Pixmap {
     pm
 }
 
+/// `v.round() as u8` for `v` in 0..=255, without the libm call that a plain
+/// x86-64 build makes for every `round`.
+#[inline]
+fn round_u8(v: f32) -> u8 {
+    let t = v as u8;
+    t.saturating_add((v - t as f32 >= 0.5) as u8)
+}
+
 /// Half resolution, a strong blur and a little extra saturation.
 fn clear_level(screen: &Pixmap) -> (Vec<u8>, usize, usize) {
     let (w, h) = (screen.width() as usize, screen.height() as usize);
@@ -83,11 +91,17 @@ fn clear_level(screen: &Pixmap) -> (Vec<u8>, usize, usize) {
         let r0 = &src[(y * 2) * w * 4..][..w * 4];
         let r1 = &src[(y * 2 + 1).min(h - 1) * w * 4..][..w * 4];
         let out = &mut buf[y * cw * 4..][..cw * 4];
-        for x in 0..cw {
-            let (a, b) = (x * 8, (x * 2 + 1).min(w - 1) * 4);
+        if w < 2 {
+            // One column: it is its own neighbour.
             for c in 0..4 {
-                let acc = r0[a + c] as u32 + r0[b + c] as u32 + r1[a + c] as u32 + r1[b + c] as u32;
-                out[x * 4 + c] = (acc / 4) as u8;
+                out[c] = ((r0[c] as u32 + r1[c] as u32) * 2 / 4) as u8;
+            }
+            continue;
+        }
+        // Whole chunks so the compiler can do eight bytes at a time.
+        for (o, (a, b)) in out.chunks_exact_mut(4).zip(r0.chunks_exact(8).zip(r1.chunks_exact(8))) {
+            for c in 0..4 {
+                o[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16) / 4) as u8;
             }
         }
     }
@@ -98,7 +112,7 @@ fn clear_level(screen: &Pixmap) -> (Vec<u8>, usize, usize) {
         let a = px[3].max(1) as f32;
         let (r, g, b) = (px[0] as f32 / a, px[1] as f32 / a, px[2] as f32 / a);
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let sat = |v: f32| ((l + (v - l) * 1.25).clamp(0.0, 1.0) * a).round() as u8;
+        let sat = |v: f32| round_u8((l + (v - l) * 1.25).clamp(0.0, 1.0) * a);
         px[0] = sat(r);
         px[1] = sat(g);
         px[2] = sat(b);
@@ -158,7 +172,7 @@ impl Vibrancy {
             let a = px[3].max(1) as f32;
             let (r, g, b) = (px[0] as f32 / a, px[1] as f32 / a, px[2] as f32 / a);
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            let sat = |v: f32| ((l + (v - l) * 1.6).clamp(0.0, 1.0) * a).round() as u8;
+            let sat = |v: f32| round_u8((l + (v - l) * 1.6).clamp(0.0, 1.0) * a);
             px[0] = sat(r);
             px[1] = sat(g);
             px[2] = sat(b);
@@ -263,5 +277,20 @@ impl Vibrancy {
             }
         }
         if n > 0.0 { sum / n } else { 0.5 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_rounding_matches_round() {
+        for i in 0..=255 * 64 {
+            let v = i as f32 / 64.0;
+            for v in [v, f32::from_bits(v.to_bits().saturating_sub(1)), f32::from_bits(v.to_bits() + 1).min(255.0)] {
+                assert_eq!(round_u8(v), v.round() as u8, "{v}");
+            }
+        }
     }
 }
