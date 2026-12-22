@@ -881,6 +881,12 @@ impl Printer {
                         std::thread::sleep(CONTENT_AFTER);
                         print()
                     });
+                    // Just back, a window's frame is a few px off for a moment:
+                    // the picture would have an empty strip along an edge.
+                    let px = px.filter(|_| winops::frame_rect(hwnd_from_isize(h)) == Some(r)).map(|mut px| {
+                        hem(&mut px, r.w as usize, r.h as usize);
+                        px
+                    });
                     if send.send((h, r, px)).is_err() {
                         return;
                     }
@@ -901,6 +907,27 @@ fn undrawn(px: &[u8]) -> bool {
     let first = sample().next();
     let black = sample().filter(|c| c[..3] == [0; 3]).count();
     sample().all(|c| Some(c) == first) || black * 2 > sample().count()
+}
+
+/// The compositor draws the 1 px border around a window, so a window that
+/// draws itself leaves it black: filled with what is next to it.
+fn hem(px: &mut [u8], w: usize, h: usize) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    let mut fill = |at: usize, from: usize| {
+        if px[at * 4..at * 4 + 3] == [0; 3] {
+            px.copy_within(from * 4..from * 4 + 4, at * 4);
+        }
+    };
+    for y in 0..h {
+        fill(y * w, y * w + 1);
+        fill(y * w + w - 1, y * w + w - 2);
+    }
+    for x in 0..w {
+        fill(x, x + w);
+        fill((h - 1) * w + x, (h - 2) * w + x);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,7 +1490,7 @@ impl Host {
             if let Err(e) = self.take_off(&mut w, frame, px) {
                 trace(format!("genie restore: {e}, the window is shown as it is"));
             } else {
-                trace(format!("genie restore: no picture was kept, one taken under the cloak in {took:.0} ms"));
+                trace(format!("genie restore: no picture was kept, one of {}x{} taken under the cloak in {took:.0} ms", frame.w, frame.h));
             }
         }
         let now = Instant::now();
@@ -2147,7 +2174,7 @@ impl Scale {
 
 #[cfg(test)]
 mod tests {
-    use super::undrawn;
+    use super::{hem, undrawn};
 
     #[test]
     fn a_frame_around_a_black_inside_is_not_a_picture_yet() {
@@ -2156,5 +2183,21 @@ mod tests {
         // A dark program is not black.
         let dark = [[250u8, 250, 250, 255].repeat(5_000), [12u8, 12, 12, 255].repeat(95_000)].concat();
         assert!(!undrawn(&dark) && !undrawn(&px(70_000)));
+    }
+
+    #[test]
+    fn the_empty_border_takes_the_colour_inside_it() {
+        let (w, h) = (6, 5);
+        let mut px = [0u8, 0, 0, 255].repeat(w * h);
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                px[(y * w + x) * 4..][..3].copy_from_slice(&[x as u8 * 10, 200, 9]);
+            }
+        }
+        // A border the window has drawn itself stays.
+        px[2 * w * 4..][..3].copy_from_slice(&[1, 2, 3]);
+        hem(&mut px, w, h);
+        let at = |x: usize, y: usize| [px[(y * w + x) * 4], px[(y * w + x) * 4 + 1], px[(y * w + x) * 4 + 2]];
+        assert_eq!([at(0, 1), at(0, 2), at(5, 3), at(3, 0), at(2, 4), at(0, 0), at(5, 4)], [[10, 200, 9], [1, 2, 3], [40, 200, 9], [30, 200, 9], [20, 200, 9], [10, 200, 9], [40, 200, 9]]);
     }
 }
