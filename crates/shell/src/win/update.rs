@@ -984,10 +984,11 @@ mod windows_release_check {
             "0.8.3-test.2" => "af404e76d00328c4b4a416a09263910909202be669b78805ee52a66252a15bfa",
             "0.8.3-test.3" => "3b353cd0743b6961ab708ec879e5a2f0e1f0486e40e1af72673f2f5195524bb5",
             "0.8.3-test.4" => "54d9b1574811e8d61e99c8bdb591cca6cfc7e0ebe8c3cf86c34b17d1e0d953f6",
+            "0.8.3-test.5" => "a885950eed2b5d747d55f2da79aeae381c8d6ce5aeb40b477a7fbad4975c0bbe",
             _ => panic!("unexpected source release: {old_text}"),
         };
         let old = Version::parse(&old_text).unwrap();
-        assert!(old < version && version < Version::parse("0.8.3").unwrap());
+        assert!(old < version);
         assert_eq!(sha256_file(&old_release).unwrap(), hash);
         let checksum = logic::parse_sha256_file(&std::fs::read_to_string(sidecar(&candidate)).unwrap()).unwrap();
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);

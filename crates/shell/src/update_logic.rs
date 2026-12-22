@@ -445,6 +445,16 @@ mod tests {
         Version::parse(s).unwrap()
     }
 
+    /// Explorer's Details tab reads app.rc, everything else Cargo.toml.
+    #[test]
+    fn the_version_resource_matches_the_crate() {
+        let rc = include_str!("../app.rc");
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(rc.matches(&format!("Version\", \"{version}\\0\"")).count(), 2, "app.rc does not say {version}");
+        let numbers = version.split('-').next().unwrap().replace('.', ",");
+        assert!(rc.contains(&format!("FILEVERSION {numbers},")) && rc.contains(&format!("PRODUCTVERSION {numbers},")));
+    }
+
     #[test]
     fn version_parse_and_order() {
         assert_eq!(v("v0.3.0"), v("0.3.0"));
