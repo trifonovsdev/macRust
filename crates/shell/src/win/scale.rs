@@ -123,6 +123,9 @@ const REMEMBERED_FRAMES: usize = 64;
 const WAIT_S: f32 = 0.4;
 /// Restore: frames the window must be seen shown before its thumbnail goes.
 const UNCOVER_FRAMES: u32 = 3;
+/// Cloaked restore: the last frame has been on screen this long when the
+/// window appears under it.
+const REST_FRAMES: u32 = 2;
 /// Restore: the last frame stays at most this long over a window not shown.
 const UNCOVER_MAX_S: f32 = 0.5;
 /// Cloaked restore: a window still minimized this long after it was asked to
@@ -493,8 +496,10 @@ impl Target {
             unsafe { let _ = ShowWindowAsync(h, cmd); }
             if activate {
                 // ShowWindowAsync on another process' window does not give it
-                // the foreground.
-                winops::activate(h);
+                // the foreground. Not `activate`: it would ask once more, and
+                // a second SW_RESTORE takes a maximized window down to its
+                // normal size.
+                winops::front(h);
             }
         }
     }
@@ -673,6 +678,8 @@ struct Run {
     cloaked: bool,
     /// Cloaked restore: the window has been seen back in its place.
     back: bool,
+    /// Cloaked restore: frames placed since the last one of the motion.
+    rest: u32,
     /// Cloaked restore: when the window was asked to come back.
     asked: Option<Instant>,
     /// The UI thread's command reached this thread after this long.
@@ -1019,6 +1026,9 @@ impl Host {
         if pours && !self.pour(new) {
             return false;
         }
+        if let Some(w) = self.warp.as_ref().filter(|_| pours) {
+            w.settle();
+        }
         // DWM may take the swap chain's frame one composition later than the
         // window that shows it: only after two is the cover surely up.
         (0..if pours { 2 } else { 1 }).all(|_| unsafe { DwmFlush() }.is_ok())
@@ -1236,6 +1246,7 @@ impl Host {
             uncovering: None,
             cloaked: false,
             back: false,
+            rest: 0,
             asked: None,
             latency_ms,
             last_step: 0,
@@ -1704,7 +1715,8 @@ impl Host {
                 Dir::Restore if t >= r.duration() && r.cloaked => {
                     r.count();
                     r.show_at(ov, r.duration());
-                    if r.back {
+                    r.rest += 1;
+                    if r.back && r.rest > REST_FRAMES {
                         self.cloaks.show(r.hwnd);
                         r.cloaked = false;
                         r.last_frame = ov.filter(|_| r.thumb.is_some()).map(|o| o.dest(r.path.win));
@@ -1760,6 +1772,9 @@ impl Host {
         };
         let r = unsafe { MsgWaitForMultipleObjectsEx(Some(&[wake.0, w.ready]), LOST_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         w.credit = r.0 == WAIT_OBJECT_0.0 + 1 || r == WAIT_TIMEOUT;
+        if w.credit {
+            w.settle();
+        }
     }
 
     /// Nothing is playing: the surfaces go, and the pictures of windows that

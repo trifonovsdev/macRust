@@ -11,6 +11,8 @@
 //! it can take a frame for the next composition. Every present takes exactly
 //! one signal: more would queue frames and the picture would trail its clock.
 
+use std::time::{Duration, Instant};
+
 use macrust_ui::genie::{self, Frame, Path};
 use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -34,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Interface, PCSTR, PCWSTR, s, w};
+use windows::core::{BOOL, Interface, PCSTR, PCWSTR, s, w};
 
 const SHADER: &str = r"
 cbuffer Run : register(b0) {
@@ -117,6 +119,8 @@ pub(super) struct Warp {
     swap: IDXGISwapChain2,
     /// Signalled when the swap chain can take a frame.
     pub ready: HANDLE,
+    /// Reached once the graphics card has drawn the last frame.
+    drawn: ID3D11Query,
     /// `ready` was waited for and no frame has been presented since.
     pub credit: bool,
     target: ID3D11RenderTargetView,
@@ -314,6 +318,9 @@ impl Warp {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
+            let mut drawn = None;
+            let event = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            device.CreateQuery(&event, Some(&mut drawn)).map_err(say("query"))?;
             let ready = swap.GetFrameLatencyWaitableObject();
             if ready.is_invalid() {
                 return Err("frame latency: no object".into());
@@ -327,6 +334,7 @@ impl Warp {
                 ctx,
                 swap,
                 ready,
+                drawn: none(drawn, "query")?,
                 credit: false,
                 target: none(target, "target")?,
                 constants: none(constants, "constants")?,
@@ -396,7 +404,24 @@ impl Warp {
                 self.ctx.RSSetScissorRects(Some(&[area]));
                 self.ctx.Draw(3, 0);
             }
+            self.ctx.End(&self.drawn);
             self.swap.Present(1, DXGI_PRESENT(0)).is_ok()
+        }
+    }
+
+    /// Waits until the graphics card has drawn the last frame. The swap chain
+    /// takes the next one before that, and on a slow card the picture on
+    /// screen would trail far behind what is done to the window under it.
+    pub fn settle(&self) {
+        const LONGEST: Duration = Duration::from_millis(60);
+        let since = Instant::now();
+        let mut done = BOOL(0);
+        while since.elapsed() < LONGEST {
+            let r = unsafe { self.ctx.GetData(&self.drawn, Some((&raw mut done).cast()), size_of::<BOOL>() as u32, 0) };
+            if r.is_err() || done.as_bool() {
+                return;
+            }
+            std::thread::yield_now();
         }
     }
 

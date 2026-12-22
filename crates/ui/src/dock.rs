@@ -76,6 +76,8 @@ struct Slot {
     e: DockEntry,
     appear: Tween,
     removing: bool,
+    /// Its picture had left when it started to go: only the gap closes.
+    hollow: bool,
     bounce: Option<f32>,
     /// Share of its cell the slot takes; 0 while its icon is carried around.
     space: Tween,
@@ -85,7 +87,7 @@ struct Slot {
 
 impl Slot {
     fn new(e: DockEntry, appear: Tween) -> Self {
-        Self { e, appear, removing: false, bounce: None, space: Tween::new(1.0), fly: None }
+        Self { e, appear, removing: false, hollow: false, bounce: None, space: Tween::new(1.0), fly: None }
     }
 
     fn app(&self) -> bool {
@@ -371,6 +373,7 @@ impl Dock {
                 s.e = e;
                 if s.removing {
                     s.removing = false;
+                    s.hollow = false;
                     s.appear.to(1.0, INSERT_S, ease_out);
                 }
                 next.push(s);
@@ -389,6 +392,7 @@ impl Dock {
         for (i, s) in pool.into_iter().enumerate() {
             if let Some(mut s) = s {
                 s.removing = true;
+                s.hollow = self.away.contains(&s.e.key);
                 s.appear.to(0.0, REMOVE_S, smoothstep);
                 next.insert(i.min(next.len()), s);
             }
@@ -730,6 +734,10 @@ impl Dock {
         let changed = self.away != keys;
         self.away = keys;
         changed
+    }
+
+    fn empty(&self, s: &Slot) -> bool {
+        s.hollow || self.away.contains(&s.e.key)
     }
 
     // -----------------------------------------------------------------------
@@ -1229,7 +1237,7 @@ impl Dock {
                     let sl = &self.slots[*i];
                     let (ix, iy, size) = self.icon_box(&g, *i, *x, *w);
                     // A landing icon is drawn by the carrying window.
-                    if size < 1.0 || sl.fly.is_some() || self.away.contains(&sl.e.key) {
+                    if size < 1.0 || sl.fly.is_some() || self.empty(sl) {
                         continue;
                     }
                     let alpha = sl.appear.value.clamp(0.0, 1.0);
@@ -1266,7 +1274,7 @@ impl Dock {
         if let Some(t) = self.tip_slot
             && self.tip.value > 0.01
             && t < self.slots.len()
-            && !self.away.contains(&self.slots[t].e.key)
+            && !self.empty(&self.slots[t])
             && let Some((_, x, w)) = g.cells.iter().find(|c| matches!(c.0, Cell::Slot(i) if i == t))
         {
             let (ix, iy, size) = self.icon_box(&g, t, *x, *w);
@@ -1803,6 +1811,25 @@ mod tests {
         d.mouse_down(x, y);
         d.mouse_move(x - 100.0, y);
         assert!(!d.dragging());
+    }
+
+    #[test]
+    fn a_tile_whose_window_has_left_stays_empty_while_its_gap_closes() {
+        let mut d = drag_dock();
+        let mut list = drag_entries(&["a"], &[]);
+        list.insert(2, window_entry("win", 192, 108));
+        d.set_entries(list.clone());
+        settle(&mut d);
+        let empty = |d: &Dock| d.slots.iter().find(|s| s.e.key == "win").map(|s| d.empty(s));
+        d.set_away(vec!["win".into()]);
+        let tile = list.remove(2);
+        d.set_entries(list.clone());
+        d.set_away(Vec::new());
+        assert_eq!(empty(&d), Some(true));
+        // Minimized again before the gap has closed.
+        list.insert(2, tile);
+        d.set_entries(list);
+        assert_eq!(empty(&d), Some(false));
     }
 
     #[test]
