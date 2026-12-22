@@ -59,6 +59,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 
 - Tahoe's glass: the slab bends the wallpaper along its rim.
 - Magnification, labels, running dots and window lists on right-click.
+- The Genie effect pours any program's window into the Dock and back out. Settings has the plain Scale effect too.
 - Minimized windows wait next to the Trash, each as a picture of the window with its app's badge. Show Desktop adds none.
 - Drag icons to rearrange them. Drag an app out to remove it.
 - Drop files on an app to open them, on Downloads to move them there, on the Trash to recycle them.
@@ -148,6 +149,7 @@ The window writes `%APPDATA%\macRust\settings.txt`. You can also edit the file b
 | `icon_size`, `magnified_size` | `52`, `72` | Dock icon sizes, in points |
 | `magnification` | `true` | Magnify Dock icons under the pointer |
 | `dock_autohide` | `false` | Hide the Dock until the pointer rests at the bottom edge |
+| `minimize_effect` | `genie` | `scale` shrinks windows into the Dock without bending them |
 | `minimize_to_app` | `false` | Minimize windows into their app's icon instead of giving each a tile next to the Trash |
 | `apps_in_dock` | `true` | The Apps item next to Finder in the Dock |
 | `reserve_dock_space` | `true` | Keep maximized windows above the Dock |
@@ -219,6 +221,7 @@ film           the film above, drawn with crates/ui
 ```
 
 - Each component is a layered window with per-pixel alpha, drawn on the CPU with `tiny-skia`. There is no WebView, Electron or .NET.
+- The Genie is a Direct3D shader over a picture of the window. Windows' own minimize animation is off while macRust runs and comes back when it quits.
 - Frames are drawn only while something moves, in step with the display. At rest the process sleeps.
 - App menus are read from the app's `HMENU` on a separate thread, so a hung app cannot freeze the menu bar.
 - Mission Control uses the window thumbnails that Windows' compositor already keeps.
