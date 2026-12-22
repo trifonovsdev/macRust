@@ -139,7 +139,7 @@
 
 Выберите **Системные настройки…** в меню у левого края строки меню, нажмите <kbd>Ctrl</kbd>+<kbd>,</kbd> в Finder или запустите `macrust.exe --settings`. Изменения действуют сразу.
 
-![Раздел «Рабочий стол и Dock» в окне настроек](docs/settings.png)
+<p align="center"><img src="docs/settings.png" alt="Раздел «Рабочий стол и Dock» в окне настроек" width="700"></p>
 
 Окно записывает `%APPDATA%\macRust\settings.txt`. Файл можно править и вручную, тогда перезапустите macRust.
 
