@@ -305,7 +305,7 @@ impl App {
         self.dock.set_screen(d.w as f32, d.h as f32, d.scale);
         self.dock.set_origin(d.x, d.y);
         self.scale.set_place((d.x, d.y), self.bar_at(self.mon.dock).height_px());
-        self.scale.prepare((d.w, d.h));
+        self.scale.prepare((d.w, d.h), self.settings.minimize_effect == "genie");
         self.dock_s.dirty = true;
         let several = self.mon.several();
         if let Some(cap) = &mut self.x.capture

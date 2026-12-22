@@ -1007,7 +1007,7 @@ mod windows_release_check {
         std::fs::OpenOptions::new().create_new(true).write(true).open(&settings_path).unwrap()
             .write_all(opts).unwrap();
         let motion = (
-            super::super::genie::spi_min_animate(),
+            super::super::native_anim::spi_min_animate(),
             super::super::system::animation_effects_enabled(),
         );
         let taskbar = || unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok() }
@@ -1162,7 +1162,7 @@ mod windows_release_check {
         unsafe { GetExitCodeProcess(h.0, &mut code).unwrap(); }
         assert_eq!(code, 0);
         assert_eq!(taskbar(), taskbar_before);
-        assert_eq!(motion, (super::super::genie::spi_min_animate(), super::super::system::animation_effects_enabled()));
+        assert_eq!(motion, (super::super::native_anim::spi_min_animate(), super::super::system::animation_effects_enabled()));
         // A newer settings version rewrites the file with the new keys; every
         // value that was set must survive.
         let kept = std::fs::read_to_string(&settings_path).unwrap();
@@ -1254,7 +1254,7 @@ mod windows_release_check {
         wait_until(|| std::fs::read_to_string(super::super::files::trace_path()).ok()
             .filter(|s| s.contains("2 items, first batch")));
         exercise_finder_client(hwnd, finder.0.id());
-        let before = super::super::genie::spi_min_animate();
+        let before = super::super::native_anim::spi_min_animate();
         let policy = super::super::scale::dock_animation_allowed();
         match super::super::scale::probe_thumbnail(hwnd) {
             Ok((w, h)) if w > 0 && h > 0 => println!("DWM thumbnail registered in an owned test surface for separate Finder process ({w}x{h}); Dock policy currently eligible={policy}."),
@@ -1269,10 +1269,10 @@ mod windows_release_check {
         wait_until(|| winops::is_minimized(hwnd).then_some(()));
         assert!(files::dock_move(hwnd, Dir::Restore, Some(anchor), None));
         wait_until(|| (!winops::is_minimized(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool()).then_some(()));
-        assert_eq!(super::super::genie::spi_min_animate(), before, "fixture must not change Windows minimize animation");
+        assert_eq!(super::super::native_anim::spi_min_animate(), before, "fixture must not change Windows minimize animation");
         assert_eq!(super::super::system::animation_effects_enabled(), general_motion, "fixture must not change Windows general motion");
         let max_eligible = exercise_maximized_finder(hwnd, finder.0.id());
-        assert_eq!(super::super::genie::spi_min_animate(), before);
+        assert_eq!(super::super::native_anim::spi_min_animate(), before);
         assert_eq!(super::super::system::animation_effects_enabled(), general_motion);
         println!("Verified Dock IPC against the real Finder process, minimize/restore, unchanged Windows motion options.");
         unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };

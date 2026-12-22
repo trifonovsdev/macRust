@@ -39,7 +39,7 @@ impl Rect {
 }
 
 /// Where a window goes, in screen px.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Path {
     /// The window's visible frame at rest.
     pub win: Rect,
@@ -161,8 +161,8 @@ pub fn vblank_after(now: i64, vblank: i64, period: i64) -> i64 {
 
 /// Frames a run of `DURATION_S` shows at `period_s` per refresh, the first
 /// (still) frame included.
-pub fn expected_frames(period_s: f32) -> u32 {
-    if period_s <= 0.0 { 0 } else { (DURATION_S / period_s).round() as u32 }
+pub fn expected_frames(duration_s: f32, period_s: f32) -> u32 {
+    if period_s <= 0.0 { 0 } else { (duration_s / period_s).round() as u32 }
 }
 
 /// One run's clock: the time of each frame is the vblank it is shown at,
@@ -367,8 +367,8 @@ mod tests {
 
     #[test]
     fn expected_frames_at_common_rates() {
-        assert_eq!(expected_frames(1.0 / 60.0), 12);
-        assert_eq!(expected_frames(1.0 / 144.0), 29);
-        assert_eq!(expected_frames(0.0), 0);
+        assert_eq!(expected_frames(DURATION_S, 1.0 / 60.0), 12);
+        assert_eq!(expected_frames(DURATION_S, 1.0 / 144.0), 29);
+        assert_eq!(expected_frames(DURATION_S, 0.0), 0);
     }
 }

@@ -4,9 +4,8 @@
 //! behind it and never itself. Frames stay in memory and are never saved.
 
 use macrust_ui::WinRect;
-use macrust_ui::genie;
 use macrust_ui::tiny_skia::Pixmap;
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -18,8 +17,14 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
 use windows::core::{BOOL, Interface, s, w};
 
 use super::util::log;
@@ -30,7 +35,7 @@ pub struct Capture {
     dup: Option<IDXGIOutputDuplication>,
     /// The two newest desktop frames, kept on the GPU, with GetTickCount at
     /// the poll that took each: a window that has just vanished can still be
-    /// read from a frame taken before it went (genie.rs).
+    /// read from a frame taken before it went.
     frames: [Option<(ID3D11Texture2D, u32)>; 2],
     /// Index of the newest frame.
     cur: usize,
@@ -244,54 +249,6 @@ impl Capture {
         self.read(&frame, r, true)
     }
 
-    /// `genie::grid_samples` of the newest frame under `r` (BGR order),
-    /// without reading the whole region back: what is on screen under our
-    /// own windows, which the capture leaves out.
-    pub fn sample(&mut self, r: WinRect, n: usize) -> Option<Vec<[u8; 3]>> {
-        let frame = self.frames[self.cur].as_ref()?.0.clone();
-        let mut d = D3D11_TEXTURE2D_DESC::default();
-        unsafe { frame.GetDesc(&mut d) };
-        let (x0, y0) = (r.x - self.origin.0, r.y - self.origin.1);
-        // Only a region inside the output: samples of black borders would
-        // never match the window.
-        if d.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-            || r.w < 8
-            || r.h < 8
-            || x0 < 0
-            || y0 < 0
-            || x0 + r.w > d.Width as i32
-            || y0 + r.h > d.Height as i32
-        {
-            return None;
-        }
-        let (w, h) = (r.w as usize, r.h as usize);
-        let staging = self.staging_for(r.w as u32, r.h as u32)?;
-        let bx = D3D11_BOX {
-            left: x0 as u32,
-            top: y0 as u32,
-            front: 0,
-            right: (x0 + r.w) as u32,
-            bottom: (y0 + r.h) as u32,
-            back: 1,
-        };
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &frame, 0, Some(&bx));
-            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-        }
-        let pitch = m.RowPitch as usize;
-        let src = unsafe { std::slice::from_raw_parts(m.pData as *const u8, pitch * h) };
-        let mut out = Vec::with_capacity(n * n);
-        for j in 0..n {
-            for i in 0..n {
-                let o = genie::grid_at(j, h, n) * pitch + genie::grid_at(i, w, n) * 4;
-                out.push([src[o], src[o + 1], src[o + 2]]);
-            }
-        }
-        unsafe { self.ctx.Unmap(&staging, 0) };
-        Some(out)
-    }
-
     fn read(&mut self, frame: &ID3D11Texture2D, r: WinRect, bgra: bool) -> Option<Vec<u8>> {
         let mut d = D3D11_TEXTURE2D_DESC::default();
         unsafe { frame.GetDesc(&mut d) };
@@ -385,5 +342,61 @@ pub fn exclude_from_capture(hwnd: HWND) {
         let mut on = BOOL(1);
         let mut d = Data { attrib: WCA_EXCLUDED_FROM_DDA, data: &mut on as *mut BOOL as *mut _, size: size_of::<BOOL>() };
         let _ = set(hwnd, &mut d);
+    }
+}
+
+/// PrintWindow with full content (gets DirectComposition windows right on
+/// Windows 8.1+), cropped to the visible frame `r`. Opaque BGRA.
+pub fn print_window(h: HWND, r: WinRect) -> Option<Vec<u8>> {
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(h, &mut wr).ok()? };
+    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+    if ww <= 0 || wh <= 0 || r.w <= 0 || r.h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: ww,
+                biHeight: -wh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let out = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bmp| {
+            let old = SelectObject(mem, bmp.into());
+            let ok = PrintWindow(h, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+            let src = std::slice::from_raw_parts(bits as *const u8, (ww * wh * 4) as usize);
+            let (ox, oy) = (r.x - wr.left, r.y - wr.top);
+            let mut px = vec![0u8; (r.w * r.h * 4) as usize];
+            for y in 0..r.h {
+                let sy = y + oy;
+                if !(0..wh).contains(&sy) {
+                    continue;
+                }
+                for x in 0..r.w {
+                    let sx = x + ox;
+                    if (0..ww).contains(&sx) {
+                        let s = ((sy * ww + sx) * 4) as usize;
+                        let d = ((y * r.w + x) * 4) as usize;
+                        px[d..d + 3].copy_from_slice(&src[s..s + 3]);
+                        px[d + 3] = 255;
+                    }
+                }
+            }
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            ok.then_some(px)
+        });
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        out
     }
 }

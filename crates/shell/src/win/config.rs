@@ -101,7 +101,7 @@ impl Default for Settings {
             auto_update: true,
             launch_bounce: false,
             window_opening: true,
-            minimize_effect: "scale".into(),
+            minimize_effect: "genie".into(),
             file_manager: true,
             volume_hud: true,
             app_switcher: true,
@@ -200,10 +200,10 @@ pub fn load_settings() -> Settings {
     if version < 5 && s.magnified == 92.0 {
         s.magnified = 72.0;
     }
-    // Version 6: the Scale effect replaces the Genie as the default (owner,
-    // 2026-11-21: the Genie blinked on Windows 11).
-    if version < 6 {
-        s.minimize_effect = "scale".into();
+    // Version 9: the Genie, now drawn by the graphics card, is the default as
+    // in macOS. Versions 6-8 wrote "scale" without offering a choice.
+    if version < 9 {
+        s.minimize_effect = "genie".into();
     }
     // Version 3 added `auto_update`, version 4 `animate_opening`, version 7
     // `file_manager`, version 8 the volume indicator, the app switcher, Mission
@@ -214,7 +214,7 @@ pub fn load_settings() -> Settings {
     s
 }
 
-const SETTINGS_VERSION: u32 = 8;
+const SETTINGS_VERSION: u32 = 9;
 
 pub fn save_settings(s: &Settings) {
     let _lock = lock();
@@ -246,7 +246,7 @@ pub fn render(s: &Settings) -> String {
     put("", "auto_update", &s.auto_update);
     put("one brief launch hop", "animate_opening", &s.launch_bounce);
     put("animate Finder's own windows", "window_opening", &s.window_opening);
-    put("legacy token; Dock uses adaptive per-window motion", "minimize_effect", &s.minimize_effect);
+    put("how windows go into the Dock: genie | scale", "minimize_effect", &s.minimize_effect);
     put("macrust (our Finder) | explorer (Windows Explorer opens folders)", "file_manager", if s.file_manager { &"macrust" } else { &"explorer" });
     put("the volume keys show macRust's indicator", "volume_hud", &s.volume_hud);
     put("macOS-style Alt+Tab (app switcher)", "app_switcher", &s.app_switcher);
