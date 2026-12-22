@@ -57,6 +57,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 
 - Tahoe's glass: the slab bends the wallpaper along its rim.
 - Magnification, labels, running dots and window lists on right-click.
+- Minimized windows wait next to the Trash, each as a picture of the window with its app's badge. Show Desktop adds none.
 - Drag icons to rearrange them. Drag an app out to remove it.
 - Drop files on an app to open them, on Downloads to move them there, on the Trash to recycle them.
 - Downloads opens as a grid with thumbnails.
@@ -129,6 +130,7 @@ Edit `%APPDATA%\macRust\settings.txt` and restart macRust.
 | `icon_size`, `magnified_size` | `52`, `72` | Dock icon sizes, in points |
 | `magnification` | `true` | Magnify Dock icons under the pointer |
 | `dock_autohide` | `false` | Hide the Dock until the pointer rests at the bottom edge |
+| `minimize_to_app` | `false` | Minimize windows into their app's icon instead of giving each a tile next to the Trash |
 | `reserve_dock_space` | `true` | Keep maximized windows above the Dock |
 | `hide_taskbar` | `true` | Hide the Windows taskbar while macRust runs |
 | `appearance` | `auto` | `auto`, `light` or `dark` |
@@ -161,7 +163,7 @@ In the same folder:
 The goal is to match macOS 26 Tahoe. Not there yet:
 
 - The menu bar and the Dock on more than one monitor.
-- Minimized windows in the Dock, and the Apps grid that replaced Launchpad.
+- The Apps grid that replaced Launchpad.
 - Desktop widgets.
 - A settings window, Focus, and grouped notifications.
 - Brightness of a laptop's built-in display.

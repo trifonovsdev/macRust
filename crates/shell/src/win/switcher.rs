@@ -319,7 +319,7 @@ impl App {
                     if cmd == Cmd::Quit {
                         winops::close(h);
                     } else {
-                        winops::minimize(h);
+                        self.mini_hide(h);
                     }
                 }
             }

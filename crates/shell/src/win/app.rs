@@ -57,7 +57,7 @@ use super::system::{self, Network, Power, Screen, WM_APPBAR};
 use super::tracker::{self, RunningApp};
 use super::update;
 use super::workarea;
-use super::util::{known_folder, log, trace};
+use super::util::{hwnd_from_isize, known_folder, log, trace};
 use super::winops;
 use crate::{fullscreen_logic, media_dock_logic};
 
@@ -98,6 +98,9 @@ mod hotcorners;
 mod mission;
 #[path = "switcher.rs"]
 mod switcher;
+
+#[path = "minimized.rs"]
+mod minimized;
 
 /// Render time of one surface, for the diagnostic report.
 #[derive(Default)]
@@ -161,6 +164,7 @@ const T_DOCK_QUIT: u32 = 55;
 const T_EMPTY_TRASH: u32 = 56;
 const T_DOCK_HIDING: u32 = 57;
 const T_DOCK_MAGNIFY: u32 = 58;
+const T_DOCK_CLOSE: u32 = 59;
 const T_WINDOW_BASE: u32 = 1000;
 /// Eight tags, one per part of `winops::tile`.
 const T_TILE_BASE: u32 = 2000;
@@ -206,6 +210,8 @@ enum Special {
     None,
     Downloads(String),
     Trash,
+    /// A minimized window's tile.
+    Window(isize),
 }
 
 #[derive(Clone)]
@@ -304,6 +310,7 @@ pub struct App {
     sw: switcher::State,
     mc: mission::State,
     hc: hotcorners::State,
+    mini: minimized::State,
 }
 
 fn win_events_install() {
@@ -635,6 +642,7 @@ impl App {
             sw: Default::default(),
             mc: Default::default(),
             hc: Default::default(),
+            mini: minimized::State::new(bar_s_hwnd),
         };
 
         if app.settings.hide_taskbar {
@@ -858,6 +866,7 @@ impl App {
         });
         let live: HashSet<isize> = self.running.iter().flat_map(|a| a.windows.iter().map(|w| w.0 as isize)).collect();
         self.genie.forget_except(&live);
+        self.mini_sync();
         self.rebuild_dock();
         self.switcher_windows_changed();
         self.mission_windows_changed();
@@ -889,6 +898,7 @@ impl App {
                 key: key.clone(),
                 label: pin.name.clone(),
                 icon,
+                picture: None,
                 running: idx.is_some() || ling.is_some() || in_tray,
                 section: Section::Apps,
                 fallback: Fallback::App,
@@ -921,6 +931,7 @@ impl App {
                 key: a.key.clone(),
                 label: a.name.clone(),
                 icon,
+                picture: None,
                 running: true,
                 section: Section::Apps,
                 fallback: Fallback::App,
@@ -946,6 +957,7 @@ impl App {
                 key: KEY_DOWNLOADS.into(),
                 label: self.ctx.strings.downloads.into(),
                 icon: None,
+                picture: None,
                 running: false,
                 section: Section::Stacks,
                 fallback: Fallback::Folder,
@@ -963,10 +975,12 @@ impl App {
                 },
             );
         }
+        self.mini_entries(&mut entries, &mut targets);
         entries.push(DockEntry {
             key: KEY_TRASH.into(),
             label: self.ctx.strings.trash.into(),
             icon: None,
+            picture: None,
             running: false,
             section: Section::Stacks,
             fallback: Fallback::Trash,
@@ -1085,6 +1099,7 @@ impl App {
         match t.special {
             Special::Downloads(p) => self.open_stack(p),
             Special::Trash => self.launch_target(key, "shell:RecycleBinFolder"),
+            Special::Window(h) => self.mini_open(key, h),
             Special::None => {
                 let app = t.app.as_deref().and_then(|k| self.app_by_key(k)).cloned();
                 match (app, t.source) {
@@ -1103,6 +1118,11 @@ impl App {
                         {
                             use macrust_ui::genie::Dir;
                             let restore = shown.is_empty();
+                            if !restore {
+                                self.mini_take(&[h]);
+                            }
+                            let tile = minimized::tile_key(h);
+                            let key = if self.dock.has(&tile) { tile.as_str() } else { key };
                             let dir = if restore { Dir::Restore } else { Dir::Minimize };
                             if !super::files::dock_move(h, dir, self.dock_anchor(key), Some(self.dock_s.hwnd)) {
                                 if restore {
@@ -1211,6 +1231,7 @@ impl App {
     /// A window started (`start`) or stopped being minimized, by any means;
     /// `tick` is the event's GetTickCount.
     fn minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
+        self.mini_event(h, start);
         if super::files::owns_window(h) {
             return;
         }
@@ -1260,6 +1281,9 @@ impl App {
         if super::files::owns_window(h) {
             return None;
         }
+        // A window with its own tile flies to and from it.
+        let tile = minimized::tile_key(h);
+        let key = if self.dock.has(&tile) { tile.as_str() } else { key };
         let record = if winops::is_minimized(h) {
             self.scale.parked_frame(h)?
         } else {
@@ -1272,6 +1296,10 @@ impl App {
     /// `already`: Windows has minimized them (the minimize event).
     fn scale_minimize(&mut self, key: &str, windows: &[HWND], already: bool, via: &'static str) {
         let since = Instant::now();
+        if !already {
+            // The pictures and the tiles come first: the effect flies to them.
+            self.mini_take(windows);
+        }
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
         if !eligible && !already && via == "dock" {
             trace(format!("Dock used native minimize: {}", scale::dock_native_reason()));
@@ -1688,6 +1716,9 @@ impl App {
                 vec![MenuEntry::item(s.open, T_DOCK_OPEN), MenuEntry::item(s.show_in_folder, T_DOCK_REVEAL)]
             }
             Special::Trash => vec![MenuEntry::item(s.open, T_DOCK_OPEN), MenuEntry::sep(), MenuEntry::item(s.empty_trash, T_EMPTY_TRASH)],
+            Special::Window(_) => {
+                vec![MenuEntry::item(s.open, T_DOCK_OPEN), MenuEntry::sep(), MenuEntry::item(s.close_window, T_DOCK_CLOSE)]
+            }
             Special::None => {
                 let mut e = Vec::new();
                 let app = t.app.as_deref().and_then(|k| self.app_by_key(k)).cloned();
@@ -1771,13 +1802,15 @@ impl App {
                 Ok(()) => self.quit(),
                 Err(e) => log(format!("update: install failed: {e}")),
             },
-            T_HIDE => fg_windows.iter().for_each(|&w| winops::minimize(w)),
+            T_HIDE => fg_windows.iter().for_each(|&w| self.mini_hide(w)),
             T_HIDE_OTHERS => {
-                for a in &self.running {
-                    if !a.windows.iter().any(|w| fg_windows.contains(w)) {
-                        a.windows.iter().for_each(|&w| winops::minimize(w));
-                    }
-                }
+                let others: Vec<HWND> = self
+                    .running
+                    .iter()
+                    .filter(|a| !a.windows.iter().any(|w| fg_windows.contains(w)))
+                    .flat_map(|a| a.windows.iter().copied())
+                    .collect();
+                others.into_iter().for_each(|w| self.mini_hide(w));
             }
             T_SHOW_ALL => {
                 for a in &self.running {
@@ -1835,6 +1868,11 @@ impl App {
                 Special::Downloads(p) => self.launch_target(key, p),
                 _ => self.dock_click(key),
             },
+            T_DOCK_CLOSE => {
+                if let Special::Window(h) = t.special {
+                    winops::close(hwnd_from_isize(h));
+                }
+            }
             T_DOCK_NEW => {
                 if let Some(src) = &t.source {
                     self.launch(key, src);
@@ -2646,6 +2684,7 @@ impl App {
                     self.schedule_clock();
                 }
                 TIMER_STATUS => {
+                    self.mini_tick();
                     self.observe_fullscreen(false);
                     self.refresh_status();
                     self.extras_tick();
@@ -2662,6 +2701,7 @@ impl App {
                         self.refresh_windows();
                     }
                 }
+                minimized::TIMER_MINI if is_bar => self.mini_settle(),
                 TIMER_FULLSCREEN if is_bar => self.observe_fullscreen(false),
                 TIMER_MEDIA_DOCK if is_bar => self.sample_media_dock(),
                 TIMER_CARET => self.spot_s.dirty = self.spot.shown(),
@@ -2700,12 +2740,14 @@ impl App {
                     self.close_menu(true);
                 }
                 self.refresh_foreground();
+                self.mini_tick();
                 self.observe_fullscreen(true);
             }
             WM_APP_MINIMIZE => {
                 self.minimize_event(HWND(wp.0 as *mut _), lp.0 & 1 != 0, (lp.0 >> 1) as u32);
             }
             scale::WM_APP_SCALE => self.scale.on_message(),
+            minimized::WM_APP_SHOT => self.mini_shots(),
             WM_APP_PRESS => self.press(wp.0 as isize as i32, lp.0 as i32),
             WM_APP_RELEASE => return Some(LRESULT(self.release(wp.0 as isize as i32, lp.0 as i32) as isize)),
             WM_APP_TASKBAR => {

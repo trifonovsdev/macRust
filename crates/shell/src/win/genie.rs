@@ -327,7 +327,7 @@ pub fn grab(cap: Option<&mut Capture>, h: HWND, r: WinRect, before: Option<u32>,
 
 /// PrintWindow with full content (gets DirectComposition windows right on
 /// Windows 8.1+), cropped to the visible frame `r`. Opaque BGRA.
-fn print_window(h: HWND, r: WinRect) -> Option<Vec<u8>> {
+pub(super) fn print_window(h: HWND, r: WinRect) -> Option<Vec<u8>> {
     let mut wr = RECT::default();
     unsafe { GetWindowRect(h, &mut wr).ok()? };
     let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
