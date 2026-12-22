@@ -95,7 +95,7 @@ Updates install themselves at the next start. A build that fails to start is rol
   <img src="docs/notifications.png" alt="A notification banner" width="49%">
 </p>
 
-- Wi-Fi, Bluetooth, dark mode, screenshot, calculator and lock, the brightness of external monitors, and volume.
+- Wi-Fi, Bluetooth, dark mode, screenshot, calculator and lock, the brightness of external monitors and laptop screens, and volume.
 - Now Playing for any app that reports media to Windows, with cover art and controls.
 - Notifications from every app, with banners and a calendar. Windows shows its own banners too; turn on Do Not Disturb in Windows to see only macRust's.
 - The volume keys show a Tahoe indicator under the menu bar.
@@ -171,7 +171,6 @@ The goal is to match macOS 26 Tahoe. Not there yet:
 - The Apps grid that replaced Launchpad.
 - Desktop widgets.
 - Focus and grouped notifications.
-- Brightness of a laptop's built-in display.
 - Signed builds. Updates are checked against a SHA-256 file from the same release, which catches broken downloads but not a compromised account.
 
 Windows also sets some limits. Apps that draw their own menus (browsers, Electron and Store apps) do not expose them, so those apps get the common commands instead.

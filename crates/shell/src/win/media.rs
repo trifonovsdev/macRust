@@ -1,6 +1,6 @@
 //! Volume, Wi-Fi, Bluetooth, brightness and now-playing for the Control Center.
 //!
-//! Everything slow (WinRT, WLAN, DDC/CI, WIC) runs on one worker thread; the UI only
+//! Everything slow (WinRT, WLAN, DDC/CI, WMI, WIC) runs on one worker thread; the UI only
 //! clones the latest `Snapshot` and sends `Command`s.
 
 use std::collections::HashSet;
@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::Interface;
 
 use super::icons::Rgba;
+use super::panel_brightness::Panel;
 use super::util::{hwnd_from_isize, hwnd_to_isize, log};
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -79,6 +80,8 @@ pub enum Command {
     SetWifi(bool),
     SetBluetooth(bool),
     SetBrightness(f32),
+    /// Control Center opened or closed: brightness is only followed while open.
+    ControlOpen(bool),
     PlayPause,
     Next,
     Previous,
@@ -93,9 +96,10 @@ const MIN_WAIT: Duration = Duration::from_millis(50);
 const VOLUME_EVERY: Duration = Duration::from_secs(1);
 const PLAYING_EVERY: Duration = Duration::from_secs(1);
 const NET_EVERY: Duration = Duration::from_secs(3);
-// `Refresh` reads it whenever Control Center opens.
+// Read at start (is there a slider at all?), when Control Center opens and, while
+// it stays open, at this interval.
 const BRIGHTNESS_EVERY: Duration = Duration::from_secs(60);
-// A display without DDC/CI is probed rarely: each probe can take hundreds of ms.
+// A display without DDC/CI or WMI is probed rarely: each probe can take hundreds of ms.
 const BRIGHTNESS_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -168,8 +172,20 @@ struct Worker {
     track: Option<(String, String, String)>,
     art: Option<ArtId>,
     art_tries: u8,
-    // None: unknown, Some(false): DDC/CI unavailable (retried after BRIGHTNESS_RETRY).
-    ddc: Option<bool>,
+    /// How the brightness was last read; None before the first try.
+    backlight: Option<Backlight>,
+    panel: Option<Panel>,
+    control_open: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Backlight {
+    /// DDC/CI: an external monitor.
+    Ddc,
+    /// WMI: a built-in panel.
+    Panel,
+    /// Neither (retried after BRIGHTNESS_RETRY).
+    Missing,
 }
 
 impl Worker {
@@ -187,7 +203,9 @@ impl Worker {
             track: None,
             art: None,
             art_tries: 0,
-            ddc: None,
+            backlight: None,
+            panel: None,
+            control_open: false,
         }
     }
 
@@ -212,7 +230,10 @@ impl Worker {
         loop {
             let mut cmds = Vec::new();
             // Sleep until a source is due; a command wakes the channel at once.
-            let next = due.volume.min(due.playing).min(due.net).min(due.brightness);
+            let mut next = due.volume.min(due.playing).min(due.net);
+            if self.control_open || self.backlight.is_none() {
+                next = next.min(due.brightness);
+            }
             match rx.recv_timeout(next.saturating_duration_since(Instant::now()).max(MIN_WAIT)) {
                 Ok(c) => cmds.push(c),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -232,7 +253,7 @@ impl Worker {
         let mut snap = self.current.clone();
         // Radios, Wi-Fi, DDC/CI and the media session take up to hundreds of
         // ms: a dragged volume slider must not wait for them.
-        let quick = cmds.iter().all(|c| matches!(c, Command::SetVolume(_) | Command::SetMuted(_) | Command::SetBrightness(_)));
+        let quick = cmds.iter().all(|c| matches!(c, Command::SetVolume(_) | Command::SetMuted(_) | Command::SetBrightness(_) | Command::ControlOpen(_)));
         let commanded = !cmds.is_empty();
         let mut force = commanded && !quick;
         // Sliders fire many commands: only the last value of each is applied.
@@ -251,6 +272,13 @@ impl Worker {
                 Command::Next => self.control(|s| s.TrySkipNextAsync()?.join().map(|_| ())),
                 Command::Previous => self.control(|s| s.TrySkipPreviousAsync()?.join().map(|_| ())),
                 Command::Refresh => force = true,
+                Command::ControlOpen(open) => {
+                    self.control_open = open;
+                    // A missing one keeps its slower retry.
+                    if open && self.backlight != Some(Backlight::Missing) {
+                        due.brightness = Instant::now();
+                    }
+                }
             }
         }
         if let Some(v) = volume {
@@ -275,17 +303,9 @@ impl Worker {
             snap.bluetooth = self.read_bluetooth();
             due.net = now + NET_EVERY;
         }
-        if now >= due.brightness && brightness.is_none() {
+        if (self.control_open || self.backlight.is_none()) && now >= due.brightness && brightness.is_none() {
             snap.brightness = self.read_brightness();
-            due.brightness = now
-                + if self.ddc == Some(false) {
-                    BRIGHTNESS_RETRY
-                } else {
-                    BRIGHTNESS_EVERY
-                };
-        } else if force && brightness.is_none() && self.ddc == Some(true) {
-            snap.brightness = self.read_brightness();
-            due.brightness = now + BRIGHTNESS_EVERY;
+            due.brightness = now + if self.backlight == Some(Backlight::Missing) { BRIGHTNESS_RETRY } else { BRIGHTNESS_EVERY };
         }
         if force || now >= due.playing {
             snap.now_playing = self.read_playing();
@@ -454,7 +474,7 @@ impl Worker {
         Some(Wifi { on, ssid, signal })
     }
 
-    // ---- brightness (DDC/CI on external monitors; laptop panels are not supported) ----
+    // ---- brightness (DDC/CI on external monitors, WMI on built-in panels) ----
 
     fn with_monitor<T>(&mut self, f: impl FnOnce(HANDLE) -> Option<T>) -> Option<T> {
         unsafe {
@@ -469,22 +489,55 @@ impl Worker {
         }
     }
 
+    /// DDC/CI of the primary monitor first, so the slider means the screen in
+    /// front; the built-in panel when that monitor has none.
     fn read_brightness(&mut self) -> Option<f32> {
-        let r = self.with_monitor(|h| unsafe {
+        let (kind, value) = match self.read_ddc() {
+            Some(v) => (Backlight::Ddc, Some(v)),
+            None => match self.read_panel() {
+                Some(v) => (Backlight::Panel, Some(v)),
+                None => (Backlight::Missing, None),
+            },
+        };
+        self.backlight = Some(kind);
+        value
+    }
+
+    fn read_panel(&mut self) -> Option<f32> {
+        if self.panel.is_none() {
+            match Panel::connect() {
+                Ok(p) => self.panel = Some(p),
+                Err(e) => self.log_once("wmi", e.to_string()),
+            }
+        }
+        self.panel.as_ref()?.read()
+    }
+
+    fn set_brightness(&mut self, v: f32) -> bool {
+        match self.backlight {
+            Some(Backlight::Ddc) => self.set_ddc(v),
+            Some(Backlight::Panel) => match self.panel.as_ref().map(|p| p.set(v)) {
+                Some(Err(e)) => {
+                    self.log_once("set-brightness", format!("WMI: {e}"));
+                    false
+                }
+                r => r.is_some(),
+            },
+            Some(Backlight::Missing) | None => false,
+        }
+    }
+
+    fn read_ddc(&mut self) -> Option<f32> {
+        self.with_monitor(|h| unsafe {
             let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
             if GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0 || max <= min {
                 return None;
             }
             Some(((cur.clamp(min, max) - min) as f32) / ((max - min) as f32))
-        });
-        self.ddc = Some(r.is_some());
-        r
+        })
     }
 
-    fn set_brightness(&mut self, v: f32) -> bool {
-        if self.ddc == Some(false) {
-            return false;
-        }
+    fn set_ddc(&mut self, v: f32) -> bool {
         let v = v.clamp(0.0, 1.0);
         let ok = self.with_monitor(|h| unsafe {
             let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
