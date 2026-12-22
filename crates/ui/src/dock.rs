@@ -255,6 +255,8 @@ pub struct Dock {
     slide: Tween,
     /// The item files are being dragged over.
     drop_key: Option<String>,
+    /// Tiles of windows on their way in or out: a gap until they land.
+    away: Vec<String>,
     reduce_motion: bool,
     pub events: Vec<DockEvent>,
 }
@@ -292,6 +294,7 @@ impl Dock {
             poof: None,
             slide: Tween::new(1.0),
             drop_key: None,
+            away: Vec::new(),
             reduce_motion: false,
             events: Vec::new(),
         }
@@ -720,6 +723,13 @@ impl Dock {
     pub fn set_drop_target(&mut self, key: Option<&str>) {
         self.drop_key = key.map(String::from);
         self.refresh_hover();
+    }
+
+    /// Leaves the place of these tiles empty. True if that changed.
+    pub fn set_away(&mut self, keys: Vec<String>) -> bool {
+        let changed = self.away != keys;
+        self.away = keys;
+        changed
     }
 
     // -----------------------------------------------------------------------
@@ -1214,7 +1224,7 @@ impl Dock {
                     let sl = &self.slots[*i];
                     let (ix, iy, size) = self.icon_box(&g, *i, *x, *w);
                     // A landing icon is drawn by the carrying window.
-                    if size < 1.0 || sl.fly.is_some() {
+                    if size < 1.0 || sl.fly.is_some() || self.away.contains(&sl.e.key) {
                         continue;
                     }
                     let alpha = sl.appear.value.clamp(0.0, 1.0);
@@ -1251,6 +1261,7 @@ impl Dock {
         if let Some(t) = self.tip_slot
             && self.tip.value > 0.01
             && t < self.slots.len()
+            && !self.away.contains(&self.slots[t].e.key)
             && let Some((_, x, w)) = g.cells.iter().find(|c| matches!(c.0, Cell::Slot(i) if i == t))
         {
             let (ix, iy, size) = self.icon_box(&g, t, *x, *w);

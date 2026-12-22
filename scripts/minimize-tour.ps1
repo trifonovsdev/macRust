@@ -98,9 +98,10 @@ $file = Join-Path $env:USERPROFILE 'Documents\Packing list.txt'
 $note = Start-Process notepad.exe "`"$file`"" -PassThru; Start-Sleep 3
 Front; [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 2
 Shot 'before'
+# The Dock holds Apps, Notepad, Downloads and the Trash.
 $dock = $H - 40
 
-Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
 Film 'dock-in' { Tap }
 Shot 'in-dock'
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
@@ -115,12 +116,12 @@ Film 'keys-in' { Keys @(0x5B, $DOWN) }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'keys-out' { Tap }
 # Clicked again half way in.
-Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
 Film 'turn' { Tap; Start-Sleep -Milliseconds 260; Tap } 1200
 Shot 'turned'
 if (-not ([Desk]::Windows() -match 'foreground: Notepad')) { Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1; Tap; Start-Sleep 2 }
 Front; Keys @(0x5B, $UP); Start-Sleep 1
-Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
 Film 'max-in' { Tap }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'max-out' { Tap }
@@ -133,7 +134,7 @@ Keys @($DOWN); Shot 'settings-dock'
 Keys @($CTRL, 0x57); Start-Sleep 1; Front
 [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 1
 
-Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
 Film 'scale-in' { Tap }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'scale-out' { Tap }

@@ -115,6 +115,8 @@ const UNCOVER_MAX_S: f32 = 0.5;
 /// Genie restore: the picture, taken before the minimize, dissolves into the
 /// window, whose content may have changed since.
 const DISSOLVE_S: f32 = 0.09;
+/// Genie: how long its shadow takes to grow to its full strength.
+const SHADOW_S: f32 = 0.12;
 /// Pictures kept on the GPU for restoring minimized windows.
 const PICTURE_BYTES: usize = 192 << 20;
 /// The overlay's background, keyed out. Not black: DWM may key thumbnail
@@ -677,7 +679,9 @@ impl Run {
         match &mut self.flow {
             Some(f) => {
                 f.frame = genie::frame(&f.path, dir, t + f.from);
-                f.shadow = 1.0;
+                // Up from, and back to, the lighter shadow of a Windows window.
+                let rest = if dir == Dir::Minimize { t + f.from } else { genie::duration(dir) - t - f.from };
+                f.shadow = 0.4 + 0.6 * (rest / SHADOW_S).clamp(0.0, 1.0);
             }
             None => self.place(ov, scale::progress(dir, t)),
         }
@@ -817,6 +821,16 @@ struct Shared {
     pictures: Vec<isize>,
 }
 
+impl Shared {
+    /// Windows in an effect or waiting for one.
+    fn playing(&self) -> Vec<isize> {
+        let mut v = [self.runs.as_slice(), self.pending.as_slice()].concat();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
 fn lock(s: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -850,6 +864,7 @@ impl Host {
     /// Under one lock, so a window is never seen neither pending nor running.
     fn publish(&mut self) {
         let mut s = lock(&self.shared);
+        let before = s.playing();
         for h in self.taken.drain(..) {
             if let Some(i) = s.pending.iter().position(|&p| p == h) {
                 s.pending.swap_remove(i);
@@ -860,6 +875,11 @@ impl Host {
         s.overlay = self.overlay.is_some();
         s.warp = self.warp.is_some();
         s.pictures = self.pictures.iter().map(|p| p.0).collect();
+        if s.playing() != before {
+            unsafe {
+                let _ = PostMessageW(Some(self.notify), WM_APP_SCALE, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     /// Restore on the UI thread for a foreground gesture. A later click or
@@ -1762,7 +1782,12 @@ impl Scale {
         }
     }
 
-    /// `WM_APP_SCALE` on the UI thread: a restore has played.
+    pub fn playing(&self) -> Vec<isize> {
+        if self.alive().is_some() { lock(&self.shared).playing() } else { Vec::new() }
+    }
+
+    /// `WM_APP_SCALE` on the UI thread: a restore has played, or the windows
+    /// on their way have changed.
     pub fn on_message(&self) {
         let requests = std::mem::take(&mut lock(&self.shared).bring_forward);
         for (target, from) in requests { target.restore(Some(from)); }

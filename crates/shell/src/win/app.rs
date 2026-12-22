@@ -1298,6 +1298,15 @@ impl App {
         }
         let s = self.dock_screen();
         self.scale.minimize(items, gone.is_some(), (s.w, s.h), via, since);
+        self.dock_away();
+    }
+
+    /// The Dock keeps the place of a window that is flying in or out empty.
+    fn dock_away(&mut self) {
+        let keys = self.scale.playing().into_iter().map(|h| minimized::tile_key(hwnd_from_isize(h))).collect();
+        if self.dock.set_away(keys) {
+            self.dock_s.dirty = true;
+        }
     }
 
     /// Restores `windows` out of the Dock icon of `key`; the first comes to the front.
@@ -1323,6 +1332,7 @@ impl App {
                 }
             }
         }
+        self.dock_away();
     }
 
     /// A window started (`start`) or stopped being minimized, by any means;
@@ -1365,6 +1375,7 @@ impl App {
             return;
         }
         minbutton::start(self.bar_s.hwnd);
+        self.win_down_enable(true);
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::{RegisterShellHookWindow, RegisterWindowMessageW};
             if RegisterShellHookWindow(self.bar_s.hwnd).as_bool() {
@@ -2710,7 +2721,10 @@ impl App {
             WM_APP_MINIMIZE => {
                 self.minimize_event(HWND(wp.0 as *mut _), lp.0 & 1 != 0, (lp.0 >> 1) as u32);
             }
-            scale::WM_APP_SCALE => self.scale.on_message(),
+            scale::WM_APP_SCALE => {
+                self.scale.on_message();
+                self.dock_away();
+            }
             minimized::WM_APP_SHOT => self.mini_shots(),
             WM_APP_PRESS => self.press(wp.0 as isize as i32, lp.0 as i32),
             WM_APP_RELEASE => return Some(LRESULT(self.release(wp.0 as isize as i32, lp.0 as i32) as isize)),
