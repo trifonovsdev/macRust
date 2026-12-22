@@ -77,7 +77,8 @@ use crate::files_logic;
 const CLASS: PCWSTR = w!("macRust.Files");
 const WM_APP_ENUM: u32 = WM_APP + 10;
 const WM_APP_CHANGED: u32 = WM_APP + 11;
-const WM_APP_COLUMN: u32 = WM_APP + 13;
+// WM_APP + 13 is pacer::MESSAGE.
+const WM_APP_COLUMN: u32 = WM_APP + 15;
 const WM_APP_SEARCH: u32 = WM_APP + 14;
 /// In Win32_UI_Controls, a feature we do not otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
