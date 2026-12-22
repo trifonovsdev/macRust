@@ -1309,6 +1309,20 @@ impl App {
         }
     }
 
+    /// Keeps the windows on their way aimed at their tiles while the Dock moves.
+    fn follow_tiles(&mut self) {
+        let tiles = self
+            .scale
+            .playing()
+            .into_iter()
+            .filter_map(|h| {
+                let (x, y, w, h_) = self.dock.icon_rect(&minimized::tile_key(hwnd_from_isize(h)))?;
+                Some((h, GenieRect { x, y, w, h: h_ }))
+            })
+            .collect();
+        self.scale.follow(tiles);
+    }
+
     /// Restores `windows` out of the Dock icon of `key`; the first comes to the front.
     fn restore_windows(&mut self, key: &str, windows: &[HWND]) {
         let since = Instant::now();
@@ -1415,6 +1429,9 @@ impl App {
             return;
         }
         let Some((h, hit)) = self.hit_test(x, y) else { return };
+        if hit == 0 {
+            trace("press: the window did not say what is under the pointer");
+        }
         if hit != HTMINBUTTON || winops::is_minimized(h) || self.scale.busy(h) {
             return;
         }
@@ -1422,10 +1439,10 @@ impl App {
         let since = Instant::now();
         let Some(item) = self.minimize_item(&key, h, None) else { return };
         let s = self.dock_screen();
-        if self.scale.arm(item, (s.w, s.h)) {
-            minbutton::set_armed(Some(h));
-            trace(format!("armed: minimize button pressed, first frame staged in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
-        }
+        let armed = self.scale.arm(item, (s.w, s.h));
+        minbutton::set_armed(armed.then_some(h));
+        let what = if armed { "first frame staged" } else { "nothing staged" };
+        trace(format!("minimize button pressed: {what} in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
     }
 
     /// The release while a first frame is staged; the hook holds it until this
@@ -2243,6 +2260,7 @@ impl App {
         if self.dock.animating() {
             self.dock.update(dt);
             self.dock_s.dirty = true;
+            self.follow_tiles();
         }
         self.dock_moving();
         if self.spot.shown() {
@@ -2726,7 +2744,10 @@ impl App {
                 self.dock_away();
             }
             minimized::WM_APP_SHOT => self.mini_shots(),
-            WM_APP_PRESS => self.press(wp.0 as isize as i32, lp.0 as i32),
+            WM_APP_PRESS => {
+                self.press(wp.0 as isize as i32, lp.0 as i32);
+                minbutton::press_seen();
+            }
             WM_APP_RELEASE => return Some(LRESULT(self.release(wp.0 as isize as i32, lp.0 as i32) as isize)),
             WM_APP_TASKBAR => {
                 if self.taskbar_hidden {

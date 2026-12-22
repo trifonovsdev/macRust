@@ -13,9 +13,10 @@
 //!
 //! The hook runs on its own thread so a busy UI thread never delays the
 //! mouse; it waits for the UI thread only on a release while a frame is
-//! staged, and never longer than `RELEASE_WAIT_MS`.
+//! staged, or while a quick click's press is still being looked at, and never
+//! longer than `RELEASE_WAIT_MS`.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -33,11 +34,13 @@ pub const WM_APP_RELEASE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP 
 
 /// Well below the system's low-level hook timeout (LowLevelHooksTimeout,
 /// 300 ms by default), past which Windows skips, then removes, the hook.
-const RELEASE_WAIT_MS: u32 = 60;
+const RELEASE_WAIT_MS: u32 = 120;
 
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 /// The window whose first frame is staged, 0 for none.
 static ARMED: AtomicIsize = AtomicIsize::new(0);
+/// A press the shell has not finished looking at.
+static PRESSED: AtomicBool = AtomicBool::new(false);
 
 pub fn start(notify: HWND) {
     NOTIFY.store(notify.0 as isize, Ordering::Relaxed);
@@ -62,6 +65,11 @@ pub fn set_armed(h: Option<HWND>) {
     ARMED.store(h.map_or(0, |h| h.0 as isize), Ordering::Relaxed);
 }
 
+/// The shell knows now what was pressed.
+pub fn press_seen() {
+    PRESSED.store(false, Ordering::Relaxed);
+}
+
 unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
@@ -69,9 +77,9 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let (x, y) = (WPARAM(info.pt.x as isize as usize), LPARAM(info.pt.y as isize));
         match wp.0 as u32 {
             WM_LBUTTONDOWN => unsafe {
-                let _ = PostMessageW(Some(notify), WM_APP_PRESS, x, y);
+                PRESSED.store(PostMessageW(Some(notify), WM_APP_PRESS, x, y).is_ok(), Ordering::Relaxed);
             },
-            WM_LBUTTONUP if ARMED.load(Ordering::Relaxed) != 0 => unsafe {
+            WM_LBUTTONUP if ARMED.load(Ordering::Relaxed) != 0 || PRESSED.swap(false, Ordering::Relaxed) => unsafe {
                 // The app gets the release (and minimizes) only after this.
                 let _ = SendMessageTimeoutW(notify, WM_APP_RELEASE, x, y, SMTO_ABORTIFHUNG, RELEASE_WAIT_MS, None);
             },
