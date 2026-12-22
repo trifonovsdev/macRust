@@ -73,6 +73,7 @@ impl App {
             self.focus_changed();
         }
         self.bar.set_desktop_button(now.desktop_button, &self.ctx);
+        self.mirror_bars();
         if old.tray_icons != now.tray_icons {
             self.set_tray_host(now.tray_icons);
         }
@@ -87,7 +88,7 @@ impl App {
             self.switcher_enable();
         }
         if old.mission_keys != now.mission_keys {
-            self.mission_hotkeys(!self.fullscreen);
+            self.mission_hotkeys(!self.mon.full(self.mon.front));
         }
         if old.hot_corners != now.hot_corners {
             self.corners_sync();

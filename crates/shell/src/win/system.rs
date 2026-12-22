@@ -3,13 +3,15 @@
 
 use std::ffi::c_void;
 
+use macrust_ui::WinRect;
 use macrust_ui::tiny_skia::{IntSize, Pixmap};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, GENERIC_READ, HANDLE, HWND, LPARAM, LUID, POINT, RECT, WPARAM,
 };
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BACKGROUND, GetMonitorInfoW, GetSysColor, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    COLOR_BACKGROUND, EnumDisplayMonitors, GetMonitorInfoW, GetSysColor, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
@@ -22,7 +24,7 @@ use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState};
@@ -47,14 +49,61 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use super::util::{data_dir, from_wide, log, wide};
+use crate::monitors_logic::{self, Monitor};
 
+/// Not in this crate version.
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Screen {
+    /// Its corner on the desktop: (0, 0) for the primary, maybe negative for others.
+    pub x: i32,
+    pub y: i32,
     pub w: i32,
     pub h: i32,
     pub scale: f32,
+}
+
+impl Screen {
+    pub fn rect(&self) -> WinRect {
+        WinRect { x: self.x, y: self.y, w: self.w, h: self.h }
+    }
+
+    /// A rect of this display as desktop px.
+    pub fn place(&self, r: WinRect) -> WinRect {
+        WinRect { x: r.x + self.x, y: r.y + self.y, ..r }
+    }
+}
+
+/// Every monitor of the desktop, see `monitors_logic::order`.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn one(mon: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(out.0 as *mut Vec<Monitor>) };
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let (mut dx, mut dy) = (96u32, 96u32);
+        unsafe {
+            if GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool() {
+                let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                let r = mi.monitorInfo.rcMonitor;
+                out.push(Monitor {
+                    name: from_wide(&mi.szDevice),
+                    rect: WinRect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top },
+                    scale: dx as f32 / 96.0,
+                    primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                });
+            }
+        }
+        BOOL(1)
+    }
+    let mut v: Vec<Monitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(one), LPARAM(&mut v as *mut Vec<Monitor> as isize));
+    }
+    monitors_logic::order(v)
 }
 
 pub fn primary_screen() -> Screen {
@@ -65,7 +114,7 @@ pub fn primary_screen() -> Screen {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let r = mi.rcMonitor;
-        Screen { w: (r.right - r.left).max(640), h: (r.bottom - r.top).max(480), scale: dx as f32 / 96.0 }
+        Screen { x: 0, y: 0, w: (r.right - r.left).max(640), h: (r.bottom - r.top).max(480), scale: dx as f32 / 96.0 }
     }
 }
 
@@ -606,9 +655,10 @@ pub fn appbar_place(hwnd: HWND, top: bool, screen: &Screen, thickness: i32) {
     let mut abd = appbar_data(hwnd);
     abd.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
     abd.rc = if top {
-        RECT { left: 0, top: 0, right: screen.w, bottom: thickness }
+        RECT { left: screen.x, top: screen.y, right: screen.x + screen.w, bottom: screen.y + thickness }
     } else {
-        RECT { left: 0, top: screen.h - thickness, right: screen.w, bottom: screen.h }
+        let bottom = screen.y + screen.h;
+        RECT { left: screen.x, top: bottom - thickness, right: screen.x + screen.w, bottom }
     };
     unsafe {
         SHAppBarMessage(ABM_QUERYPOS, &mut abd);
@@ -675,7 +725,8 @@ pub fn wallpaper(w: u32, h: u32) -> Option<Pixmap> {
     let style: u32 = reg_string(HKEY_CURRENT_USER, r"Control Panel\Desktop", "WallpaperStyle")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(10);
-    match decode_into(&mut screen, &path, style) {
+    let whole = WinRect { x: 0, y: 0, w: w as i32, h: h as i32 };
+    match decode_into(&mut screen, whole, &path, style) {
         Ok(()) => Some(screen),
         Err(e) => {
             log(format!("wallpaper '{path}': {e}"));
@@ -684,8 +735,66 @@ pub fn wallpaper(w: u32, h: u32) -> Option<Pixmap> {
     }
 }
 
-fn decode_into(screen: &mut Pixmap, path: &str, style: u32) -> windows::core::Result<()> {
+/// The desktop picture of each of `mons`: Windows can give every monitor its
+/// own, or spread one over all of them. Slow, and needs COM: for a worker.
+pub fn wallpapers(mons: &[Monitor]) -> Vec<Option<Pixmap>> {
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let dw: windows::core::Result<IDesktopWallpaper> = unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) };
+    let Ok(dw) = dw.map_err(|e| log(format!("wallpapers: {e}"))) else {
+        return mons.iter().map(|m| wallpaper(m.rect.w as u32, m.rect.h as u32)).collect();
+    };
+    let take = |p: PWSTR| unsafe {
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    };
+    let mut ids = Vec::new();
+    for i in 0..unsafe { dw.GetMonitorDevicePathCount() }.unwrap_or(0) {
+        let Ok(id) = unsafe { dw.GetMonitorDevicePathAt(i) }.map(take) else { continue };
+        // Fails for monitors that are known but not connected.
+        if let Ok(r) = unsafe { dw.GetMonitorRECT(PCWSTR(wide(&id).as_ptr())) } {
+            ids.push((r, id));
+        }
+    }
+    // DESKTOP_WALLPAPER_POSITION to WallpaperStyle.
+    let style = match unsafe { dw.GetPosition() }.map(|p| p.0) {
+        Ok(0 | 1) => 0,
+        Ok(2) => 2,
+        Ok(3) => 6,
+        Ok(5) => 22,
+        _ => 10,
+    };
+    let (l, t) = (mons.iter().map(|m| m.rect.x).min().unwrap_or(0), mons.iter().map(|m| m.rect.y).min().unwrap_or(0));
+    let r = mons.iter().map(|m| m.rect.x + m.rect.w).max().unwrap_or(0);
+    let b = mons.iter().map(|m| m.rect.y + m.rect.h).max().unwrap_or(0);
+    let bg = desktop_color();
+    mons.iter()
+        .map(|m| {
+            let (_, id) = ids.iter().find(|(r, _)| (r.left, r.top) == (m.rect.x, m.rect.y))?;
+            let path = unsafe { dw.GetWallpaper(PCWSTR(wide(id).as_ptr())) }.map(take).ok()?;
+            let mut pm = Pixmap::new(m.rect.w as u32, m.rect.h as u32)?;
+            pm.fill(macrust_ui::tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], 255));
+            if path.is_empty() {
+                return Some(pm);
+            }
+            let canvas = if style == 22 {
+                WinRect { x: l - m.rect.x, y: t - m.rect.y, w: r - l, h: b - t }
+            } else {
+                WinRect { x: 0, y: 0, w: m.rect.w, h: m.rect.h }
+            };
+            decode_into(&mut pm, canvas, &path, style).map_err(|e| log(format!("wallpaper of a monitor: {e}"))).ok()?;
+            Some(pm)
+        })
+        .zip(mons)
+        .map(|(pm, m)| pm.or_else(|| wallpaper(m.rect.w as u32, m.rect.h as u32)))
+        .collect()
+}
+
+/// Draws the picture fitted to `canvas`, which is relative to `screen` and
+/// larger than it only when one picture spans several monitors.
+fn decode_into(screen: &mut Pixmap, canvas: WinRect, path: &str, style: u32) -> windows::core::Result<()> {
     let (sw, sh) = (screen.width() as i64, screen.height() as i64);
+    let (fw, fh) = (canvas.w as i64, canvas.h as i64);
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let wp = wide(path);
@@ -697,18 +806,18 @@ fn decode_into(screen: &mut Pixmap, path: &str, style: u32) -> windows::core::Re
         // WallpaperStyle: 0 center, 2 stretch, 6 fit, 10 fill, 22 span (treated as fill).
         let (tw, th) = match style {
             0 => (iw, ih),
-            2 => (sw as f64, sh as f64),
+            2 => (fw as f64, fh as f64),
             6 => {
-                let k = (sw as f64 / iw).min(sh as f64 / ih);
+                let k = (fw as f64 / iw).min(fh as f64 / ih);
                 (iw * k, ih * k)
             }
             _ => {
-                let k = (sw as f64 / iw).max(sh as f64 / ih);
+                let k = (fw as f64 / iw).max(fh as f64 / ih);
                 (iw * k, ih * k)
             }
         };
         let (tw, th) = (tw.round().max(1.0) as i64, th.round().max(1.0) as i64);
-        let (ox, oy) = ((sw - tw) / 2, (sh - th) / 2);
+        let (ox, oy) = (canvas.x as i64 + (fw - tw) / 2, canvas.y as i64 + (fh - th) / 2);
         let scaler = factory.CreateBitmapScaler()?;
         scaler.Initialize(&frame, tw as u32, th as u32, WICBitmapInterpolationModeHighQualityCubic)?;
         let conv = factory.CreateFormatConverter()?;

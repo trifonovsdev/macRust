@@ -92,8 +92,11 @@ impl App {
                 h.set(value, muted);
             }
             _ => {
-                let mut h = VolumeHud::new(device, value, muted, self.screen.scale);
-                let r = h.window_rect(self.control_center_x(), self.screen.w, self.bar.height_px());
+                self.bars_unlit();
+                self.mon.hud = self.mon.front;
+                let on = self.screen_at(self.mon.hud);
+                let mut h = VolumeHud::new(device, value, muted, on.scale);
+                let r = on.place(h.window_rect(self.control_center_x(), on.w, self.bar_at(self.mon.hud).height_px()));
                 if let Some(behind) = system::capture(r) {
                     h.set_backdrop(&behind);
                 }
@@ -102,15 +105,15 @@ impl App {
                 self.v.hud = Some(h);
             }
         }
-        self.bar.set_lit(Some(BarItem::Control));
-        self.bar_s.dirty = true;
+        self.bar_mut(self.mon.hud).set_lit(Some(BarItem::Control));
         self.v.s.dirty = true;
         self.arm_hud_timer();
         true
     }
 
     fn control_center_x(&self) -> f32 {
-        self.bar.item_rect(BarItem::Control).map_or(self.screen.w as f32, |r| (r.0 + r.1) / 2.0)
+        let on = self.mon.hud;
+        self.bar_at(on).item_rect(BarItem::Control).map_or(self.screen_at(on).w as f32, |r| (r.0 + r.1) / 2.0)
     }
 
     fn arm_hud_timer(&self) {
@@ -135,10 +138,14 @@ impl App {
             self.v.s.dirty = true;
         }
         if h.finished() {
-            self.v.hud = None;
+            self.drop_hud();
+        }
+    }
+
+    pub(super) fn drop_hud(&mut self) {
+        if self.v.hud.take().is_some() {
             self.v.s.hide();
-            self.bar.set_lit(None);
-            self.bar_s.dirty = true;
+            self.bars_unlit();
         }
     }
 

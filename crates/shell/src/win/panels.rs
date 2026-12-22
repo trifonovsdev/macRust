@@ -207,6 +207,7 @@ impl App {
         self.x.tray_images.clear();
         self.x.tray_exes.clear();
         self.bar.set_tray(Vec::new(), &self.ctx);
+        self.mirror_bars();
         self.rebuild_dock();
     }
 
@@ -257,7 +258,7 @@ impl App {
         let Some(cap) = &mut self.x.capture else { return };
         let hashes = &mut self.x.backdrop_hashes;
         let mut fresh = |cap: &mut Capture, s: &Surface| -> Option<Pixmap> {
-            if !s.shown {
+            if !s.shown || !cap.sees(s.rect) {
                 return None;
             }
             let pm = cap.region(s.rect)?;
@@ -309,6 +310,12 @@ impl App {
         self.stat("backdrop", t);
         // At most about a quarter of one core while things move behind glass.
         self.x.backdrop_next = Instant::now() + t.elapsed() * 3;
+    }
+
+    /// The Dock is on another display: its glass starts anew.
+    pub(super) fn backdrop_wake(&mut self) {
+        self.x.backdrop_hashes.remove(&(self.dock_s.hwnd.0 as isize));
+        self.backdrop_pace(true);
     }
 
     /// Slows the backdrop timer on a still screen and speeds it up again.
@@ -386,6 +393,7 @@ impl App {
         self.x.tray_images.retain(|id, _| icons.iter().any(|i| i.id == *id));
         if self.bar.set_tray(items, &self.ctx) {
             self.bar_s.dirty = true;
+            self.mirror_bars();
         }
         self.tray_rects();
         if exes != self.x.tray_exes {
@@ -398,27 +406,35 @@ impl App {
     /// Items shift whenever the clock or status items change width.
     pub(super) fn tray_rects(&self) {
         let Some(t) = &self.x.tray else { return };
-        let wr = self.bar.window_rect();
+        let bar = self.bar_at(self.tray_bar());
+        let wr = self.screen_at(self.tray_bar()).place(bar.window_rect());
         for ic in t.icons() {
-            if let Some((a, b)) = self.bar.item_rect(BarItem::Tray(ic.id)) {
-                t.set_icon_rect(ic.id, RECT { left: wr.x + a as i32, top: wr.y, right: wr.x + b as i32, bottom: wr.y + self.bar.height_px() });
+            if let Some((a, b)) = bar.item_rect(BarItem::Tray(ic.id)) {
+                t.set_icon_rect(ic.id, RECT { left: wr.x + a as i32, top: wr.y, right: wr.x + b as i32, bottom: wr.y + bar.height_px() });
             }
         }
     }
 
-    pub(super) fn tray_click(&mut self, id: u64, right: bool) {
-        let Some(t) = &self.x.tray else { return };
-        let (a, b) = self.bar.item_rect(BarItem::Tray(id)).unwrap_or((0.0, 0.0));
-        let button = if right { TrayButton::Right } else { TrayButton::Left };
-        let wr = self.bar.window_rect();
-        t.click(id, button, wr.x + ((a + b) / 2.0) as i32, wr.y + self.bar.height_px());
+    /// The middle of a tray icon on the bar of display `on`, and that bar's rect.
+    fn tray_at(&mut self, on: usize, id: u64) -> (i32, WinRect) {
+        self.tray_on(on);
+        let bar = self.bar_at(on);
+        let (a, b) = bar.item_rect(BarItem::Tray(id)).unwrap_or((0.0, 0.0));
+        let wr = self.screen_at(on).place(bar.window_rect());
+        (wr.x + ((a + b) / 2.0) as i32, WinRect { h: bar.height_px(), ..wr })
     }
 
-    pub(super) fn tray_hover(&mut self, id: u64) {
+    pub(super) fn tray_click(&mut self, on: usize, id: u64, right: bool) {
+        let (x, bar) = self.tray_at(on, id);
         let Some(t) = &self.x.tray else { return };
-        let (a, b) = self.bar.item_rect(BarItem::Tray(id)).unwrap_or((0.0, 0.0));
-        let wr = self.bar.window_rect();
-        t.hover(id, wr.x + ((a + b) / 2.0) as i32, wr.y + self.bar.height_px() / 2);
+        let button = if right { TrayButton::Right } else { TrayButton::Left };
+        t.click(id, button, x, bar.y + bar.h);
+    }
+
+    pub(super) fn tray_hover(&mut self, on: usize, id: u64) {
+        let (x, bar) = self.tray_at(on, id);
+        let Some(t) = &self.x.tray else { return };
+        t.hover(id, x, bar.y + bar.h / 2);
     }
 
     // -------------------------------------------------------------------
@@ -490,19 +506,21 @@ impl App {
         self.x.wifi_s.dirty = true;
     }
 
-    pub(super) fn toggle_wifi(&mut self) {
-        if self.x.wifi.is_some() {
+    pub(super) fn toggle_wifi(&mut self, on: usize) {
+        if self.x.wifi.is_some() && self.mon.at == on {
             self.close_panels(true);
             return;
         }
         self.close_menu(false);
+        self.open_at(on);
         self.x.media.send(Command::Refresh);
         // macOS scans each time the menu opens; the cached list shows meanwhile.
         self.x.wifi_list.send(WifiCmd::Active(true));
         self.x.wifi_list.send(WifiCmd::Scan);
-        self.x.wifi_anchor = self.bar.capsule_left(BarItem::Wifi).unwrap_or(0.0);
-        let mut w = WifiMenu::new(self.wifi_state(), self.screen.scale);
-        let r = w.window_rect(self.x.wifi_anchor, self.bar.height_px(), self.screen.w);
+        let screen = self.ui_screen();
+        self.x.wifi_anchor = self.ui_bar().capsule_left(BarItem::Wifi).unwrap_or(0.0);
+        let mut w = WifiMenu::new(self.wifi_state(), screen.scale);
+        let r = screen.place(w.window_rect(self.x.wifi_anchor, self.ui_bar().height_px(), screen.w));
         if let Some(behind) = system::capture(r) {
             w.set_backdrop(&behind);
         }
@@ -510,8 +528,7 @@ impl App {
         self.x.wifi = Some(w);
         self.x.wifi_s.prepare(r);
         self.x.wifi_s.dirty = true;
-        self.bar.set_open(Some(BarItem::Wifi));
-        self.bar_s.dirty = true;
+        self.ui_bar_mut().set_open(Some(BarItem::Wifi));
         self.arm_outside_body(body);
         self.render();
         self.x.wifi_s.raise();
@@ -587,16 +604,23 @@ impl App {
     /// Window rect for Notification Center and banners: Tahoe hangs them in a
     /// column whose right edge lines up with the clock's text (18.5 pt from
     /// the screen edge), 15 pt below the bar.
-    fn column_rect(&self, win: (i32, i32)) -> WinRect {
-        let s = self.screen.scale;
+    fn column_rect(&self, on: usize, win: (i32, i32)) -> WinRect {
+        let screen = self.screen_at(on);
+        let s = screen.scale;
         let m = (MARGIN * s).round() as i32;
-        let x = self.screen.w - (18.5 * s).round() as i32 - win.0 + m;
-        let y = self.bar.height_px() + (15.0 * s).round() as i32 - m;
-        WinRect { x, y, w: win.0, h: win.1 }
+        let x = screen.w - (18.5 * s).round() as i32 - win.0 + m;
+        let y = self.bar_at(on).height_px() + (15.0 * s).round() as i32 - m;
+        screen.place(WinRect { x, y, w: win.0, h: win.1 })
+    }
+
+    /// The most Notification Center can be high on display `on`.
+    fn column_room(&self, on: usize) -> f32 {
+        let dock = if on == self.mon.dock { self.dock.reserved_height() } else { 0 };
+        (self.screen_at(on).h - self.bar_at(on).height_px() - dock) as f32
     }
 
     fn arm_outside_click(&mut self, r: WinRect) {
-        let m = (MARGIN * self.screen.scale).round() as i32;
+        let m = (MARGIN * self.ui_screen().scale).round() as i32;
         self.arm_outside_body(WinRect { x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m });
     }
 
@@ -611,21 +635,23 @@ impl App {
         self.hook_menu();
     }
 
-    pub(super) fn toggle_control(&mut self) {
+    pub(super) fn toggle_control(&mut self, on: usize) {
         trace(format!("control center toggle: open {:?}", self.x.cc.as_ref().map(|c| !c.closing())));
         // A click on the item while the panel is up first closes it through
         // the bar's CloseMenus; the panel is then on its way out.
-        if self.x.cc.is_some() {
+        if self.x.cc.is_some() && self.mon.at == on {
             self.close_panels(true);
             return;
         }
         self.close_menu(false);
         self.x.media.send(Command::ControlOpen(true));
+        self.open_at(on);
         self.x.media.send(Command::Refresh);
         let st = self.control_state();
-        let mut cc = ControlCenter::new(st, self.screen.scale);
+        let screen = self.ui_screen();
+        let mut cc = ControlCenter::new(st, screen.scale);
         cc.set_reduce_motion(!system::animation_effects_enabled());
-        let r = cc.window_rect(self.screen.w, self.bar.height_px());
+        let r = screen.place(cc.window_rect(screen.w, self.ui_bar().height_px()));
         let body = cc.body_rect(r);
         // The glass blurs what is under the panel; taken once, before it shows.
         if let Some(behind) = system::capture(r) {
@@ -634,8 +660,7 @@ impl App {
         self.x.cc = Some(cc);
         self.x.cc_s.prepare(r);
         self.x.cc_s.dirty = true;
-        self.bar.set_open(Some(BarItem::Control));
-        self.bar_s.dirty = true;
+        self.ui_bar_mut().set_open(Some(BarItem::Control));
         self.arm_outside_body(body);
         self.render();
         self.x.cc_s.raise();
@@ -772,7 +797,7 @@ impl App {
                 Update::New(v) => {
                     let quiet = system::banners_unwelcome() || self.focus_on();
                     for t in v {
-                        if self.settings.banners && !quiet && !self.fullscreen && self.x.nc.is_none() && self.x.queue.len() < 3 {
+                        if self.settings.banners && !quiet && !self.mon.full(self.mon.front) && self.x.nc.is_none() && self.x.queue.len() < 3 {
                             self.x.queue.push_back(t.clone());
                         }
                         self.x.toasts.insert(0, t);
@@ -818,8 +843,9 @@ impl App {
         }
         let Some(t) = self.x.queue.pop_front() else { return };
         let v = self.note_view(&t);
-        let mut b = Banner::new(v, self.screen.scale);
-        let r = self.column_rect(b.window_size(&self.ctx));
+        self.mon.banner = self.mon.front;
+        let mut b = Banner::new(v, self.screen_at(self.mon.banner).scale);
+        let r = self.column_rect(self.mon.banner, b.window_size(&self.ctx));
         if let Some(behind) = system::capture(r) {
             b.set_backdrop(&behind);
         }
@@ -845,35 +871,42 @@ impl App {
         }
     }
 
+    /// Its display is gone or changed.
+    pub(super) fn drop_banner(&mut self) {
+        if self.x.banner.take().is_some() {
+            self.x.banner_s.hide();
+            self.stop_banner_timer();
+        }
+    }
+
     fn stop_banner_timer(&self) {
         unsafe {
             let _ = KillTimer(Some(self.bar_s.hwnd), TIMER_BANNER);
         }
     }
 
-    pub(super) fn toggle_notes(&mut self) {
+    pub(super) fn toggle_notes(&mut self, on: usize) {
         trace(format!("notification center toggle: open {:?}", self.x.nc.as_ref().map(|n| !n.closing())));
-        if self.x.nc.is_some() {
+        if self.x.nc.is_some() && self.mon.at == on {
             self.close_panels(true);
             return;
         }
         self.close_menu(false);
+        self.open_at(on);
         if let Some(b) = &mut self.x.banner {
             b.close();
         }
         self.x.queue.clear();
         let notes: Vec<NoteView> = self.visible_toasts().iter().map(|t| self.note_view(t)).collect();
-        let max_h = (self.screen.h - self.bar.height_px()) as f32 - self.dock.reserved_height() as f32;
-        let mut nc = NotificationCenter::new(notes, self.today(), self.screen.scale, max_h);
-        let r = self.column_rect(nc.window_size(&self.ctx));
+        let mut nc = NotificationCenter::new(notes, self.today(), self.ui_screen().scale, self.column_room(on));
+        let r = self.column_rect(on, nc.window_size(&self.ctx));
         if let Some(behind) = system::capture(r) {
             nc.set_backdrop(&behind);
         }
         self.x.nc = Some(nc);
         self.x.nc_s.prepare(r);
         self.x.nc_s.dirty = true;
-        self.bar.set_open(Some(BarItem::Clock));
-        self.bar_s.dirty = true;
+        self.ui_bar_mut().set_open(Some(BarItem::Clock));
         self.arm_outside_click(r);
         self.render();
         self.x.nc_s.raise();
@@ -1017,12 +1050,11 @@ impl App {
             v.body = "Message text".into();
             v.image = None;
         }
-        let max_h = (self.screen.h - self.bar.height_px()) as f32 - self.dock.reserved_height() as f32;
-        let mut nc = NotificationCenter::new(views, self.today(), s, max_h);
+        let mut nc = NotificationCenter::new(views, self.today(), s, self.column_room(0));
         for _ in 0..240 {
             nc.update(1.0 / 60.0);
         }
-        let r = self.column_rect(nc.window_size(&self.ctx));
+        let r = self.column_rect(0, nc.window_size(&self.ctx));
         if let Some(behind) = crop(r) {
             nc.set_backdrop(&behind);
         }
@@ -1097,9 +1129,8 @@ impl App {
             // Else the hook would swallow the next Esc of another app.
             self.unhook_menu();
         }
-        if was_open && matches!(self.bar.open_item(), Some(BarItem::Control | BarItem::Clock | BarItem::Wifi)) {
-            self.bar.set_open(None);
-            self.bar_s.dirty = true;
+        if was_open && matches!(self.ui_bar().open_item(), Some(BarItem::Control | BarItem::Clock | BarItem::Wifi)) {
+            self.ui_bar_mut().set_open(None);
         }
     }
 
@@ -1254,20 +1285,21 @@ impl App {
     }
 
     pub(super) fn extras_render(&mut self) {
-        let bar_h = self.bar.height_px();
+        let (screen, on) = (self.ui_screen(), self.mon.at);
+        let (bar_h, bottom) = (self.ui_bar().height_px(), self.bar_bottom(on));
         if self.x.cc_s.dirty
             && let Some(cc) = &self.x.cc
         {
-            let r = cc.window_rect(self.screen.w, self.bar.height_px());
+            let r = screen.place(cc.window_rect(screen.w, bar_h));
             self.x.cc_s.prepare(r);
             cc.draw(&mut self.x.cc_s.pm, &self.ctx);
-            clear_rows(&mut self.x.cc_s.pm, bar_h - r.y);
+            clear_rows(&mut self.x.cc_s.pm, bottom - r.y);
             self.x.cc_s.present();
         }
         if self.x.nc_s.dirty
             && let Some(nc) = &self.x.nc
         {
-            let r = self.column_rect(nc.window_size(&self.ctx));
+            let r = self.column_rect(on, nc.window_size(&self.ctx));
             let resized = (r.w, r.h) != (self.x.nc_s.rect.w, self.x.nc_s.rect.h);
             let open = !nc.closing();
             if resized {
@@ -1286,16 +1318,16 @@ impl App {
         if self.x.nc_s.dirty
             && let Some(nc) = &self.x.nc
         {
-            let r = self.column_rect(nc.window_size(&self.ctx));
+            let r = self.column_rect(on, nc.window_size(&self.ctx));
             self.x.nc_s.prepare(r);
             nc.draw(&mut self.x.nc_s.pm, &self.ctx);
-            clear_rows(&mut self.x.nc_s.pm, bar_h - r.y);
+            clear_rows(&mut self.x.nc_s.pm, bottom - r.y);
             self.x.nc_s.present();
         }
         if self.x.wifi_s.dirty
             && let Some(w) = &mut self.x.wifi
         {
-            let r = w.window_rect(self.x.wifi_anchor, bar_h, self.screen.w);
+            let r = screen.place(w.window_rect(self.x.wifi_anchor, bar_h, screen.w));
             if (r.w, r.h) != (self.x.wifi_s.rect.w, self.x.wifi_s.rect.h) {
                 // Other Networks opened or closed: the glass needs what is
                 // behind the new size (our layered windows are not captured).
@@ -1310,17 +1342,18 @@ impl App {
             if let Some(w) = &self.x.wifi {
                 self.x.wifi_s.prepare(r);
                 w.draw(&mut self.x.wifi_s.pm, &self.ctx);
-                clear_rows(&mut self.x.wifi_s.pm, bar_h - r.y);
+                clear_rows(&mut self.x.wifi_s.pm, bottom - r.y);
                 self.x.wifi_s.present();
             }
         }
         if self.x.banner_s.dirty
             && let Some(b) = &self.x.banner
         {
-            let r = self.column_rect(b.window_size(&self.ctx));
+            let r = self.column_rect(self.mon.banner, b.window_size(&self.ctx));
+            let bottom = self.bar_bottom(self.mon.banner);
             self.x.banner_s.prepare(r);
             b.draw(&mut self.x.banner_s.pm, &self.ctx);
-            clear_rows(&mut self.x.banner_s.pm, bar_h - r.y);
+            clear_rows(&mut self.x.banner_s.pm, bottom - r.y);
             self.x.banner_s.present();
         }
     }

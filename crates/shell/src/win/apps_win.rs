@@ -50,6 +50,8 @@ enum Want {
 pub(super) struct AppsHost {
     pub ui: Apps,
     pub s: Surface,
+    /// The display it opened on: the Dock's at that moment.
+    on: usize,
     clock: Instant,
     icons: Bounded<Option<Rc<Image>>>,
     in_flight: usize,
@@ -68,6 +70,7 @@ impl AppsHost {
         Self {
             ui: Apps::new(),
             s: Surface::new(WINDOW_EX_STYLE(0), "macRust apps"),
+            on: 0,
             clock: Instant::now(),
             icons: Bounded::new(ICON_BUDGET),
             in_flight: 0,
@@ -160,8 +163,13 @@ impl App {
         self.hide_search();
         self.apps.ui.set_reduce_motion(!system::animation_effects_enabled());
         let resuming = self.apps.ui.shown();
+        if !resuming {
+            self.apps.on = self.mon.dock;
+            let on = self.dock_screen();
+            self.apps.ui.set_screen(on.w as f32, on.h as f32, on.scale);
+        }
         self.apps.ui.show();
-        if !resuming && let Some(behind) = system::capture(self.apps.ui.window_rect()) {
+        if !resuming && let Some(behind) = system::capture(self.dock_screen().place(self.apps.ui.window_rect())) {
             self.apps.ui.set_backdrop(&behind);
         }
         self.apps.s.dirty = true;
@@ -233,8 +241,9 @@ impl App {
             return;
         }
         let t = Instant::now();
+        let on = self.screen_at(self.apps.on);
         let a = &mut self.apps;
-        a.s.prepare(a.ui.window_rect());
+        a.s.prepare(on.place(a.ui.window_rect()));
         let (items, cache, dock) = (a.ui.items(), &a.icons, &self.dock_icons);
         a.ui.draw(&mut a.s.pm, &self.ctx, &|i| {
             let key = items.get(i)?.target.to_lowercase();
@@ -261,7 +270,7 @@ impl App {
             })
             .take(IN_FLIGHT - self.apps.in_flight)
             .collect();
-        let size = [96, 128, 256].into_iter().find(|&s| s as f32 >= 76.0 * self.screen.scale).unwrap_or(256);
+        let size = [96, 128, 256].into_iter().find(|&s| s as f32 >= 76.0 * self.screen_at(self.apps.on).scale).unwrap_or(256);
         for (key, parse_name) in missing {
             let key = format!("{ICON_PREFIX}{key}");
             let id = self.next_req;
@@ -327,6 +336,7 @@ impl App {
 
     fn apps_open_menu(&mut self, entries: Vec<MenuEntry>, target: Option<String>, x: f32, y: f32) {
         let r = self.apps.ui.window_rect();
+        self.open_at(self.apps.on);
         self.open_menu(entries, MenuOwner::Apps(target), Anchor::Below(r.x as f32 + x, r.y as f32 + y));
     }
 

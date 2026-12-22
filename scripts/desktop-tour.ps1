@@ -1,6 +1,6 @@
 # Drives a real macRust on a disposable Windows desktop and photographs every
 # surface. For CI runners only: it moves the mouse, types and opens programs.
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [switch]$TwoMonitors)
 
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS) { throw 'This script takes over the desktop; run it on a CI runner.' }
@@ -67,9 +67,11 @@ $quality = [System.Drawing.Imaging.EncoderParameters]::new(1)
 $quality.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]92)
 function Shot([string]$name, [int]$wait = 700) {
   Start-Sleep -Milliseconds $wait
-  $b = [System.Drawing.Bitmap]::new($W, $H)
+  # The whole desktop: 76 to 79 are its corner and size over all monitors.
+  $x, $y, $cx, $cy = 76, 77, 78, 79 | ForEach-Object { [Desk]::GetSystemMetrics($_) }
+  $b = [System.Drawing.Bitmap]::new($cx, $cy)
   $g = [System.Drawing.Graphics]::FromImage($b)
-  $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
+  $g.CopyFromScreen($x, $y, 0, 0, $b.Size); $g.Dispose()
   $file = '{0:d2}-{1}' -f $script:n++, $name
   # The README's pictures stay lossless; the rest are only looked at.
   if ($name -like 'pic-*') { $b.Save((Join-Path $Out "$file.png")) } else { $b.Save((Join-Path $Out "$file.jpg"), $jpeg, $quality) }
@@ -117,6 +119,8 @@ Shot 'start'
 $title = 60
 
 try {
+  if ($TwoMonitors) { . (Join-Path $PSScriptRoot 'two-monitors.ps1'); return }
+
   # Menus of the active app, one after another from the keyboard.
   Click ([int]($W / 2)) 300
   Click $title 12; Shot 'menu-app'
@@ -282,6 +286,24 @@ try {
   Keys @($CTRL, 0x57); Start-Sleep 1
   Shot 'focus-moon'
   (Get-Content (Join-Path $data 'settings.txt')) -replace '^focus = .*', 'focus = false' | Set-Content (Join-Path $data 'settings.txt')
+
+  # Monitors: this runner has one, so there must be one bar and no Dock strip.
+  # A changed resolution moves everything to the new edges, and back.
+  try {
+  Set-DisplayResolution -Width 1600 -Height 900 -Force -ErrorAction Continue; Start-Sleep 4
+  Shot 'monitor-1600x900'
+  Click (1600 - 60) 12; Shot 'monitor-1600x900-notes'; Keys @($ESC)
+  Set-DisplayResolution -Width $W -Height $H -Force -ErrorAction Continue; Start-Sleep 3
+  Shot 'monitor-back'
+  } catch { "resolution change: $_" }
+  $info = Join-Path $env:APPDATA 'macRust\report\info.txt'
+  $seen = [Desk]::Windows() -split "`n"
+  @(
+    "monitors: $([Desk]::GetSystemMetrics(80))"
+    if (Test-Path $info) { Get-Content $info | Select-String '^(monitor \d|screen:|work area:|captured output:)' | ForEach-Object Line }
+    "bars of other displays: $(@($seen -match 'macRust menu bar \(other display\)').Count)"
+    "Dock strips on other displays: $(@($seen -match 'macRust Dock summon').Count)"
+  ) | Set-Content (Join-Path $Out 'monitors.txt')
 
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1

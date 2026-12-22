@@ -61,7 +61,7 @@ use super::update;
 use super::workarea;
 use super::util::{hwnd_from_isize, known_folder, log, trace};
 use super::winops;
-use crate::{backdrop_logic, fullscreen_logic, media_dock_logic};
+use crate::{backdrop_logic, media_dock_logic};
 
 /// Not re-exported by WindowsAndMessaging in this crate version.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -107,6 +107,8 @@ mod reload;
 
 #[path = "minimized.rs"]
 mod minimized;
+#[path = "monitors.rs"]
+mod monitors;
 
 /// Render time of one surface, for the diagnostic report.
 #[derive(Default)]
@@ -180,7 +182,8 @@ const T_TILE_BASE: u32 = 2000;
 static WINDOWS_PENDING: AtomicBool = AtomicBool::new(false);
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 static MENU_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
-static BAR_H: AtomicI32 = AtomicI32::new(0);
+/// The menu bar the open menu hangs from: left, top, right, bottom.
+static BAR_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 static MENU_FROM_BAR: AtomicBool = AtomicBool::new(false);
 /// A panel (not a menu) is open: only Esc is taken from the keyboard.
 static ESC_ONLY: AtomicBool = AtomicBool::new(false);
@@ -202,9 +205,9 @@ enum MenuOwner {
 }
 
 enum Anchor {
-    /// Body top-left corner, screen px.
+    /// Body top-left corner, px of the display whose bar was clicked.
     Below(f32, f32),
-    /// Body bottom-center, screen px.
+    /// Body bottom-center, desktop px.
     Above(f32, f32),
 }
 
@@ -241,6 +244,7 @@ pub struct App {
     ctx: Ctx,
     settings: Settings,
     pins: Vec<Pin>,
+    /// The primary monitor; `mon` has the others.
     screen: Screen,
     bar: MenuBar,
     bar_s: Surface,
@@ -288,8 +292,8 @@ pub struct App {
     net_tick: u32,
     hooks: Vec<HHOOK>,
     last_frame: Option<Instant>,
+    /// The Dock's display is covered; `mon` knows it for each display.
     fullscreen: bool,
-    fullscreen_confirm: fullscreen_logic::Confirm<winops::WindowIdentity>,
     fullscreen_timer: bool,
     fullscreen_resample_until: Option<Instant>,
     media_viewer: Option<winops::WindowIdentity>,
@@ -323,6 +327,8 @@ pub struct App {
     mc: mission::State,
     hc: hotcorners::State,
     mini: minimized::State,
+    /// Displays, their bars and the Dock's place (monitors.rs).
+    mon: monitors::State,
 }
 
 fn win_events_install() {
@@ -388,9 +394,13 @@ fn writable(p: *const core::ffi::c_void, len: usize) -> bool {
     mbi.State == MEM_COMMIT && (mbi.Protect.0 & (PAGE_READWRITE.0 | PAGE_WRITECOPY.0)) != 0 && p as usize + len <= end
 }
 
+fn within(rect: &[AtomicI32; 4], p: POINT) -> bool {
+    let r = [0, 1, 2, 3].map(|i: usize| rect[i].load(Ordering::Relaxed));
+    p.x >= r[0] && p.x < r[2] && p.y >= r[1] && p.y < r[3]
+}
+
 fn in_menu(p: POINT) -> bool {
-    let r: Vec<i32> = MENU_RECT.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    (p.x >= r[0] && p.x < r[2] && p.y >= r[1] && p.y < r[3]) || menus::in_submenu(p)
+    within(&MENU_RECT, p) || menus::in_submenu(p)
 }
 
 /// While a menu is open: a click anywhere else closes it (the menu window never
@@ -400,7 +410,7 @@ unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let m = wp.0 as u32;
         if matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN) {
             let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
-            let on_bar = MENU_FROM_BAR.load(Ordering::Relaxed) && info.pt.y < BAR_H.load(Ordering::Relaxed);
+            let on_bar = MENU_FROM_BAR.load(Ordering::Relaxed) && within(&BAR_RECT, info.pt);
             if !in_menu(info.pt) && !on_bar {
                 notify(WM_APP_DISMISS, 0);
             }
@@ -615,7 +625,6 @@ impl App {
             hooks: Vec::new(),
             last_frame: None,
             fullscreen: false,
-            fullscreen_confirm: fullscreen_logic::Confirm::default(),
             fullscreen_timer: false,
             fullscreen_resample_until: None,
             media_viewer: None,
@@ -640,6 +649,7 @@ impl App {
             mc: Default::default(),
             hc: Default::default(),
             mini: minimized::State::new(bar_s_hwnd),
+            mon: Default::default(),
         };
 
         if app.settings.hide_taskbar {
@@ -657,6 +667,7 @@ impl App {
         app.configure(true);
         app.refresh_windows();
         app.refresh_foreground();
+        app.front_sync(true);
         app.mini_foreground();
         win_events_install();
         app.genie_hooks_install();
@@ -685,25 +696,20 @@ impl App {
     fn configure(&mut self, reload_wallpaper: bool) {
         self.mission_invalidate();
         self.screen = system::primary_screen();
+        self.displays_sync();
         self.corners_sync();
-        let (w, h, s) = (self.screen.w as f32, self.screen.h as f32, self.screen.scale);
-        self.bar.set_screen(w, s, &self.ctx);
+        self.bar.set_screen(self.screen.w as f32, self.screen.scale, &self.ctx);
         self.bar.set_desktop_button(self.settings.desktop_button, &self.ctx);
-        self.dock.set_screen(w, h, s);
-        self.spot.set_screen(w, h, s);
         self.hide_apps();
-        self.apps.ui.set_screen(w, h, s);
-        BAR_H.store(self.bar.height_px(), Ordering::Relaxed);
+        self.displays_place();
         self.genie.set_top(self.bar.height_px());
         self.genie.prepare((self.screen.w, self.screen.h));
-        self.scale.set_top(self.bar.height_px());
-        self.scale.prepare((self.screen.w, self.screen.h));
         if reload_wallpaper {
             let wall = system::wallpaper(self.screen.w as u32, self.screen.h as u32)
                 .unwrap_or_else(|| wallpaper::procedural(self.screen.w as u32, self.screen.h as u32, self.ctx.theme.dark));
-            self.ctx.vibrancy = Some(Vibrancy::new(&wall));
+            self.walls_request(Vibrancy::new(&wall));
         }
-        self.bar.update_contrast(&self.ctx);
+        self.bars_contrast();
         self.place_appbars();
         self.bar_s.dirty = true;
         self.dock_s.dirty = true;
@@ -718,6 +724,7 @@ impl App {
         // The bar's item widths were measured with the boxes.
         self.bar.set_screen(self.screen.w as f32, self.screen.scale, &self.ctx);
         self.bar_s.dirty = true;
+        self.mirror_bars();
         self.dock_s.dirty = true;
         self.spot_s.dirty = self.spot.shown();
         self.menu_s.dirty = true;
@@ -730,8 +737,9 @@ impl App {
         self.last_appbar_place = Some(Instant::now());
         system::appbar_place(self.bar_s.hwnd, true, &self.screen, self.bar.height_px());
         if self.dock_reserves() {
-            system::appbar_place(self.dock_s.hwnd, false, &self.screen, self.dock.reserved_height());
+            system::appbar_place(self.dock_s.hwnd, false, &self.dock_screen(), self.dock.reserved_height());
         }
+        self.place_side_appbars();
         unsafe {
             SetTimer(Some(self.bar_s.hwnd), TIMER_WORKAREA, 500, None);
         }
@@ -740,14 +748,16 @@ impl App {
     /// Makes sure maximized windows end under the menu bar and above the Dock,
     /// whether or not Explorer applied our app bars (see `workarea`).
     fn check_work_area(&mut self, why: &str) {
-        if self.fullscreen || self.down {
+        if self.down {
             return;
         }
-        let bottom = if self.dock_reserves() { self.dock.reserved_height() } else { 0 };
-        let (wa, forced) = workarea::ensure(self.bar.height_px(), bottom);
-        let moved = workarea::fit_maximized(wa);
-        if forced || moved > 0 {
-            log(format!("work area ({why}): set by macRust {forced}, maximized windows refitted {moved}"));
+        for i in (0..self.mon.displays.len()).filter(|&i| !self.mon.full(i)) {
+            let bottom = if i == self.mon.dock && self.dock_reserves() { self.dock.reserved_height() } else { 0 };
+            let (wa, forced) = workarea::ensure(&self.mon.displays[i].m, self.bar_at(i).height_px(), bottom);
+            let moved = workarea::fit_maximized(wa);
+            if forced || moved > 0 {
+                log(format!("work area of monitor {i} ({why}): set by macRust {forced}, maximized windows refitted {moved}"));
+            }
         }
     }
 
@@ -790,6 +800,7 @@ impl App {
         unsafe {
             let _ = UnregisterHotKey(Some(self.bar_s.hwnd), HOTKEY_SEARCH);
         }
+        self.monitors_stop();
         system::appbar_remove(self.bar_s.hwnd);
         if self.dock_reserves() {
             system::appbar_remove(self.dock_s.hwnd);
@@ -797,7 +808,9 @@ impl App {
         workarea::release();
         // Explorer re-reserves its taskbar asynchronously.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        workarea::fit_maximized(workarea::current());
+        for d in &self.mon.displays {
+            workarea::fit_maximized(workarea::current(d.m.rect.x, d.m.rect.y));
+        }
     }
 
     fn quit(&mut self) {
@@ -1077,6 +1090,7 @@ impl App {
         };
         if self.bar.set_status(st, &self.ctx) {
             self.bar_s.dirty = true;
+            self.mirror_bars();
             self.tray_rects();
         }
     }
@@ -1193,9 +1207,9 @@ impl App {
 
     /// The window frame `win` flowing into the Dock icon of `key`; None when
     /// the Genie cannot play (Dock hidden for a full-screen app, window off
-    /// the primary screen, icon gone).
+    /// the Dock's display, icon gone).
     fn genie_path(dock: &Dock, screen: &Screen, fullscreen: bool, key: &str, win: WinRect) -> Option<GeniePath> {
-        let (cx, cy) = (win.x + win.w / 2, win.y + win.h / 2);
+        let (cx, cy) = (win.x + win.w / 2 - screen.x, win.y + win.h / 2 - screen.y);
         if fullscreen || win.w <= 0 || win.h <= 0 || !(0..screen.w).contains(&cx) || !(0..screen.h).contains(&cy) {
             return None;
         }
@@ -1204,7 +1218,7 @@ impl App {
             win: GenieRect { x: win.x as f32, y: win.y as f32, w: win.w as f32, h: win.h as f32 },
             icon: GenieRect { x, y, w, h },
             clip: dock.bar_top(),
-            screen_h: screen.h as f32,
+            screen_h: (screen.y + screen.h) as f32,
             dock_visible: true,
             scale: screen.scale,
         })
@@ -1238,6 +1252,9 @@ impl App {
         } else {
             (winops::frame_rect(h)?, winops::is_maximized(h))
         };
+        if self.mon.dock != 0 {
+            return None; // Its overlay covers the primary only.
+        }
         let path = Self::genie_path(&self.dock, &self.screen, self.fullscreen, key, frame)?;
         // Windows 11 rounds the corners of windows that are not maximized.
         let radius = if self.genie.win11 && !maxed { 8.0 * self.screen.scale } else { 0.0 };
@@ -1297,13 +1314,14 @@ impl App {
     // Scale effect (scale.rs)
 
     fn scale_path(&self, key: &str, win: WinRect) -> Option<ScalePath> {
-        if win.x < 0 || win.y < self.bar.height_px()
-            || win.x.saturating_add(win.w) > self.screen.w
-            || win.y.saturating_add(win.h) > self.screen.h
+        let s = self.dock_screen();
+        if win.x < s.x || win.y < self.bar_bottom(self.mon.dock)
+            || win.x.saturating_add(win.w) > s.x + s.w
+            || win.y.saturating_add(win.h) > s.y + s.h
         {
             return None;
         }
-        let g = Self::genie_path(&self.dock, &self.screen, self.fullscreen, key, win)?;
+        let g = Self::genie_path(&self.dock, &s, self.fullscreen, key, win)?;
         let r = |r: GenieRect| ScaleRect { x: r.x, y: r.y, w: r.w, h: r.h };
         Some(ScalePath { win: r(g.win), icon: r(g.icon) })
     }
@@ -1344,13 +1362,14 @@ impl App {
                 None => trace(format!("scale minimize via {via}: no path to the Dock icon, skipped")),
             }
         }
-        self.scale.minimize(items, already, (self.screen.w, self.screen.h), via, since);
+        let s = self.dock_screen();
+        self.scale.minimize(items, already, (s.w, s.h), via, since);
     }
 
     /// Restores `windows` out of the Dock icon of `key`; the first comes to the front.
     fn scale_restore(&mut self, key: &str, windows: &[HWND]) {
         let since = Instant::now();
-        let screen = (self.screen.w, self.screen.h);
+        let screen = (self.dock_screen().w, self.dock_screen().h);
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
         if !eligible {
             trace(format!("Dock used native restore: {}", scale::dock_native_reason()));
@@ -1410,7 +1429,8 @@ impl App {
         let Some(key) = self.dock_key_of(h) else { return };
         let since = Instant::now();
         let Some(item) = self.scale_item(&key, h) else { return };
-        if self.scale.arm(item, (self.screen.w, self.screen.h)) {
+        let s = self.dock_screen();
+        if self.scale.arm(item, (s.w, s.h)) {
             minbutton::set_armed(Some(h));
             trace(format!("scale armed: minimize button pressed, thumbnail registered in {:.1} ms", since.elapsed().as_secs_f32() * 1000.0));
         }
@@ -1548,8 +1568,9 @@ impl App {
         if !finder && self.use_scale {
             if !iconic && self.scale.session() && !self.scale.busy(h) && !self.fullscreen {
                 let since = Instant::now();
+                let s = self.dock_screen();
                 let armed = self.scale.armed() == Some(h)
-                    || self.scale_item(&key, h).is_some_and(|it| self.scale.arm(it, (self.screen.w, self.screen.h)));
+                    || self.scale_item(&key, h).is_some_and(|it| self.scale.arm(it, (s.w, s.h)));
                 if armed {
                     self.scale.fire(h, "shell hook", since);
                 }
@@ -1598,10 +1619,18 @@ impl App {
     }
 
     fn open_menu(&mut self, entries: Vec<MenuEntry>, owner: MenuOwner, anchor: Anchor) {
-        let s = self.screen.scale;
+        if matches!(owner, MenuOwner::Dock(_)) {
+            self.open_at(self.mon.dock);
+        }
+        let on = self.ui_screen();
+        let s = on.scale;
         self.close_subs(0);
         let mut m = PopupMenu::new(entries, 0, s, &self.ctx);
-        let bar_h = self.bar.height_px() as f32;
+        let bar_h = self.ui_bar().height_px() as f32;
+        let anchor = match anchor {
+            Anchor::Above(cx, bottom) => Anchor::Above(cx - on.x as f32, bottom - on.y as f32),
+            below => below,
+        };
         m.limit_height(match anchor {
             Anchor::Below(_, y) => self.menu_floor() as f32 - y,
             Anchor::Above(_, bottom) => bottom - bar_h,
@@ -1613,8 +1642,8 @@ impl App {
             Anchor::Below(x, y) => (x, y),
             Anchor::Above(cx, bottom) => (cx - bw / 2.0, bottom - bh),
         };
-        let bx = bx.min(self.screen.w as f32 - bw - 4.0 * s).max(4.0 * s).round() as i32;
-        let by = by.max(0.0).round() as i32;
+        let bx = bx.min(on.w as f32 - bw - 4.0 * s).max(4.0 * s).round() as i32 + on.x;
+        let by = by.max(0.0).round() as i32 + on.y;
         let r = WinRect { x: bx - ox, y: by - oy, w, h };
         if let Some(behind) = system::capture(r) {
             m.set_backdrop(&behind);
@@ -1651,11 +1680,10 @@ impl App {
                 self.menu_s.hide();
             }
         }
-        self.bar.set_open(None);
+        self.bars_close();
         self.dock.set_menu_open(false);
         self.menu_owner = None;
         self.dock_hide_soon();
-        self.bar_s.dirty = true;
         self.dock_s.dirty = true;
         self.menu_s.dirty = true;
     }
@@ -1791,9 +1819,9 @@ impl App {
             Confirm::ShutDown => s.shut_down_now,
             Confirm::LogOut => s.log_out_now,
         };
-        let x = 6.0 * self.screen.scale;
-        let y = self.bar.height_px() as f32;
-        self.bar.set_open(Some(BarItem::Logo));
+        let x = 6.0 * self.ui_screen().scale;
+        let y = self.ui_bar().height_px() as f32;
+        self.ui_bar_mut().set_open(Some(BarItem::Logo));
         self.open_menu(
             vec![MenuEntry::item(label, T_CONFIRM), MenuEntry::sep(), MenuEntry::item(s.cancel, T_CANCEL)],
             MenuOwner::Confirm(c),
@@ -1956,10 +1984,13 @@ impl App {
     // -----------------------------------------------------------------------
     // Search
 
-    fn show_search(&mut self) {
+    /// Opens search on display `on`, which is then the active one.
+    fn show_search(&mut self, on: usize) {
         // Typing is held back under Mission Control.
         self.mission_abort();
         self.close_menu(false);
+        self.search_on(on);
+        self.front_on(on);
         self.spot.set_reduce_motion(!system::animation_effects_enabled());
         let resuming = self.spot.shown();
         self.spot.show();
@@ -2088,7 +2119,7 @@ impl App {
         self.next_req += 1;
         self.icon_pending.insert(key.clone());
         self.icon_reqs.insert(id, (key, false));
-        let size = if thumbnail { 96 } else { icon_size_for(self.screen.scale) };
+        let size = if thumbnail { 96 } else { icon_size_for(self.max_scale()) };
         self.icon_worker.request(Request { id, parse_name, size, thumbnail });
     }
 
@@ -2201,13 +2232,14 @@ impl App {
         self.hide_search();
     }
 
-    fn bar_click(&mut self, item: BarItem) {
+    /// A click on the bar of display `on`.
+    fn bar_click(&mut self, on: usize, item: BarItem) {
         match item {
             BarItem::Search => {
                 if self.spot.is_visible() {
                     self.hide_search();
                 } else {
-                    self.show_search();
+                    self.show_search(on);
                 }
             }
             BarItem::Lang => {
@@ -2219,15 +2251,15 @@ impl App {
                 }
             }
             BarItem::Battery => system::open("ms-settings:batterysaver"),
-            BarItem::Wifi => self.toggle_wifi(),
-            BarItem::Clock => self.toggle_notes(),
+            BarItem::Wifi => self.toggle_wifi(on),
+            BarItem::Clock => self.toggle_notes(on),
             BarItem::Desktop => {
                 self.mission_abort();
                 self.mini_desktop_shown();
                 hotcorners::show_desktop();
             }
-            BarItem::Control | BarItem::Privacy | BarItem::Focus => self.toggle_control(),
-            BarItem::Tray(id) => self.tray_click(id, false),
+            BarItem::Control | BarItem::Privacy | BarItem::Focus => self.toggle_control(on),
+            BarItem::Tray(id) => self.tray_click(on, id, false),
             _ => {}
         }
     }
@@ -2236,12 +2268,13 @@ impl App {
     // Events and frames
 
     fn pump_events(&mut self) {
-        for e in std::mem::take(&mut self.bar.events) {
+        for (on, e) in self.bar_events() {
             trace(format!("bar: {e:?}"));
             match e {
                 BarEvent::Open { item, x, bottom } => {
                     self.close_menu(false);
-                    self.bar.set_open(Some(item));
+                    self.open_at(on);
+                    self.bar_mut(on).set_open(Some(item));
                     if let BarItem::Title(i) = item {
                         self.open_title(i as usize, item, x, bottom);
                     } else {
@@ -2250,8 +2283,8 @@ impl App {
                     }
                 }
                 BarEvent::CloseMenus => self.close_menu(true),
-                BarEvent::Click(item) => self.bar_click(item),
-                BarEvent::Context { item: BarItem::Tray(id), .. } => self.tray_click(id, true),
+                BarEvent::Click(item) => self.bar_click(on, item),
+                BarEvent::Context { item: BarItem::Tray(id), .. } => self.tray_click(on, id, true),
                 BarEvent::Context { .. } => {}
             }
         }
@@ -2275,7 +2308,7 @@ impl App {
                     self.close_menu(false);
                     let entries = self.dock_menu(&key);
                     let r = self.dock.window_rect();
-                    let gap = 10.0 * self.screen.scale;
+                    let gap = 10.0 * self.dock_screen().scale;
                     self.open_menu(entries, MenuOwner::Dock(key), Anchor::Above(r.x as f32 + x, r.y as f32 + y - gap));
                 }
             }
@@ -2300,6 +2333,7 @@ impl App {
             || self.switcher_animating()
             || self.mission_animating()
             || self.ext.animating()
+            || self.mon.animating()
     }
 
     pub fn frame(&mut self) {
@@ -2310,6 +2344,7 @@ impl App {
             self.dock.update(dt);
             self.dock_s.dirty = true;
         }
+        self.dock_moving();
         if self.spot.shown() {
             let caret = self.spot.caret_visible();
             // A missed frame must not teleport the reveal. Once settled the
@@ -2368,7 +2403,8 @@ impl App {
     }
 
     fn render(&mut self) {
-        if !self.fullscreen && self.bar_s.dirty {
+        self.bars_render();
+        if !self.mon.full(0) && self.bar_s.dirty {
             let t = Instant::now();
             self.bar_s.prepare(self.bar.window_rect());
             self.bar.draw(&mut self.bar_s.pm, &self.ctx);
@@ -2388,7 +2424,7 @@ impl App {
         }
         if self.spot_s.dirty && self.spot.shown() {
             let t = Instant::now();
-            self.spot_s.prepare(self.spot.window_rect());
+            self.spot_s.prepare(self.screen_at(self.mon.search).place(self.spot.window_rect()));
             self.spot.draw(&mut self.spot_s.pm, &self.ctx);
             self.spot_s.present();
             self.stat("search", t);
@@ -2397,10 +2433,10 @@ impl App {
         if self.menu_s.dirty
             && let Some(m) = &self.menu
         {
-            let r = self.menu_s.rect;
+            let (r, bottom) = (self.menu_s.rect, self.bar_bottom(self.mon.at));
             self.menu_s.prepare(r);
             m.draw(&mut self.menu_s.pm, &self.ctx);
-            panels::clear_rows(&mut self.menu_s.pm, self.bar.height_px() - r.y);
+            panels::clear_rows(&mut self.menu_s.pm, bottom - r.y);
             self.menu_s.present();
         }
         self.subs_render();
@@ -2414,17 +2450,10 @@ impl App {
             // Foreground/app-bar notifications can lead DWM's new geometry.
             self.fullscreen_resample_until = Some(now + std::time::Duration::from_millis(240));
         }
-        let observation = winops::foreground_fullscreen(self.own_pid, self.dock.window_rect(), self.fullscreen);
-        if self.media_viewer != observation.media_viewer {
-            self.reset_media_dock();
-            self.media_viewer = observation.media_viewer;
-        }
-        if let Some(hide) = self.fullscreen_confirm.observe(self.fullscreen, observation.cover, now) {
-            self.set_fullscreen(hide);
-        }
+        let waiting = self.observe_displays(now);
         self.sync_media_dock_timer();
         // Run the short timer only around a notification or pending change.
-        let pending = self.fullscreen_confirm.pending()
+        let pending = waiting
             || self.fullscreen_resample_until.is_some_and(|until| now < until);
         if pending && !self.fullscreen_timer {
             self.fullscreen_timer = unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_FULLSCREEN, 40, None) } != 0;
@@ -2434,32 +2463,9 @@ impl App {
         }
     }
 
-    fn set_fullscreen(&mut self, on: bool) {
-        if on == self.fullscreen {
-            return;
-        }
-        self.fullscreen = on;
-        self.switcher_fullscreen(on);
-        self.mission_fullscreen(on);
-        self.corners_fullscreen(on);
-        self.dock_fullscreen(on);
-        if on {
-            self.close_menu(false);
-            self.bar_s.hide();
-            self.dock_s.hide();
-        } else {
-            self.reset_media_dock();
-            self.bar_s.dirty = true;
-            self.dock_s.dirty = true;
-        }
-    }
-
     fn media_dock_placement(&self) -> Option<media_dock_logic::Placement> {
-        media_dock_logic::Placement::new(
-            WinRect { x: 0, y: 0, w: self.screen.w, h: self.screen.h },
-            self.dock.window_rect(),
-            self.screen.scale,
-        )
+        let s = self.dock_screen();
+        media_dock_logic::Placement::new(s.rect(), self.dock.window_rect(), s.scale)
     }
 
     fn sync_media_dock_timer(&mut self) {
@@ -2549,7 +2555,7 @@ impl App {
         if self.is_apps_window(hwnd) {
             return self.apps_message(msg, wp, lp);
         }
-        if let Some(r) = self.dock_ext_message(hwnd, msg, wp, lp) {
+        if let Some(r) = self.dock_ext_message(hwnd, msg, wp, lp).or_else(|| self.monitors_msg(hwnd, msg, wp, lp)) {
             return Some(r);
         }
         if msg == self.shell_msg && self.shell_msg != 0 {
@@ -2564,6 +2570,7 @@ impl App {
                 system::hide_taskbar();
             }
             system::appbar_register(self.bar_s.hwnd);
+            self.side_appbars(system::appbar_register);
             if self.dock_reserves() {
                 system::appbar_register(self.dock_s.hwnd);
             }
@@ -2593,7 +2600,7 @@ impl App {
                     if let Some(id) = self.bar.hovered_tray()
                         && before != Some(id)
                     {
-                        self.tray_hover(id);
+                        self.tray_hover(0, id);
                     }
                     self.bar_s.dirty = true;
                 } else if is_dock {
@@ -2751,7 +2758,7 @@ impl App {
                 if self.spot.is_visible() {
                     self.hide_search();
                 } else {
-                    self.show_search();
+                    self.show_search(self.mon.front);
                 }
             }
             WM_HOTKEY if self.volume_key(wp.0 as i32) => {}
@@ -2816,6 +2823,7 @@ impl App {
                 if (self.menu_owner.is_some() || self.m.waiting() || self.x.panel_open() || self.stack_open()) && !fg.is_invalid() && tracker::window_pid(fg) != self.own_pid {
                     self.close_menu(true);
                 }
+                self.front_sync(true);
                 self.refresh_foreground();
                 self.mini_foreground();
                 self.observe_fullscreen(true);
@@ -2908,7 +2916,14 @@ impl App {
                     }
                 }
             }
-            WM_POWERBROADCAST => self.refresh_status(),
+            WM_POWERBROADCAST => {
+                self.refresh_status();
+                // Monitors can come and go during sleep.
+                if is_bar && self.displays_changed() {
+                    self.configure(true);
+                    self.observe_fullscreen(true);
+                }
+            }
             // Every surface gets it; the session ends once.
             WM_ENDSESSION if wp.0 != 0 && is_bar => {
                 self.shutdown();
@@ -2931,6 +2946,7 @@ impl App {
             || self.m.dirty()
             || self.v.dirty()
             || self.ext.dirty()
+            || self.mon.dirty()
     }
 }
 
