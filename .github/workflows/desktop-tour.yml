@@ -23,7 +23,7 @@ jobs:
       - run: cargo build --locked -p macrust --release
       - name: Drive the shell
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: ./scripts/desktop-tour.ps1 -Exe (Resolve-Path target/release/macrust.exe) -Out tour
       - uses: actions/upload-artifact@v4
         if: always()
