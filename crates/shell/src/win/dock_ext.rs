@@ -338,8 +338,9 @@ impl App {
             self.ext.request_icon(e.path.clone(), true);
         }
         let items = list.into_iter().map(|e| StackItem { name: e.name, path: e.path, dir: e.dir, icon: None }).collect();
-        let mut stack = Stack::new(items, self.screen.scale);
-        let r = stack.place(x + w / 2.0, y - 8.0 * self.screen.scale, self.screen.w as f32);
+        let on = self.dock_screen();
+        let mut stack = Stack::new(items, on.scale);
+        let r = on.place(stack.place(x + w / 2.0 - on.x as f32, y - on.y as f32 - 8.0 * on.scale, on.w as f32));
         if let Some(behind) = system::capture(r) {
             stack.set_backdrop(&behind);
         }
@@ -433,12 +434,13 @@ impl App {
             self.ext.stack_s.hide();
             return;
         }
+        let bar = self.bar_bottom(self.mon.dock);
         let s = &mut self.ext.stack_s;
         if s.dirty {
             let r = s.rect;
             s.prepare(r);
             stack.draw(&mut s.pm, &self.ctx);
-            panels::clear_rows(&mut s.pm, self.bar.height_px() - r.y);
+            panels::clear_rows(&mut s.pm, bar - r.y);
             s.present();
         }
     }
@@ -637,7 +639,7 @@ impl App {
             MenuEntry::item(if self.settings.magnify { s.magnification_off } else { s.magnification_on }, T_DOCK_MAGNIFY),
         ];
         let r = self.dock.window_rect();
-        let gap = 10.0 * self.screen.scale;
+        let gap = 10.0 * self.dock_screen().scale;
         let owner = MenuOwner::Dock(KEY_SEPARATOR.into());
         self.open_menu(entries, owner, Anchor::Above(r.x as f32 + x, r.y as f32 + y - gap));
     }

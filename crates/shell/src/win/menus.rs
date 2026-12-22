@@ -144,7 +144,7 @@ impl App {
                 }
                 Reply::Items { seq, items } => {
                     let Some((_, item, x, bottom)) = self.m.waiting.take_if(|w| w.0 == seq) else { continue };
-                    if self.bar.open_item() == Some(item) {
+                    if self.ui_bar().open_item() == Some(item) {
                         if items.is_empty() {
                             self.close_menu(false);
                         } else {
@@ -313,20 +313,21 @@ impl App {
             return;
         }
         let pr = self.level_rect(parent);
-        let s = self.screen.scale;
+        let on = self.ui_screen();
+        let s = on.scale;
         let Some(pm) = self.level(parent) else { return };
         let Some(children) = pm.entry(row).map(|e| e.children.clone()) else { return };
         let (ox, oy) = pm.body_offset();
         let (left, right) = (pr.x + ox, pr.x + ox + pm.body_size().0 as i32);
         let mut m = PopupMenu::new(children, 0, s, &self.ctx);
-        let (top, bottom) = (self.bar.height_px(), self.menu_floor());
+        let (top, bottom) = (self.bar_bottom(self.mon.at), on.y + self.menu_floor());
         m.limit_height((bottom - top) as f32);
         let (w, h) = m.window_size();
         let (bw, bh) = (m.body_size().0 as i32, m.body_size().1 as i32);
         let lap = (SUB_OVERLAP * s).round() as i32;
         let mut bx = right - lap;
-        if bx + bw > self.screen.w - 4 {
-            bx = (left - bw + lap).max(4);
+        if bx + bw > on.x + on.w - 4 {
+            bx = (left - bw + lap).max(on.x + 4);
         }
         // Its first row lines up with the row that opened it.
         let by = (pr.y + y.round() as i32 - lap).min(bottom - bh).max(top);
@@ -348,9 +349,11 @@ impl App {
         }
     }
 
-    /// Lowest pixel a menu may reach: it stays clear of the Dock.
+    /// Lowest pixel a menu may reach on its display: it stays clear of the Dock.
     pub(super) fn menu_floor(&self) -> i32 {
-        self.screen.h - self.dock.reserved_height() - (4.0 * self.screen.scale) as i32
+        let on = self.ui_screen();
+        let dock = if self.mon.at == self.mon.dock { self.dock.reserved_height() } else { 0 };
+        on.h - dock - (4.0 * on.scale) as i32
     }
 
     /// Events of all open levels; the tag of a picked command.
@@ -401,8 +404,8 @@ impl App {
                     m.submenu_closed();
                 }
             }
-            Key::Left if from_bar => self.bar.step_menu(-1),
-            Key::Right if from_bar && !self.level(at).is_some_and(|m| m.right_opens()) => self.bar.step_menu(1),
+            Key::Left if from_bar => self.ui_bar_mut().step_menu(-1),
+            Key::Right if from_bar && !self.level(at).is_some_and(|m| m.right_opens()) => self.ui_bar_mut().step_menu(1),
             _ => {
                 if let Some(m) = self.level(at) {
                     m.key(key);
@@ -410,7 +413,6 @@ impl App {
             }
         }
         self.menu_s.dirty = true;
-        self.bar_s.dirty = true;
         self.m.subs.iter_mut().for_each(|l| l.s.dirty = true);
     }
 

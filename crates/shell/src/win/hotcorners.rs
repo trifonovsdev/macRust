@@ -59,7 +59,7 @@ impl App {
             surface.pm.fill(Color::from_rgba8(0, 0, 0, 1));
             self.hc.corners.push(Corner { index, surface, spent: false });
         }
-        self.corners_fullscreen(self.fullscreen);
+        self.corners_fullscreen(self.mon.full(0));
     }
 
     pub(super) fn corners_fullscreen(&mut self, on: bool) {
@@ -104,7 +104,7 @@ impl App {
         }
         c.spent = true;
         let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0);
-        if !logic::may_fire(held, self.fullscreen) {
+        if !logic::may_fire(held, self.mon.full(0)) {
             // A drag passing through does not use the corner up.
             c.spent = false;
             return true;
@@ -121,7 +121,7 @@ impl App {
                 show_desktop();
             }
             Action::Lock => system::power(Power::Lock),
-            Action::Notifications => self.toggle_notes(),
+            Action::Notifications => self.toggle_notes(0),
         }
         true
     }
