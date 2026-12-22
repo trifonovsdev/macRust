@@ -145,5 +145,7 @@ Front; Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
 Film 'scale-in' { Tap }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'scale-out' { Tap }
+Click 20 12; Start-Sleep 1; Keys @($UP); Keys @($UP); Keys @($ENTER); Start-Sleep 5
+Copy-Item (Join-Path $data 'report/events.txt') (Join-Path $Out 'scale-events.txt') -ErrorAction Continue
 $shell | Stop-Process -Force; Start-Sleep 4
 Note "after a kill: animation $([Film]::Native())"

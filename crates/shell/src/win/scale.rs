@@ -602,6 +602,15 @@ fn live_layout(h: HWND) -> Option<((i32, i32), Crop)> {
     Some(((wr.right - wr.left, wr.bottom - wr.top), Crop { l, t, r, b, measured: true }))
 }
 
+/// DWM may report the source as the visible frame's size and still take
+/// rcSource from the window's corner, invisible borders included (Windows
+/// Server 2025, filmed: the copy sat one border too far right). The window's
+/// size and crop then, for a source `reported` as `frame` px.
+fn framed(reported: (i32, i32), frame: (i32, i32), c: Crop) -> Option<((i32, i32), Crop)> {
+    (reported == frame && c.l + c.t + c.r + c.b > 0)
+        .then_some(((frame.0 + c.l + c.r, frame.1 + c.t + c.b), Crop { measured: true, ..c }))
+}
+
 struct Run {
     hwnd: HWND,
     target: Target,
@@ -611,7 +620,9 @@ struct Run {
     flow: Option<Flow>,
     dir: Dir,
     path: Path,
-    /// The thumbnail source's size and the part of it that is the frame.
+    /// The source size DWM reports.
+    reported: (i32, i32),
+    /// The size rcSource is relative to, and the part of it that is the frame.
     src: (i32, i32),
     crop: Crop,
     visible: bool,
@@ -724,13 +735,18 @@ impl Run {
         let Some(thumb) = &self.thumb else { return };
         let Ok(s) = (unsafe { DwmQueryThumbnailSourceSize(thumb.0) }) else { return };
         let new = (s.cx, s.cy);
-        if new == self.src || s.cx <= 0 || s.cy <= 0 {
+        if new == self.reported || s.cx <= 0 || s.cy <= 0 {
             return;
         }
+        self.reported = new;
         let (old, was) = (self.src, self.crop);
-        let (crop, how) = match live_layout(self.hwnd) {
-            Some((size, c)) if size == new => (c, "measured on the shown window"),
-            _ => (scale::remap(self.crop, self.src, new), "mapped, frame size kept"),
+        let live = live_layout(self.hwnd);
+        let (new, crop, how) = match live {
+            Some((size, c)) if size == new => (new, c, "measured on the shown window"),
+            _ => match framed(new, self.frame_size(), live.map_or(self.crop, |l| l.1)) {
+                Some((size, c)) => (size, c, "the frame alone"),
+                None => (new, scale::remap(self.crop, self.src, new), "mapped, frame size kept"),
+            },
         };
         self.src = new;
         self.crop = crop;
@@ -1113,6 +1129,7 @@ impl Host {
             flow: None,
             dir,
             path: it.path.unwrap_or_default(),
+            reported: (0, 0),
             src: (0, 0),
             crop: Crop::default(),
             visible,
@@ -1156,7 +1173,12 @@ impl Host {
             return Err(format!("source {}x{} for a {}x{} frame, no picture", s.cx, s.cy, frame.0, frame.1));
         }
         let src = (s.cx, s.cy);
+        let (l, t, r, b) = it.record.borders;
+        let whole = framed(src, frame, Crop { l: l.max(0), t: t.max(0), r: r.max(0), b: b.max(0), measured: true });
+        run.reported = src;
+        let src = whole.map_or(src, |w| w.0);
         let crop = match (live_layout(it.hwnd), Some(it.record.borders)) {
+            _ if whole.is_some() => whole.unwrap_or_default().1,
             (Some((size, c)), _) if size == src => c,
             // A kept picture of another size than the window had: the same
             // mapping as when a shown window's source changes on minimize.
@@ -1187,7 +1209,7 @@ impl Host {
     fn first_frame_trace(r: &Run, what: &str, since: Instant) {
         let shown = !winops::is_minimized(r.hwnd) && unsafe { IsWindowVisible(r.hwnd) }.as_bool();
         trace(format!(
-            "{} {what} via {}: first frame {:.1} ms after the trigger (command latency {:.1} ms), window {}, source {}x{}, frame {}x{}, crop {}",
+            "{} {what} via {}: first frame {:.1} ms after the trigger (command latency {:.1} ms), window {}, source {}x{} (DWM says {}x{}), frame {}x{}, crop {}",
             if r.flow.is_some() { "genie" } else { "scale" },
             r.via,
             ms(since),
@@ -1200,6 +1222,8 @@ impl Host {
             },
             r.src.0,
             r.src.1,
+            r.reported.0,
+            r.reported.1,
             r.frame_size().0,
             r.frame_size().1,
             crop_text(r.crop)

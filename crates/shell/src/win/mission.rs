@@ -251,9 +251,23 @@ impl Item {
     fn new(host: HWND, hwnd: HWND, real: Rect, slot: Rect, minimized: bool) -> Option<Item> {
         let thumb = Thumb::new(host, hwnd)?;
         let size = unsafe { DwmQueryThumbnailSourceSize(thumb.0) }.ok()?;
-        // The invisible resize borders are cut off a shown window.
-        let (l, t, r, b) = if minimized { (0, 0, 0, 0) } else { winops::borders(hwnd) };
-        let source = RECT { left: l, top: t, right: size.cx - r, bottom: size.cy - b };
+        // The invisible resize borders are cut off.
+        let (l, t, r, b) = if minimized {
+            // Its whole size is known; the extra width is a border on each side.
+            let whole = winops::restore_frame(hwnd, Some((0, 0, 0, 0))).filter(|w| !w.1).map_or(size.cx, |w| w.0.w);
+            let side = (whole - size.cx).clamp(0, 32) / 2;
+            (side, 0, side, side)
+        } else {
+            winops::borders(hwnd)
+        };
+        // DWM may leave them out of the size and still count from the
+        // window's corner (see `scale::framed`).
+        let framed = minimized || (size.cx, size.cy) == (real.w.round() as i32, real.h.round() as i32);
+        let source = if framed {
+            RECT { left: l, top: t, right: l + size.cx, bottom: t + size.cy }
+        } else {
+            RECT { left: l, top: t, right: size.cx - r, bottom: size.cy - b }
+        };
         (source.right > source.left && source.bottom > source.top).then_some(Item { hwnd, thumb, source, real, slot, minimized })
     }
 
