@@ -1,0 +1,13 @@
+[package]
+name = "film"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+macrust-ui = { path = "../crates/ui" }
+ab_glyph = "0.2"
+
+[profile.release]
+opt-level = 3
+[workspace]
