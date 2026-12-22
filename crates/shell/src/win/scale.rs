@@ -121,13 +121,25 @@ const MAX_RUNS: usize = 8;
 const REMEMBERED_FRAMES: usize = 64;
 /// A thumbnail shown over a window waits this long for the window to minimize.
 const WAIT_S: f32 = 0.4;
-/// Restore: frames the window must be seen shown before its thumbnail goes.
+/// Restore: frames the window must be seen shown before its thumbnail goes,
+/// and at least how long. Chromium stops drawing a cloaked window and takes
+/// some frames of its own to start again, however fast the display is.
 const UNCOVER_FRAMES: u32 = 3;
+const UNCOVER_S: f32 = 0.14;
 /// Restore: the last frame stays at most this long over a window not shown.
 const UNCOVER_MAX_S: f32 = 0.5;
 /// Cloaked restore: a window still minimized this long after it was asked to
 /// come back will not (the foreground went elsewhere meanwhile).
 const RETURN_MAX_S: f32 = 0.6;
+/// Cloaked restore: a window that has not come back the way it was for this
+/// long is put right, and taken as it is after the longer time.
+const POSE_AFTER: Duration = Duration::from_millis(60);
+const POSE_MAX: Duration = Duration::from_millis(300);
+/// Cloaked minimize: a window that ignores its title bar's command this long
+/// is minimized directly.
+const REFUSED: Duration = Duration::from_millis(150);
+/// Frames this near in size are the same window settling, px.
+const NEAR: i32 = 16;
 /// A window without a picture must have drawn itself by then.
 const PICTURE_MAX_S: f32 = 0.35;
 /// From the first drawn picture to the one that is used.
@@ -473,7 +485,7 @@ impl Target {
 
     fn minimize(self) {
         if let Some(h) = self.current().filter(|&h| !winops::is_minimized(h)) {
-            winops::minimize(h);
+            winops::minimize_by_title(h);
         }
     }
 
@@ -530,12 +542,54 @@ impl Placement {
     }
 }
 
+/// How a window stood before it went into the Dock, to be checked while it is
+/// back but still cloaked: some programs return in their normal size.
+#[derive(Clone, Copy)]
+struct Pose {
+    maximized: bool,
+    /// Its whole rect; None where it was not seen at the moment it went.
+    outer: Option<RECT>,
+    /// Since when it stands otherwise.
+    wrong: Option<Instant>,
+    mended: bool,
+}
+
+impl Pose {
+    fn stands(&self, maximized: bool, outer: Option<RECT>) -> bool {
+        maximized || (!self.maximized && self.outer.is_none_or(|o| outer == Some(o)))
+    }
+
+    /// Whether the window that is back stands as it did. Windows puts some in
+    /// place in two steps, so only one that stays wrong is mended, and once.
+    fn right(&mut self, h: HWND) -> bool {
+        if self.stands(winops::is_maximized(h), winops::window_rect(h)) {
+            self.wrong = None;
+            return true;
+        }
+        let wrong = self.wrong.get_or_insert_with(Instant::now).elapsed();
+        if wrong >= POSE_AFTER && !std::mem::replace(&mut self.mended, true) {
+            let now = winops::window_rect(h).map_or("?".into(), rect_text);
+            let was = self.outer.map_or("?".into(), rect_text);
+            trace(format!("restore: the window came back at {now}, put back {}", if self.maximized { "maximized".into() } else { format!("to {was}") }));
+            match self.outer {
+                _ if self.maximized => unsafe { let _ = ShowWindowAsync(h, SW_MAXIMIZE); },
+                Some(o) => winops::put(h, o),
+                None => {}
+            }
+        }
+        wrong >= POSE_MAX
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DockFrame {
     target: Target,
     pub frame: WinRect,
     pub borders: (i32, i32, i32, i32),
     stamp: Placement,
+    /// The window's whole rect, when this was read as it left for the Dock;
+    /// None for a guess: where it was seen some time before.
+    outer: Option<RECT>,
 }
 
 impl DockFrame {
@@ -544,7 +598,8 @@ impl DockFrame {
         let mut target = Target::new(hwnd)?;
         target.current()?;
         target.maximized = winops::is_maximized(hwnd);
-        Some(Self { target, frame: winops::frame_rect(hwnd)?, borders: winops::borders(hwnd), stamp: Placement::read(hwnd)? })
+        let outer = winops::window_rect(hwnd);
+        Some(Self { target, frame: winops::frame_rect(hwnd)?, borders: winops::borders(hwnd), stamp: Placement::read(hwnd)?, outer })
     }
 
     /// A window Windows has just minimized: where it was, from its placement.
@@ -553,15 +608,28 @@ impl DockFrame {
         target.current()?;
         let (frame, maximized) = winops::restore_frame(hwnd, None)?;
         target.maximized = maximized;
-        Some(Self { target, frame, borders: (0, 0, 0, 0), stamp: Placement::read(hwnd)? })
+        Some(Self { target, frame, borders: (0, 0, 0, 0), stamp: Placement::read(hwnd)?, outer: None })
     }
 
     pub fn maximized(&self) -> bool {
         self.target.maximized
     }
 
+    fn pose(&self) -> Pose {
+        Pose { maximized: self.maximized(), outer: self.outer, wrong: None, mended: false }
+    }
+
     fn valid(self, hwnd: HWND) -> bool {
         self.target.current() == Some(hwnd) && Placement::read(hwnd) == Some(self.stamp)
+    }
+
+    /// For the minimized `hwnd`: a guess made before the window was maximized,
+    /// or while it was, has the same placement and the wrong frame.
+    fn holds(self, hwnd: HWND) -> bool {
+        self.valid(hwnd)
+            && (self.outer.is_some()
+                || !winops::is_minimized(hwnd)
+                || winops::restore_frame(hwnd, None).is_some_and(|(_, m)| m == self.maximized()))
     }
 }
 
@@ -675,11 +743,17 @@ struct Run {
     uncovering: Option<Instant>,
     /// The window itself is off the screen, behind a cloak.
     cloaked: bool,
-    /// Cloaked restore: the window has been seen back in its place.
+    /// Cloaked restore: the window is back in its place.
     back: bool,
+    /// The place it has to come back to.
+    pose: Pose,
+    /// Cloaked minimize: the window has been seen minimized.
+    away: bool,
+    /// Restore, at rest: the frame of the window under the picture.
+    over: Option<WinRect>,
     /// Cloaked restore: the last frame is on its way to the screen.
     rest: bool,
-    /// Cloaked restore: when the window was asked to come back.
+    /// Cloaked: when the window was asked to come back, or to go.
     asked: Option<Instant>,
     /// The UI thread's command reached this thread after this long.
     latency_ms: f32,
@@ -745,6 +819,12 @@ impl Run {
             }
             None => self.place(ov, 0.0),
         }
+    }
+
+    /// The frame `f` is the window it carries, give or take a few px.
+    fn near(&self, f: WinRect) -> bool {
+        let (w, h) = self.frame_size();
+        (f.w - w).abs() <= NEAR && (f.h - h).abs() <= NEAR
     }
 
     fn move_to(&mut self, f: WinRect) {
@@ -851,6 +931,9 @@ struct Waking {
     screen: (i32, i32),
     at: Place,
     asked: Instant,
+    pose: Pose,
+    /// Its frame when last looked at.
+    last: Option<WinRect>,
     /// A picture was asked for, and none has come yet.
     waiting: bool,
     next: Instant,
@@ -1228,7 +1311,7 @@ impl Host {
             }
             Cmd::RestoredElsewhere(h) => {
                 let before = self.runs.len();
-                self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none() && !r.cloaked));
+                self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none() && (!r.cloaked || (r.away && !winops::is_minimized(h)))));
                 if self.runs.len() != before {
                     trace("scale: window restored elsewhere during its minimize, effect dropped");
                 }
@@ -1280,6 +1363,9 @@ impl Host {
             uncovering: None,
             cloaked: false,
             back: false,
+            pose: it.record.pose(),
+            away: false,
+            over: None,
             rest: false,
             asked: None,
             latency_ms,
@@ -1415,6 +1501,7 @@ impl Host {
                 Self::first_frame_trace(&r, "minimize", since);
                 if !already {
                     r.cloaked = self.cloaks.hide(r.hwnd);
+                    r.asked = Some(Instant::now());
                     r.target.minimize();
                 }
                 if already || r.cloaked {
@@ -1439,12 +1526,16 @@ impl Host {
         let cloaked = self.cloaks.hide(h);
         if let (true, Some(pour)) = (cloaked, &it.pour) {
             let size = (pour.path.win.w as i32, pour.path.win.h as i32);
-            let ready = it.record.valid(h) && self.kept(target.raw).is_some_and(|p| (p.w, p.h) == size);
+            // A guessed frame may be another than the one it returns to: that
+            // one is waited for. One in the air has its place already.
+            let sure = it.record.outer.is_some() || self.runs.iter().any(|r| r.hwnd == h && r.flow.is_some());
+            let ready = sure && it.record.valid(h) && self.kept(target.raw).is_some_and(|p| (p.w, p.h) == size);
             if !ready && self.printer.is_some() && self.ensure_warp(screen, at) {
                 self.runs.retain(|r| r.hwnd != h);
                 self.request_restore(target, activate_from);
                 let now = Instant::now();
-                self.waking.push(Waking { it, since, latency, screen, at, asked: now, waiting: false, next: now });
+                let pose = it.record.pose();
+                self.waking.push(Waking { it, since, latency, screen, at, asked: now, pose, last: None, waiting: false, next: now });
                 return true;
             }
         }
@@ -1487,7 +1578,7 @@ impl Host {
             let Some(px) = px else { continue };
             let mut w = self.waking.remove(i);
             let took = ms(w.asked);
-            if let Err(e) = self.take_off(&mut w, frame, px) {
+            if let Err(e) = self.take_off(&mut w, frame, Some(px)) {
                 trace(format!("genie restore: {e}, the window is shown as it is"));
             } else {
                 trace(format!("genie restore: no picture was kept, one of {}x{} taken under the cloak in {took:.0} ms", frame.w, frame.h));
@@ -1495,37 +1586,56 @@ impl Host {
         }
         let now = Instant::now();
         let mut late = Vec::new();
+        let mut ready = Vec::new();
         for (i, w) in self.waking.iter_mut().enumerate() {
-            if w.it.record.target.current().is_none() || now.duration_since(w.asked).as_secs_f32() > PICTURE_MAX_S {
+            let max = PICTURE_MAX_S + if w.pose.mended { POSE_MAX.as_secs_f32() } else { 0.0 };
+            if w.it.record.target.current().is_none() || now.duration_since(w.asked).as_secs_f32() > max {
                 late.push(i);
                 continue;
             }
-            if w.waiting || now < w.next || !w.it.record.target.back() {
+            if w.waiting || now < w.next || !w.it.record.target.back() || !w.pose.right(w.it.hwnd) {
                 continue;
             }
             let Some(frame) = winops::frame_rect(w.it.hwnd).filter(|f| f.w > 0 && f.h > 0) else { continue };
-            w.waiting = self.printer.as_ref().is_some_and(|p| p.ask.send((w.it.record.target.raw, frame)).is_ok());
             w.next = now + PICTURE_AGAIN;
+            let raw = w.it.record.target.raw;
+            if self.pictures.iter().any(|p| p.0 == raw && (p.1.w, p.1.h) == (frame.w, frame.h)) {
+                // The picture of its minimize will do, once it stands still.
+                if w.last.replace(frame) == Some(frame) {
+                    ready.push((raw, frame));
+                }
+                continue;
+            }
+            w.waiting = self.printer.as_ref().is_some_and(|p| p.ask.send((raw, frame)).is_ok());
         }
         for i in late.into_iter().rev() {
             self.waking.remove(i);
             trace("genie restore: the window did not draw itself in time, shown as it is");
         }
+        for (raw, frame) in ready {
+            let Some(i) = self.waking.iter().position(|w| w.it.record.target.raw == raw) else { continue };
+            let mut w = self.waking.remove(i);
+            if let Err(e) = self.take_off(&mut w, frame, None) {
+                trace(format!("genie restore: {e}, the window is shown as it is"));
+            }
+        }
     }
 
-    fn take_off(&mut self, w: &mut Waking, frame: WinRect, mut px: Vec<u8>) -> Result<(), String> {
+    /// `px`: the window as it has just drawn itself; None: its picture is kept.
+    fn take_off(&mut self, w: &mut Waking, frame: WinRect, mut px: Option<Vec<u8>>) -> Result<(), String> {
         // Where it is now, not where it was expected.
         let record = DockFrame::shown(w.it.hwnd).ok_or("window gone")?;
         let mut pour = w.it.pour.take().ok_or("no path")?;
-        if let Some(r) = pour.corners.filter(|_| !record.maximized()) {
-            genie::round_corners(&mut px, frame.w as usize, frame.h as usize, r);
+        if let (Some(r), Some(px)) = (pour.corners.filter(|_| !record.maximized()), &mut px) {
+            genie::round_corners(px, frame.w as usize, frame.h as usize, r);
         }
         pour.path.win = genie::Rect { x: frame.x as f32, y: frame.y as f32, w: frame.w as f32, h: frame.h as f32 };
-        pour.pixels = Some(px);
+        pour.pixels = px;
         let it = Item { hwnd: w.it.hwnd, record, path: None, pour: Some(pour) };
         let mut run = self.start(it, Dir::Restore, "dock", true, w.latency, w.screen, w.at)?;
         run.cloaked = true;
         run.back = true;
+        run.pose = w.pose;
         run.asked = Some(w.asked);
         if !self.show_stage(&[&run]) {
             return Err("no first frame".into());
@@ -1579,6 +1689,7 @@ impl Host {
         Self::first_frame_trace(&run, "minimize", since);
         if ours {
             run.cloaked = self.cloaks.hide(h);
+            run.asked = Some(Instant::now());
             run.target.minimize();
         }
         if run.cloaked || winops::is_minimized(h) {
@@ -1642,15 +1753,27 @@ impl Host {
                 gone.push(i);
                 continue;
             }
-            if r.cloaked && r.dir == Dir::Minimize && winops::is_minimized(r.hwnd) {
-                self.cloaks.show(r.hwnd);
-                r.cloaked = false;
+            // The cloak stays on until the picture is in the Dock: taking it
+            // off means work for the compositor, in the middle of the flight.
+            if r.cloaked && r.dir == Dir::Minimize {
+                if winops::is_minimized(r.hwnd) {
+                    r.away = true;
+                } else if r.away {
+                    trace("scale: window brought back by something else during its minimize, effect dropped");
+                    gone.push(i);
+                    continue;
+                } else if r.asked.is_some_and(|a| a.elapsed() > REFUSED) {
+                    r.asked = None;
+                    trace("scale: the window ignored the minimize command, minimized directly");
+                    winops::minimize(r.hwnd);
+                }
             }
-            if r.cloaked && r.dir == Dir::Restore && !r.back {
-                if r.target.back() {
-                    r.back = true;
+            if r.cloaked && r.dir == Dir::Restore {
+                r.back = r.target.back() && r.pose.right(r.hwnd);
+                if r.back {
                     // It may not come back quite where it was.
-                    if let Some(f) = winops::frame_rect(r.hwnd).filter(|f| (f.w, f.h) == r.frame_size()) {
+                    if let Some(f) = winops::frame_rect(r.hwnd).filter(|&f| r.over != Some(f) && r.near(f)) {
+                        r.over = Some(f);
                         r.move_to(f);
                     }
                 } else if r.asked.is_some_and(|a| a.elapsed().as_secs_f32() > RETURN_MAX_S) {
@@ -1689,15 +1812,20 @@ impl Host {
                 if shown {
                     r.seen += 1;
                 }
-                if shown && r.seen == 1 {
+                let frame = winops::frame_rect(r.hwnd).filter(|_| shown);
+                if shown && r.seen > 1 && frame.is_some_and(|f| !r.near(f)) {
+                    trace("scale restore: the window changed its size under the last frame, uncovered at once");
+                    gone.push(i);
+                } else if shown && (r.seen == 1 || frame != r.over) {
                     // Onto the window's real frame, so taking the thumbnail
                     // away changes nothing on screen; any offset shows here
                     // either way and is traced.
-                    if let Some(f) = winops::frame_rect(r.hwnd) {
+                    if let Some(f) = frame.filter(|&f| r.near(f)) {
                         r.move_to(f);
                     }
+                    r.over = frame;
                     r.show_still(ov);
-                } else if r.seen >= UNCOVER_FRAMES {
+                } else if r.seen >= UNCOVER_FRAMES && e >= UNCOVER_S {
                     if let Some(f) = &mut r.flow {
                         let since = r.uncovering.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
                         f.opacity = 1.0 - since / DISSOLVE_S;
@@ -2060,16 +2188,18 @@ impl Scale {
         self.parked.push_back(record);
     }
 
-    /// Records where a shown window is, so that a restore from its tile can
-    /// play even if something else minimizes it.
-    pub(super) fn remember(&mut self, hwnd: HWND) {
-        if let Some(record) = DockFrame::shown(hwnd) {
+    /// Records where a shown window is, so that its effects can play even if
+    /// something else minimizes it. `leaving`: it goes into the Dock now, and
+    /// this is exactly where it has to come back to.
+    pub(super) fn remember(&mut self, hwnd: HWND, leaving: bool) {
+        if let Some(mut record) = DockFrame::shown(hwnd) {
+            record.outer = record.outer.filter(|_| leaving);
             self.park(record);
         }
     }
 
     pub(super) fn parked_frame(&self, hwnd: HWND) -> Option<DockFrame> {
-        self.parked.iter().copied().find(|f| f.target.raw == hwnd_to_isize(hwnd) && f.valid(hwnd))
+        self.parked.iter().copied().find(|f| f.target.raw == hwnd_to_isize(hwnd) && f.holds(hwnd))
     }
 
     /// Restores `it` out of its Dock icon; false if the effect cannot be
@@ -2174,7 +2304,20 @@ impl Scale {
 
 #[cfg(test)]
 mod tests {
-    use super::{hem, undrawn};
+    use windows::Win32::Foundation::RECT;
+
+    use super::{Pose, hem, undrawn};
+
+    #[test]
+    fn a_window_stands_as_it_did() {
+        let at = |left: i32| Some(RECT { left, top: 40, right: left + 720, bottom: 557 });
+        let pose = |maximized, outer| Pose { maximized, outer, wrong: None, mended: false };
+        // Maximized before: back in its normal size is wrong, wherever that is.
+        assert!(pose(true, at(0)).stands(true, at(9)) && !pose(true, at(0)).stands(false, at(0)));
+        assert!(pose(false, at(0)).stands(false, at(0)) && !pose(false, at(0)).stands(false, at(9)));
+        // Not seen as it left: only what Windows knows is asked for.
+        assert!(pose(false, None).stands(false, at(9)) && !pose(true, None).stands(false, at(9)));
+    }
 
     #[test]
     fn a_frame_around_a_black_inside_is_not_a_picture_yet() {

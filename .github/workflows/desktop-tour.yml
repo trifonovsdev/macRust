@@ -86,7 +86,7 @@ jobs:
   # Real programs by every route into the Dock and back: the same place and state.
   placement:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,7 +97,7 @@ jobs:
       - run: cargo build --locked -p macrust --release
       - name: Minimize and restore real programs
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: ./scripts/desktop-tour.ps1 -Exe (Resolve-Path target/release/macrust.exe) -Out placement -Placement
       - uses: actions/upload-artifact@v4
         if: always()

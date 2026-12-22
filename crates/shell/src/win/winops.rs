@@ -58,6 +58,29 @@ pub fn minimize(h: HWND) {
     }
 }
 
+/// What the title bar's button does. Electron keeps a snapped window snapped
+/// only this way: it handles the command itself.
+pub fn minimize_by_title(h: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, SC_MINIMIZE, WM_SYSCOMMAND, WS_MINIMIZEBOX};
+    let has = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } & WS_MINIMIZEBOX.0 as isize != 0;
+    if !has || unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)) }.is_err() {
+        minimize(h);
+    }
+}
+
+/// The whole window, invisible borders included.
+pub fn window_rect(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r) }.ok().map(|()| r)
+}
+
+/// Moves the whole window onto `r`.
+pub fn put(h: HWND, r: RECT) {
+    unsafe {
+        let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
 pub fn restore(h: HWND) {
     unsafe {
         let _ = ShowWindowAsync(h, SW_RESTORE);

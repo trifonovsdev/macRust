@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, IsZoomed,
+    EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed,
     SPI_SETWORKAREA, SPIF_SENDCHANGE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SystemParametersInfoW, WS_THICKFRAME,
 };
 use windows::core::BOOL;
@@ -140,13 +140,20 @@ struct Fit<'a> {
     own_pid: u32,
     moved: u32,
     tried: &'a mut Refits,
+    /// Windows in an effect: moved later, not under their picture.
+    busy: &'a [isize],
 }
 
 /// Moves every maximized window on the monitor of `wa` so its visible frame
 /// fills `wa`, keeping it maximized. Windows already in place are untouched.
-pub fn fit_maximized(wa: RECT, tried: &mut Refits) -> u32 {
-    tried.0.retain(|&h, _| unsafe { IsZoomed(super::util::hwnd_from_isize(h)) }.as_bool());
-    let mut fit = Fit { wa, own_pid: std::process::id(), moved: 0, tried };
+pub fn fit_maximized(wa: RECT, tried: &mut Refits, busy: &[isize]) -> u32 {
+    // One in the Dock is still known: it comes back with the same frame, and
+    // would be moved again after every return.
+    tried.0.retain(|&h, _| {
+        let h = super::util::hwnd_from_isize(h);
+        unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() }
+    });
+    let mut fit = Fit { wa, own_pid: std::process::id(), moved: 0, tried, busy };
     unsafe {
         let _ = EnumWindows(Some(fit_one), LPARAM(&mut fit as *mut Fit as isize));
     }
@@ -156,7 +163,7 @@ pub fn fit_maximized(wa: RECT, tried: &mut Refits) -> u32 {
 unsafe extern "system" fn fit_one(h: HWND, lp: LPARAM) -> BOOL {
     let fit = unsafe { &mut *(lp.0 as *mut Fit) };
     unsafe {
-        if !IsWindowVisible(h).as_bool() || !IsZoomed(h).as_bool() || IsHungAppWindow(h).as_bool() {
+        if !IsWindowVisible(h).as_bool() || !IsZoomed(h).as_bool() || IsHungAppWindow(h).as_bool() || fit.busy.contains(&super::util::hwnd_to_isize(h)) {
             return BOOL(1);
         }
         let mut pid = 0;

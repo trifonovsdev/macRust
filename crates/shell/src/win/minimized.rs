@@ -268,8 +268,8 @@ impl App {
             return;
         }
         self.mini.taken.insert(v, Instant::now());
-        // Where it is now, for a restore effect after a minimize made elsewhere.
-        self.scale.remember(h);
+        // Where it is now, for the effects of a minimize made elsewhere.
+        self.scale.remember(h, false);
         if !(screen && self.mini_read_screen(h)) {
             let _ = self.mini.ask.send(Ask::Print(v));
         }
@@ -287,6 +287,14 @@ impl App {
             && self.running.iter().any(|a| a.windows.contains(&old))
         {
             self.mini_capture(old, true);
+        }
+    }
+
+    /// Once a second: where the window in front is. A program may minimize it
+    /// without a word, and the effect starts from there.
+    pub(super) fn mini_note_front(&mut self) {
+        if let Some(h) = self.fg.filter(|&h| !winops::is_minimized(h) && !self.scale.busy(h) && self.dock_key_of(h).is_some()) {
+            self.scale.remember(h, false);
         }
     }
 
@@ -345,7 +353,7 @@ impl App {
             if self.scale.armed() != Some(h) {
                 self.mini_stage(h);
             }
-            self.scale.remember(h);
+            self.scale.remember(h, true);
             self.mini.own.insert(hwnd_to_isize(h));
             self.mini.tiles.minimizing(hwnd_to_isize(h), Instant::now());
         }

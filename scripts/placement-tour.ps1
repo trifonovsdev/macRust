@@ -50,10 +50,6 @@ public static class Place {
     });
     t.IsBackground = true; t.Start();
   }
-  [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint a, uint n, int[] v, uint f);
-  [DllImport("user32.dll", EntryPoint = "SystemParametersInfo")] static extern bool Set(uint a, uint n, IntPtr v, uint f);
-  // A server has all motion off; a PC has it on.
-  public static void MotionOn() { Set(0x1043, 0, (IntPtr)1, 0); SystemParametersInfo(0x49, 8, new int[] { 8, 1 }, 0); }
   public static void Begin() { lock (log) { log.Clear(); zero = DateTime.UtcNow; } }
   public static string[] End() { lock (log) return log.ToArray(); }
   // The biggest ordinary window of these processes.
@@ -72,6 +68,7 @@ public static class Place {
     int c; DwmGetWindowAttribute(h, 14, out c, 4);
     return (IsIconic(h) ? "minimized" : IsZoomed(h) ? "maximized" : IsWindowArranged(h) ? "snapped" : "plain") + " " + Rect(h) + (c != 0 ? " cloaked" : "");
   }
+  public static void Move(IntPtr h, int x, int y, int w, int hh) { MoveWindow(h, x, y, w, hh, true); }
   public static void Put(IntPtr h, string state) {
     ShowWindow(h, 9); Thread.Sleep(300); if (IsZoomed(h)) { ShowWindow(h, 9); Thread.Sleep(300); }
     MoveWindow(h, 413, 157, 1010, 640, true); Thread.Sleep(300);
@@ -82,12 +79,15 @@ public static class Place {
 }
 '@
 
+. (Join-Path $PSScriptRoot 'film.ps1')
+
 $Out = (Resolve-Path $Out).Path
 $shell | Stop-Process -Force; Start-Sleep 2
 Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
-[Place]::Watch(); [Place]::MotionOn()
+[Place]::Watch(); [Film]::MotionOn()
 $log = Join-Path $Out 'placement.txt'; $all = Join-Path $Out 'moves.txt'
 function Say([string]$t) { $t | Tee-Object -Append $log | Out-Host }
+function Note([string]$t) { Say $t }
 $tmp = $env:RUNNER_TEMP
 function Fetch([string]$url, [string]$to) {
   try { Invoke-WebRequest $url -MaximumRetryCount 3 -RetryIntervalSec 5 -OutFile "$tmp\$to.zip"; Expand-Archive "$tmp\$to.zip" "$tmp\$to" -Force; $true } catch { Say "no $to`: $_"; $false }
@@ -99,7 +99,25 @@ if (Test-Path $edge) { $apps += @{ name = 'msedge'; exe = $edge; args = @('--no-
 if (Fetch 'https://telegram.org/dl/desktop/win64_portable' 'telegram') { $apps += @{ name = 'Telegram'; exe = "$tmp\telegram\Telegram\Telegram.exe"; args = @() } }
 if (Fetch 'https://update.code.visualstudio.com/latest/win32-x64-archive/stable' 'vscode') { $apps += @{ name = 'Code'; exe = "$tmp\vscode\Code.exe"; args = @('--disable-workspace-trust', '--skip-welcome', "--user-data-dir=$tmp\code") } }
 
+# Comes back in its normal size and somewhere else, as Telegram did once.
+@'
+using System; using System.Drawing; using System.Windows.Forms;
+class Drops : Form {
+  bool away; FormWindowState was;
+  Drops() { Text = "Drops"; BackColor = Color.SteelBlue; Font = new Font("Segoe UI", 40); Controls.Add(new Label { Text = "Drops", AutoSize = true, ForeColor = Color.White, Left = 40, Top = 40 }); }
+  protected override void OnResize(EventArgs e) {
+    base.OnResize(e);
+    if (WindowState == FormWindowState.Minimized) { away = true; return; }
+    if (away) { away = false; BeginInvoke((Action)(() => { WindowState = FormWindowState.Normal; Bounds = new Rectangle(90, 80, 720, 517); })); }
+  }
+  [STAThread] static void Main() { Application.Run(new Drops()); }
+}
+'@ | Set-Content "$tmp\Drops.cs"
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$tmp\Drops.exe" "$tmp\Drops.cs" | Out-Host
+if (Test-Path "$tmp\Drops.exe") { $apps += @{ name = 'Drops'; exe = "$tmp\Drops.exe"; args = @() } }
+
 $dock = $H - 40; $bad = 0; $ran = 0
+function Snap { foreach ($n in 1..3) { Keys @(0x5B, $LEFT); Start-Sleep 1; Keys @($ESC); Start-Sleep -Milliseconds 500; if ([Place]::State($win) -like 'snapped*') { return } } }
 function Tap { [Desk]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40; [Desk]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero) }
 # Something maximized behind it all: nothing there may move.
 $behind = Start-Process regedit.exe -PassThru
@@ -115,14 +133,20 @@ foreach ($app in $apps) {
   if ($win -eq [IntPtr]::Zero) { Shot "$($app.name)-missing"; continue }
   foreach ($state in 'maximized', 'plain', 'snapped') {
     [Place]::Put($win, $state)
-    if ($state -eq 'snapped') { Keys @(0x5B, $LEFT); Start-Sleep 1; Keys @($ESC); Start-Sleep -Milliseconds 500 }
+    if ($state -eq 'snapped') { Snap }
     Start-Sleep 1
     Shot "$($app.name)-$state" 0
-    foreach ($route in 'tile', 'icon', 'system', 'twice', 'turn', 'switcher') {
+    foreach ($route in 'tile', 'icon', 'system', 'late', 'twice', 'turn', 'switcher') {
+      if ($route -eq 'late') {
+        # In front in one place, then put into another just before it goes.
+        [Place]::Put($win, 'plain'); Start-Sleep 2
+        if ($state -eq 'maximized') { [void][Film]::ShowWindow($win, 3) } elseif ($state -eq 'snapped') { Keys @(0x5B, $LEFT) } else { [Place]::Move($win, 700, 90, 800, 700) }
+        Start-Sleep -Milliseconds 400
+      }
       $before = [Place]::State($win)
       $icon = [Desk]::DockTile(1)
       [Place]::Begin()
-      if ($route -eq 'system') { [void][Place]::PostMessage($win, 0x112, [IntPtr]0xF020, [IntPtr]::Zero) } else { Point $icon $dock; Tap }
+      if ($route -in 'system', 'late') { [void][Place]::PostMessage($win, 0x112, [IntPtr]0xF020, [IntPtr]::Zero) } else { Point $icon $dock; Tap }
       if ($route -eq 'turn') { Start-Sleep -Milliseconds 200 } else { Start-Sleep -Milliseconds 1300 }
       $mid = [Place]::State($win)
       switch ($route) {
@@ -140,7 +164,13 @@ foreach ($app in $apps) {
       if (-not $ok) { $bad++ }
       Say "$(if ($ok) { 'ok ' } else { 'BAD' }) $($app.name) $state $route`: $before -> $mid -> $after$(if (-not $front) { ', not in front' })"
       "#### $($app.name) $state $route $(if (-not $ok) { 'BAD' })`n" + ([Place]::End() -join "`n") | Add-Content $all
-      if (-not $ok) { Shot "$($app.name)-$state-$route-bad" 0; [Place]::Put($win, $state); if ($state -eq 'snapped') { Keys @(0x5B, $LEFT); Start-Sleep 1; Keys @($ESC); Start-Sleep 1 } }
+      if (-not $ok) { Shot "$($app.name)-$state-$route-bad" 0; [Place]::Put($win, $state); if ($state -eq 'snapped') { Snap } }
+    }
+    if ($state -eq 'maximized' -or $app.name -eq 'Drops') {
+      Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
+      Film "$($app.name)-$state-in" { Tap } 900
+      Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
+      Film "$($app.name)-$state-out" { Tap } 1500
     }
   }
   Point 200 300

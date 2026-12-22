@@ -756,7 +756,7 @@ impl App {
         for i in (0..self.mon.displays.len()).filter(|&i| !self.mon.full(i)) {
             let bottom = if i == self.mon.dock && self.dock_reserves() { self.dock.reserved_height() } else { 0 };
             let (wa, forced) = workarea::ensure(&self.mon.displays[i].m, self.bar_at(i).height_px(), bottom);
-            let moved = workarea::fit_maximized(wa, &mut self.refits);
+            let moved = workarea::fit_maximized(wa, &mut self.refits, &self.scale.playing());
             if forced || moved > 0 {
                 log(format!("work area of monitor {i} ({why}): set by macRust {forced}, maximized windows refitted {moved}"));
             }
@@ -810,7 +810,7 @@ impl App {
         // Explorer re-reserves its taskbar asynchronously.
         std::thread::sleep(std::time::Duration::from_millis(300));
         for d in &self.mon.displays {
-            workarea::fit_maximized(workarea::current(d.m.rect.x, d.m.rect.y), &mut workarea::Refits::default());
+            workarea::fit_maximized(workarea::current(d.m.rect.x, d.m.rect.y), &mut workarea::Refits::default(), &[]);
         }
     }
 
@@ -2734,6 +2734,7 @@ impl App {
                     if self.taskbar_hidden {
                         system::keep_taskbar_hidden();
                     }
+                    self.mini_note_front();
                     if self.net_tick.is_multiple_of(5) {
                         self.check_work_area("periodic");
                     }
