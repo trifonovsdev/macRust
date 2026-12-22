@@ -1162,12 +1162,17 @@ mod windows_release_check {
         assert_eq!(code, 0);
         assert_eq!(taskbar(), taskbar_before);
         assert_eq!(motion, (super::super::genie::spi_min_animate(), super::super::system::animation_effects_enabled()));
-        assert_eq!(std::fs::read(&settings_path).unwrap(), opts, "existing macRust preferences changed");
+        // A newer settings version rewrites the file with the new keys; every
+        // value that was set must survive.
+        let kept = std::fs::read_to_string(&settings_path).unwrap();
+        for line in std::str::from_utf8(opts).unwrap().lines().filter(|l| !l.starts_with("version")) {
+            assert!(kept.lines().any(|l| l == line), "the upgrade lost the preference {line:?}: {kept}");
+        }
         assert!(!ready.exists() && !sidecar(&ready).exists());
         assert_eq!(sha256_file(&candidate).unwrap(), checksum);
         assert!(latest_log().rsplit_once(updated.as_str())
             .is_some_and(|(_, section)| section.lines().any(|line| line.ends_with(" stopped"))));
-        println!("Quit through macRust's real menu after upgrade from {old_text}. Taskbar visibility, Windows motion options and macRust settings unchanged.");
+        println!("Quit through macRust's real menu after upgrade from {old_text}. Taskbar visibility, Windows motion options and macRust preferences kept.");
         // The workflow exercises more than one upgrade on this disposable
         // runner. Remove only the byte-checked settings file created here.
         std::fs::remove_file(settings_path).unwrap();
