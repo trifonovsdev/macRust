@@ -55,6 +55,10 @@ pub struct Settings {
     pub tray_icons: bool,
     /// Announce new Windows notifications with banners at the top right.
     pub banners: bool,
+    /// Do Not Disturb: banners stay hidden.
+    pub focus: bool,
+    /// Windows' own Do Not Disturb turns ours on.
+    pub follow_windows_focus: bool,
     /// Install a downloaded update at the next start of the shell.
     pub auto_update: bool,
     /// Optional brief launch confirmation in the Dock.
@@ -92,6 +96,8 @@ impl Default for Settings {
             appearance: "auto".into(),
             tray_icons: true,
             banners: true,
+            focus: false,
+            follow_windows_focus: false,
             auto_update: true,
             launch_bounce: false,
             window_opening: true,
@@ -167,6 +173,8 @@ pub fn load_settings() -> Settings {
             "appearance" => s.appearance = v.to_string(),
             "tray_icons" => s.tray_icons = b,
             "banners" => s.banners = b,
+            "focus" => s.focus = b,
+            "follow_windows_focus" => s.follow_windows_focus = b,
             "auto_update" => s.auto_update = b,
             "animate_opening" => s.launch_bounce = b,
             "window_opening" => s.window_opening = b,
@@ -233,6 +241,8 @@ pub fn render(s: &Settings) -> String {
     put("auto | light | dark", "appearance", &s.appearance);
     put("", "tray_icons", &s.tray_icons);
     put("", "banners", &s.banners);
+    put("Do Not Disturb: banners stay hidden", "focus", &s.focus);
+    put("Windows' Do Not Disturb turns it on too", "follow_windows_focus", &s.follow_windows_focus);
     put("", "auto_update", &s.auto_update);
     put("one brief launch hop", "animate_opening", &s.launch_bounce);
     put("animate Finder's own windows", "window_opening", &s.window_opening);

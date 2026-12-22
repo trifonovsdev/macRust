@@ -142,6 +142,10 @@ impl DockExt {
         self.stack.is_some() && self.stack_s.dirty
     }
 
+    pub(super) fn redraw(&mut self) {
+        self.stack_s.dirty = true;
+    }
+
     fn request_icon(&mut self, path: String, thumbnail: bool) {
         let id = self.next_icon;
         self.next_icon += 1;

@@ -34,6 +34,10 @@ pub struct ControlState {
     pub brightness: Option<f32>,
     pub playing: Option<NowPlayingView>,
     pub dark: bool,
+    /// Do Not Disturb, ours or Windows'.
+    pub focus: bool,
+    /// It is Windows' Do Not Disturb, which cannot be switched from here.
+    pub focus_windows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,10 +51,13 @@ pub enum ControlEvent {
     Next,
     Previous,
     DarkMode(bool),
+    /// Do Not Disturb.
+    Focus(bool),
     Screenshot,
     Calculator,
     Lock,
-    /// Open a settings page: "wifi", "bluetooth", "sound", "display", "" (home).
+    /// Open a settings page: "wifi", "bluetooth", "sound", "display",
+    /// "notifications", "" (home).
     Settings(&'static str),
 }
 
@@ -65,6 +72,7 @@ enum Hit {
     Next,
     Dark,
     Shot,
+    Focus,
     Calc,
     Lock,
     Display,
@@ -138,8 +146,8 @@ pub struct ControlCenter {
     phase: f32,
     closing: bool,
     reduce_motion: bool,
-    /// 0 = off, 1 = on: Wi-Fi disc, Bluetooth disc, Dark Mode circle.
-    toggles: [Tween; 3],
+    /// 0 = off, 1 = on: Wi-Fi disc, Bluetooth disc, Dark Mode circle, Focus disc.
+    toggles: [Tween; 4],
     hover: Option<Hit>,
     pressed: Option<Hit>,
     dragging: Option<Hit>,
@@ -196,7 +204,7 @@ impl ControlCenter {
     }
 
     fn rows(&self) -> f32 {
-        if self.display { 5.0 } else { 4.0 }
+        if self.display { 6.0 } else { 5.0 }
     }
 
     fn stack_h(&self) -> f32 {
@@ -278,7 +286,7 @@ impl ControlCenter {
     fn slider(&self, h: Hit) -> R {
         let row = match h {
             Hit::Display | Hit::DisplayButton => 3.0,
-            _ => self.rows() - 1.0,
+            _ => self.rows() - 2.0,
         };
         self.cell(0.0, row, 4.0, 1.0)
     }
@@ -311,9 +319,14 @@ impl ControlCenter {
         for (h, dx) in [(Hit::Previous, -34.0), (Hit::PlayPause, 0.0), (Hit::Next, 34.0)] {
             v.push((h, (cx + dx * s - b / 2.0, cy - b / 2.0, b, b)));
         }
-        for (i, h) in [Hit::Dark, Hit::Shot, Hit::Calc, Hit::Lock].into_iter().enumerate() {
-            v.push((h, self.cell(i as f32, 2.0, 1.0, 1.0)));
-        }
+        // Tahoe's row: Dark Mode, screen capture, Focus. Calculator and lock
+        // are Windows extras, in a row of their own under Sound.
+        v.push((Hit::Dark, self.cell(0.0, 2.0, 1.0, 1.0)));
+        v.push((Hit::Shot, self.cell(1.0, 2.0, 1.0, 1.0)));
+        v.push((Hit::Focus, self.cell(2.0, 2.0, 2.0, 1.0)));
+        let extra = self.rows() - 1.0;
+        v.push((Hit::Calc, self.cell(0.0, extra, 1.0, 1.0)));
+        v.push((Hit::Lock, self.cell(1.0, extra, 1.0, 1.0)));
         let sliders: &[(Hit, Hit)] =
             if self.display { &[(Hit::Display, Hit::DisplayButton), (Hit::Sound, Hit::SoundButton)] } else { &[(Hit::Sound, Hit::SoundButton)] };
         for &(h, button) in sliders {
@@ -407,6 +420,11 @@ impl ControlCenter {
                 Some(ControlEvent::DarkMode(st.dark))
             }
             Hit::Shot => Some(ControlEvent::Screenshot),
+            Hit::Focus if st.focus_windows => Some(ControlEvent::Settings("notifications")),
+            Hit::Focus => {
+                st.focus = !st.focus;
+                Some(ControlEvent::Focus(st.focus))
+            }
             Hit::Calc => Some(ControlEvent::Calculator),
             Hit::Lock => Some(ControlEvent::Lock),
             Hit::DisplayButton => Some(ControlEvent::Settings("display")),
@@ -551,6 +569,7 @@ impl ControlCenter {
             }
             self.module(pm, ctx, self.slider(h), RADIUS * s, false);
         }
+        self.module(pm, ctx, self.cell(2.0, 2.0, 2.0, 1.0), RADIUS * s, self.lit(Hit::Focus));
         let p = self.pill();
         self.module(pm, ctx, p, p.3 / 2.0, self.lit(Hit::Edit));
     }
@@ -621,6 +640,41 @@ impl ControlCenter {
         }
 
         self.now_playing(pm, ctx, &rect, &lit);
+
+        // Do Not Disturb: a disc with the moon, a title that may wrap, its state.
+        {
+            let m = self.cell(2.0, 2.0, 2.0, 1.0);
+            let on = self.toggles[3].value;
+            let d = (m.0 + DISC_INSET * s, m.1 + (U - DISC) / 2.0 * s, DISC * s);
+            let (cx, cy) = (d.0 + d.2 / 2.0, d.1 + d.2 / 2.0);
+            if let Some(p) = gfx::circle(cx, cy, d.2 / 2.0) {
+                gfx::fill(pm, &p, mix(off_disc, on_disc, on));
+                gfx::glass_edge(pm, &p, s.max(1.0) * 0.75, dark, (1.0 - 0.62 * on).clamp(0.0, 1.0));
+            }
+            let g = 22.0 * s;
+            // The indigo of Focus in Apple's Control Center picture (cc.png).
+            glyphs::moon(pm, cx - g / 2.0, cy - g / 2.0, g, mix(glyph_ink(m), rgba(88, 86, 214, 1.0), on));
+            let tx = m.0 + TEXT_X * s;
+            let maxw = m.0 + m.2 - tx - 8.0 * s;
+            let title = ctx.strings.do_not_disturb;
+            let mut fs = TITLE * s;
+            while fs > 9.0 * s && title.split_whitespace().any(|w| ctx.text.measure(w, fs, Weight::Bold) > maxw) {
+                fs -= 0.25 * s;
+            }
+            let lines = ctx.text.wrap(title, fs, Weight::Bold, maxw, 2);
+            let sub = match st.focus {
+                true if st.focus_windows => "Windows",
+                true => ctx.strings.on,
+                false => ctx.strings.off,
+            };
+            let pitch = 13.25 * s;
+            let mut base = m.1 + (U / 2.0 + TITLE_CAP / 2.0) * s - pitch * lines.len() as f32 / 2.0;
+            for line in &lines {
+                ctx.text.draw(pm, line, tx, base, fs, Weight::Bold, title_ink(m), None);
+                base += pitch;
+            }
+            ctx.text.draw(pm, sub, tx, base, SUB * s, Weight::Medium, sub_ink(m), None);
+        }
 
         // Appearance, screen capture, calculator, lock. Dark Mode on is a
         // white circle over its module.
@@ -798,9 +852,9 @@ fn ease_out_quad(u: f32) -> f32 {
 }
 
 /// Targets of the three toggles for `st`.
-fn toggle_targets(st: &ControlState) -> [f32; 3] {
+fn toggle_targets(st: &ControlState) -> [f32; 4] {
     let on = |b: bool| if b { 1.0 } else { 0.0 };
-    [on(st.wifi.as_ref().is_some_and(|w| w.0)), on(st.bluetooth.unwrap_or(false)), on(st.dark)]
+    [on(st.wifi.as_ref().is_some_and(|w| w.0)), on(st.bluetooth.unwrap_or(false)), on(st.dark), on(st.focus)]
 }
 
 /// Straight-alpha mix of two colours.
@@ -1049,8 +1103,8 @@ mod tests {
         assert_eq!(body.x + body.w, 3840 - 27);
         assert_eq!(body.y, 48 + 19);
         assert_eq!(body.w, 546);
-        // Five rows (60 pt, 11 pt gaps), then the 15 pt gap and the 22.5 pt pill.
-        assert_eq!(body.h, ((5.0 * 60.0 + 4.0 * 11.0 + 15.0 + 22.5) * 2.0f32).round() as i32);
+        // Six rows (60 pt, 11 pt gaps), then the 15 pt gap and the 22.5 pt pill.
+        assert_eq!(body.h, ((6.0 * 60.0 + 5.0 * 11.0 + 15.0 + 22.5) * 2.0f32).round() as i32);
         assert_eq!(cc(None).body_rect(win).h, body.h - 142);
     }
 
@@ -1064,6 +1118,9 @@ mod tests {
         assert_eq!(click(&mut c, at(Hit::Edit)), [ControlEvent::Settings("")]);
         assert_eq!(click(&mut c, at(Hit::Bluetooth)), [ControlEvent::Bluetooth(true)]);
         assert_eq!(click(&mut c, at(Hit::Lock)), [ControlEvent::Lock]);
+        assert_eq!(click(&mut c, at(Hit::Focus)), [ControlEvent::Focus(true)]);
+        c.state.focus_windows = true;
+        assert_eq!(click(&mut c, at(Hit::Focus)), [ControlEvent::Settings("notifications")]);
     }
 
     #[test]

@@ -87,6 +87,10 @@ impl Menus {
         self.subs.iter().any(|l| l.s.dirty)
     }
 
+    pub(super) fn redraw(&mut self) {
+        self.subs.iter_mut().for_each(|l| l.s.dirty = true);
+    }
+
     pub(super) fn owns(&self, h: HWND) -> bool {
         self.subs.iter().any(|l| l.s.hwnd == h)
     }
