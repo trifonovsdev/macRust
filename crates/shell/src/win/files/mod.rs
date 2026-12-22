@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::config;
+use super::fonts;
 use super::icons::{IconWorker, Request};
 use super::system;
 use super::util::{data_dir, log, redact};
@@ -368,17 +369,6 @@ impl Shared {
     }
 }
 
-fn load_fonts(text: &mut Text) {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    for f in ["segoeui.ttf", "seguisym.ttf"] {
-        if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\{f}"))
-            && let Ok(font) = macrust_ui::text::FontArc::try_from_vec(bytes)
-        {
-            text.add_fallback(font);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The hidden host window: open requests, icon and drive results
 
@@ -471,6 +461,12 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_OPDONE => {
             window::operations_done();
+            LRESULT(0)
+        }
+        fonts::WM_APP_FONTS => {
+            if with_shared(|s| fonts::apply(&mut s.ctx.text)) == Some(true) {
+                window::redraw_all();
+            }
             LRESULT(0)
         }
         WM_APP_ICON => {
@@ -662,7 +658,7 @@ pub fn run(args: &[String]) {
     let ru = system::russian_ui();
     let strings: &'static FileStrings = if ru { &FileStrings::RU } else { &FileStrings::EN };
     let mut text = Text::bundled();
-    load_fonts(&mut text);
+    fonts::install(&mut text, host);
     let ctx = Ctx::new(text, Theme { dark: dark_wanted() }, if ru { &Strings::RU } else { &Strings::EN });
     let icons = (0..3).map(|_| IconWorker::spawn_with(host, WM_APP_ICON, |r| {
         Image::from_rgba(r.w, r.h, r.data)

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use macrust_ui::settings::{Command, Event, MIN_H, MIN_W, SettingsWindow, Values, WINDOW_H, WINDOW_W};
 use macrust_ui::strings::{SettingsStrings, Strings};
-use macrust_ui::text::{FontArc, Text};
+use macrust_ui::text::Text;
 use macrust_ui::theme::Theme;
 use macrust_ui::tiny_skia::Pixmap;
 use macrust_ui::{Ctx, Key, Mods};
@@ -52,6 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::config;
+use super::fonts;
 use super::system;
 use super::util::{data_dir, log};
 
@@ -378,6 +379,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     let default = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     match msg {
+        fonts::WM_APP_FONTS => {
+            if with(|h| {
+                let got = fonts::apply(&mut h.ctx.text);
+                h.ui.dirty |= got;
+                got
+            }) == Some(true)
+            {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
         WM_NCCALCSIZE if wp.0 != 0 => {
             // As the Finder: keep the side and bottom frames, take the caption.
             let p = unsafe { &mut *(lp.0 as *mut NCCALCSIZE_PARAMS) };
@@ -629,22 +641,13 @@ pub fn run() {
     }
     let ru = system::russian_ui();
     let (copy, strings) = if ru { (&SettingsStrings::RU, &Strings::RU) } else { (&SettingsStrings::EN, &Strings::EN) };
-    let mut text = Text::bundled();
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    for f in ["segoeui.ttf", "seguisym.ttf"] {
-        if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\{f}"))
-            && let Ok(font) = FontArc::try_from_vec(bytes)
-        {
-            text.add_fallback(font);
-        }
-    }
     let values = values();
     let dark = dark_wanted(&values);
     let (writer, writer_thread) = start_writer();
     let Some(pm) = Pixmap::new(1, 1) else { return };
     let host = Host {
         ui: SettingsWindow::new(copy, values, env!("CARGO_PKG_VERSION")),
-        ctx: Ctx::new(text, Theme { dark }, strings),
+        ctx: Ctx::new(Text::bundled(), Theme { dark }, strings),
         pm,
         bgra: vec![0],
         writer,
@@ -691,6 +694,7 @@ pub fn run() {
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
     }
+    with(|h| fonts::install(&mut h.ctx.text, hwnd));
     set_dark(hwnd, dark);
     set_identity(hwnd, copy.window_title);
     place(hwnd);

@@ -172,7 +172,6 @@ The goal is to match macOS 26 Tahoe. Not there yet:
 - Desktop widgets.
 - Focus and grouped notifications.
 - Brightness of a laptop's built-in display.
-- Chinese, Japanese and Korean file names (no fallback font yet).
 - Signed builds. Updates are checked against a SHA-256 file from the same release, which catches broken downloads but not a compromised account.
 
 Windows also sets some limits. Apps that draw their own menus (browsers, Electron and Store apps) do not expose them, so those apps get the common commands instead.

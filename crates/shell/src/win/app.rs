@@ -460,21 +460,6 @@ fn mac_image(art: macicons::Art) -> Rc<Image> {
     }
 }
 
-fn load_fonts(text: &mut Text) {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    for f in ["segoeui.ttf", "seguisym.ttf"] {
-        if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\{f}"))
-            && let Ok(font) = ab_glyph_font(bytes)
-        {
-            text.add_fallback(font);
-        }
-    }
-}
-
-fn ab_glyph_font(bytes: Vec<u8>) -> Result<macrust_ui::text::FontArc, ()> {
-    macrust_ui::text::FontArc::try_from_vec(bytes).map_err(|_| ())
-}
-
 fn default_pins(names: &mut HashMap<String, String>) -> Vec<Pin> {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
@@ -550,11 +535,10 @@ impl App {
             "light" => false,
             _ => system::system_dark(),
         };
-        let mut text = Text::bundled();
-        load_fonts(&mut text);
-        let ctx = Ctx::new(text, Theme { dark }, strings);
+        let mut ctx = Ctx::new(Text::bundled(), Theme { dark }, strings);
 
         let bar_s = Surface::new(WS_EX_NOACTIVATE, "macRust menu bar");
+        super::fonts::install(&mut ctx.text, bar_s.hwnd);
         let dock_s = Surface::new(WS_EX_NOACTIVATE, "macRust dock");
         let spot_s = Surface::new(WINDOW_EX_STYLE(0), "macRust search");
         let menu_s = Surface::new(WS_EX_NOACTIVATE, "macRust menu");
@@ -714,6 +698,22 @@ impl App {
         self.bar_s.dirty = true;
         self.dock_s.dirty = true;
         self.spot_s.dirty = true;
+    }
+
+    /// A fallback font was loaded: text already on screen has boxes in it.
+    fn fonts_arrived(&mut self) {
+        if !super::fonts::apply(&mut self.ctx.text) {
+            return;
+        }
+        // The bar's item widths were measured with the boxes.
+        self.bar.set_screen(self.screen.w as f32, self.screen.scale, &self.ctx);
+        self.bar_s.dirty = true;
+        self.dock_s.dirty = true;
+        self.spot_s.dirty = self.spot.shown();
+        self.menu_s.dirty = true;
+        self.extras_redraw();
+        self.ext.redraw();
+        self.m.redraw();
     }
 
     fn place_appbars(&mut self) {
@@ -2793,6 +2793,7 @@ impl App {
                 }
             }
             WM_APP_ICON => self.icons_arrived(),
+            super::fonts::WM_APP_FONTS if is_bar => self.fonts_arrived(),
             WM_APP_APPMENU => self.on_app_menus(),
             WM_APP_TRAY => self.on_tray(),
             WM_APP_MEDIA => self.on_media(),

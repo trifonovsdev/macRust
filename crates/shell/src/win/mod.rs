@@ -6,6 +6,7 @@ mod capture;
 mod catalog;
 mod config;
 mod files;
+mod fonts;
 mod genie;
 mod icons;
 mod macicons;
