@@ -491,7 +491,7 @@ impl MenuBar {
             // Top-left of a glyph box whose ink starts at x0, centred vertically.
             let gl = |g: (f32, f32, f32)| ((x0 - g.0 * g.1 * s).round(), (mid - g.0 * s / 2.0).round(), g.0 * s);
             match item {
-                BarItem::Logo => glyphs::logo(pm, x0, (mid - (x1 - x0) / 2.0).round(), x1 - x0, fg),
+                BarItem::Logo => glyphs::logo(pm, x0, (mid - (x1 - x0) / 2.0).round(), x1 - x0, fg, false),
                 BarItem::App => {
                     ctx.text.draw(pm, &self.status.app, x0, base, fs, Weight::Bold, fg, None);
                 }
