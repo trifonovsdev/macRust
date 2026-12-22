@@ -274,6 +274,8 @@ pub struct App {
     /// Source pixels of the dock icons, to reshape them when the theme changes.
     dock_failed: HashMap<String, Instant>,
     last_appbar_place: Option<Instant>,
+    /// When the work area was last set by us, past Explorer.
+    last_forced: Option<Instant>,
     small_icons: Bounded<Option<Rc<Image>>>,
     icon_worker: IconWorker,
     mac_icons: MacIcons,
@@ -610,6 +612,7 @@ impl App {
             dock_icons: HashMap::new(),
             dock_failed: HashMap::new(),
             last_appbar_place: None,
+            last_forced: None,
             small_icons: Bounded::new(SMALL_ICON_BUDGET),
             icon_worker,
             mac_icons,
@@ -756,6 +759,9 @@ impl App {
         for i in (0..self.mon.displays.len()).filter(|&i| !self.mon.full(i)) {
             let bottom = if i == self.mon.dock && self.dock_reserves() { self.dock.reserved_height() } else { 0 };
             let (wa, forced) = workarea::ensure(&self.mon.displays[i].m, self.bar_at(i).height_px(), bottom);
+            if forced {
+                self.last_forced = Some(Instant::now());
+            }
             let moved = workarea::fit_maximized(wa, &mut self.refits, &self.scale.playing());
             if forced || moved > 0 {
                 log(format!("work area of monitor {i} ({why}): set by macRust {forced}, maximized windows refitted {moved}"));
@@ -1312,7 +1318,11 @@ impl App {
 
     /// The Dock keeps the place of a window that is flying in or out empty.
     fn dock_away(&mut self) {
-        let keys = self.scale.playing().into_iter().map(|h| minimized::tile_key(hwnd_from_isize(h))).collect();
+        let keys: Vec<String> = self.scale.playing().into_iter().map(|h| minimized::tile_key(hwnd_from_isize(h))).collect();
+        if !keys.is_empty() {
+            // What is behind the Dock is about to change.
+            self.backdrop_pace(true);
+        }
         if self.dock.set_away(keys) {
             self.dock_s.dirty = true;
         }
@@ -2847,8 +2857,13 @@ impl App {
                 const ABN_POSCHANGED: usize = 1;
                 const ABN_FULLSCREENAPP: usize = 2;
                 match wp.0 {
-                    // Our own SETPOS notifies the other bar; ignore the echo.
-                    ABN_POSCHANGED if self.last_appbar_place.is_none_or(|t| t.elapsed().as_millis() > 500) => {
+                    // Our own SETPOS notifies the other bar, and so does a
+                    // work area we had to set: placing the bars again on that
+                    // echo undoes it, twice a second for good.
+                    ABN_POSCHANGED
+                        if self.last_appbar_place.is_none_or(|t| t.elapsed().as_millis() > 500)
+                            && self.last_forced.is_none_or(|t| t.elapsed().as_millis() > 1500) =>
+                    {
                         self.place_appbars()
                     }
                     // Explorer's open/close bit is a notification, not

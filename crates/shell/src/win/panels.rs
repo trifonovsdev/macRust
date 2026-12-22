@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use macrust_ui::control::{ControlCenter, ControlEvent, ControlState, NowPlayingView};
 use macrust_ui::gfx::Image;
@@ -241,10 +241,14 @@ impl App {
     /// New screen content under a visible glass surface redraws its glass.
     pub(super) fn backdrop_tick(&mut self) {
         let t = Instant::now();
-        // An effect is playing: the copies would cost it frames.
-        if t < self.x.backdrop_next || !self.scale.playing().is_empty() {
+        if t < self.x.backdrop_next {
             return;
         }
+        // While a window flies only the Dock's glass is kept up, and less
+        // often: each copy costs the flight some time, but a Dock that stays
+        // white until a white window has landed flashes at the end.
+        const FLYING: Duration = Duration::from_millis(45);
+        let flying = !self.scale.playing().is_empty();
         let glass = [&self.dock_s, &self.menu_s, &self.x.cc_s, &self.x.nc_s, &self.x.wifi_s, &self.x.banner_s];
         if !glass.iter().any(|s| s.shown) {
             self.backdrop_pace(false);
@@ -269,6 +273,11 @@ impl App {
         if let Some(pm) = fresh(cap, &self.dock_s) {
             self.dock.set_backdrop(&pm);
             self.dock_s.dirty = true;
+        }
+        if flying {
+            self.render();
+            self.x.backdrop_next = Instant::now() + (t.elapsed() * 3).max(FLYING);
+            return;
         }
         if let Some(m) = &mut self.menu
             && !m.closing()
@@ -317,7 +326,7 @@ impl App {
     }
 
     /// Slows the backdrop timer on a still screen and speeds it up again.
-    fn backdrop_pace(&mut self, changed: bool) {
+    pub(super) fn backdrop_pace(&mut self, changed: bool) {
         self.x.backdrop_quiet = if changed { 0 } else { self.x.backdrop_quiet.saturating_add(1) };
         let ms = backdrop_logic::interval(self.x.backdrop_quiet);
         if ms != self.x.backdrop_ms && unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_BACKDROP, ms, None) } != 0 {

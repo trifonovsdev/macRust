@@ -139,12 +139,17 @@ foreach ($app in $apps) {
   $win = [Place]::Main([uint32[]]@((Get-Process $app.name -ErrorAction SilentlyContinue).Id))
   Say "== $($app.name): $([Place]::State($win))"
   if ($win -eq [IntPtr]::Zero) { $bad++; Shot "$($app.name)-missing"; continue }
+  # Where Drops was before a minimize behind our back is only a guess, and a
+  # half of the screen it has given up itself is not taken back.
+  $drops = $app.name -eq 'Drops'
   foreach ($state in 'maximized', 'plain', 'snapped') {
+    if ($drops -and $state -eq 'snapped') { continue }
     [Place]::Put($win, $state)
     if ($state -eq 'snapped') { Snap }
     Start-Sleep 1
     Shot "$($app.name)-$state" 0
     foreach ($route in 'tile', 'icon', 'system', 'late', 'twice', 'turn', 'switcher') {
+      if ($drops -and $state -eq 'plain' -and $route -in 'system', 'late') { continue }
       if ($route -eq 'late') {
         # In front in one place, then put into another just before it goes.
         [Place]::Put($win, 'plain'); Start-Sleep 2
@@ -174,7 +179,7 @@ foreach ($app in $apps) {
       "#### $($app.name) $state $route $(if (-not $ok) { 'BAD' })`n" + ([Place]::End() -join "`n") | Add-Content $all
       if (-not $ok) { Shot "$($app.name)-$state-$route-bad" 0; [Place]::Put($win, $state); if ($state -eq 'snapped') { Snap } }
     }
-    if ($state -eq 'maximized' -or $app.name -eq 'Drops') {
+    if ($state -eq 'maximized' -or $drops) {
       Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
       Film "$($app.name)-$state-in" { Tap } 900
       Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
