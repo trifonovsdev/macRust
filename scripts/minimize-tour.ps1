@@ -164,13 +164,17 @@ Note "after Quit: running $(-not $shell.HasExited), animation $([Film]::Native()
 if (-not $shell.HasExited) { $shell | Stop-Process -Force; Start-Sleep 4 }
 
 # Minimized before macRust started: there is no picture of it.
+# More than once: whether the program has drawn itself in time is a race.
 $note.Refresh(); $pad = $note.MainWindowHandle
-Front; [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 1
-[void][Film]::ShowWindow($pad, 6); Start-Sleep 1
-$shell = Start-Process $Exe -PassThru; Start-Sleep 8; Shot 'old-in-dock'
-Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
-Film 'old-out' { Tap }
-Note "back: $([Film]::State($pad))"
+foreach ($name in 'old-out', 'old-again', 'old-third') {
+  if ($name -ne 'old-out') { $shell | Stop-Process -Force; Start-Sleep 3 }
+  Front; [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 1
+  [void][Film]::ShowWindow($pad, 6); Start-Sleep 1
+  $shell = Start-Process $Exe -PassThru; Start-Sleep 8; Shot "$name-in-dock"
+  Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
+  Film $name { Tap }
+  Note "back: $([Film]::State($pad))"
+}
 # Killed while the window is behind its cloak.
 Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1; Tap; Start-Sleep 2
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1; Tap; Start-Sleep -Milliseconds 150

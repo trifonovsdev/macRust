@@ -130,6 +130,8 @@ const UNCOVER_MAX_S: f32 = 0.5;
 const RETURN_MAX_S: f32 = 0.6;
 /// A window without a picture must have drawn itself by then.
 const PICTURE_MAX_S: f32 = 0.35;
+/// From the first drawn picture to the one that is used.
+const CONTENT_AFTER: Duration = Duration::from_millis(16);
 /// Asked again this soon while what it has drawn is still blank.
 const PICTURE_AGAIN: Duration = Duration::from_millis(12);
 /// Genie restore: the picture, taken before the minimize, dissolves into the
@@ -872,7 +874,13 @@ impl Printer {
             .name("prints".into())
             .spawn(move || {
                 while let Ok((h, r)) = asked.recv() {
-                    let px = capture::print_window(hwnd_from_isize(h), r).filter(|px| !blank(px));
+                    let print = || capture::print_window(hwnd_from_isize(h), r).filter(|px| !undrawn(px));
+                    // Many programs clear the window first and fill it in the
+                    // next moment: the second picture has the content.
+                    let px = print().and_then(|_| {
+                        std::thread::sleep(CONTENT_AFTER);
+                        print()
+                    });
                     if send.send((h, r, px)).is_err() {
                         return;
                     }
@@ -886,11 +894,13 @@ impl Printer {
     }
 }
 
-/// All of one colour: the program has not drawn its window yet.
-fn blank(px: &[u8]) -> bool {
-    let mut p = px.chunks_exact(4).step_by(251);
-    let first = p.next();
-    p.all(|c| Some(c) == first)
+/// The program has not drawn its window yet: it is all of one colour, or
+/// Windows has put a frame around a black inside.
+fn undrawn(px: &[u8]) -> bool {
+    let sample = || px.chunks_exact(4).step_by(251);
+    let first = sample().next();
+    let black = sample().filter(|c| c[..3] == [0; 3]).count();
+    sample().all(|c| Some(c) == first) || black * 2 > sample().count()
 }
 
 // ---------------------------------------------------------------------------
@@ -2132,5 +2142,19 @@ impl Scale {
     pub fn on_message(&self) {
         let requests = std::mem::take(&mut lock(&self.shared).bring_forward);
         for (target, from) in requests { target.restore(Some(from)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undrawn;
+
+    #[test]
+    fn a_frame_around_a_black_inside_is_not_a_picture_yet() {
+        let px = |light: usize| [[250u8, 250, 250, 255].repeat(light), [0u8, 0, 0, 255].repeat(100_000 - light)].concat();
+        assert!(undrawn(&px(0)) && undrawn(&px(5_000)) && undrawn(&px(100_000)));
+        // A dark program is not black.
+        let dark = [[250u8, 250, 250, 255].repeat(5_000), [12u8, 12, 12, 255].repeat(95_000)].concat();
+        assert!(!undrawn(&dark) && !undrawn(&px(70_000)));
     }
 }
