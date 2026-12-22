@@ -51,6 +51,7 @@ public static class Mon {
 }
 '@
 
+$Out = (Resolve-Path $Out).Path # The driver's tools below run in their own folder.
 function Note([string]$text) { $text | Tee-Object -Append (Join-Path $Out 'monitors.txt') | Out-Host }
 # Pushes the pointer down past the edge it is at, as a hand would.
 function Push([int]$x, [int]$y) {
