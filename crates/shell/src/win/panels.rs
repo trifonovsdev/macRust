@@ -615,6 +615,7 @@ impl App {
             return;
         }
         self.close_menu(false);
+        self.x.media.send(Command::ControlOpen(true));
         self.x.media.send(Command::Refresh);
         let st = self.control_state();
         let mut cc = ControlCenter::new(st, self.screen.scale);
@@ -1021,6 +1022,9 @@ impl App {
         let was_open = self.x.cc.is_some() || self.x.nc.is_some() || self.x.wifi.is_some();
         if self.x.wifi.is_some() {
             self.x.wifi_list.send(WifiCmd::Active(false));
+        }
+        if self.x.cc.is_some() {
+            self.x.media.send(Command::ControlOpen(false));
         }
         if was_open {
             trace(format!("panels close (animated {animated})"));

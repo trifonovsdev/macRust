@@ -14,6 +14,7 @@ mod media;
 mod minbutton;
 mod net;
 mod notifications;
+mod panel_brightness;
 mod scale;
 mod settings_win;
 mod surface;
