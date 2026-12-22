@@ -99,6 +99,38 @@ pub fn borders(h: HWND) -> (i32, i32, i32, i32) {
     }
 }
 
+/// Whether screen `x, y` is on the minimize button Windows draws in the title
+/// bar of `h`; None when the app draws its own. WM_NCHITTEST does not tell:
+/// asked from outside, DefWindowProc answers for the narrower buttons of the
+/// classic frame (measured: HTCAPTION over the drawn button).
+pub fn on_minimize_button(h: HWND, x: i32, y: i32) -> Option<bool> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::{Dwm::DWMWA_CAPTION_BUTTON_BOUNDS, Gdi::ClientToScreen};
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_EX_LAYOUTRTL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU};
+    let (style, ex) = unsafe { (GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32) };
+    let has = |s: u32| style & s == s;
+    if !has(WS_CAPTION.0 | WS_SYSMENU.0) || ex & WS_EX_LAYOUTRTL.0 != 0 {
+        return None;
+    }
+    let (mut wr, mut b, mut client) = (RECT::default(), RECT::default(), POINT::default());
+    unsafe {
+        GetWindowRect(h, &mut wr).ok()?;
+        DwmGetWindowAttribute(h, DWMWA_CAPTION_BUTTON_BOUNDS, &mut b as *mut RECT as *mut _, size_of::<RECT>() as u32).ok()?;
+        if !ClientToScreen(h, &mut client).as_bool() {
+            return None;
+        }
+    }
+    // An app that draws its own title bar has its client area up there.
+    if b.right - b.left < 3 || b.bottom <= b.top || client.y - wr.top < b.bottom - 2 {
+        return None;
+    }
+    // Both boxes are drawn when the window has either; without them only Close.
+    let drawn = has(WS_MINIMIZEBOX.0) || has(WS_MAXIMIZEBOX.0);
+    let left = wr.left + b.left;
+    let on = x >= left && x < left + (b.right - b.left) / 3 && y >= wr.top && y < wr.top + b.bottom;
+    Some(drawn && has(WS_MINIMIZEBOX.0) && on)
+}
+
 /// Places the visible frame of `h` exactly on `r`.
 fn place(h: HWND, r: RECT) {
     unsafe {
