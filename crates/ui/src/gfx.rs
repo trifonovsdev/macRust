@@ -564,6 +564,37 @@ pub fn shrink(src: &Pixmap, max: u32) -> Pixmap {
     out
 }
 
+/// A program without a large icon: Windows puts its small one, unscaled, in
+/// the middle of an empty canvas with a faint frame at the edge. The small
+/// icon alone then, as a square of RGBA pixels.
+pub fn unframe(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, Vec<u8>)> {
+    let side = w as usize;
+    if w != h || side < 96 || rgba.len() != side * side * 4 {
+        return None;
+    }
+    let edge = side / 12;
+    let (mut l, mut t, mut r, mut b) = (side, side, 0, 0);
+    for y in edge..side - edge {
+        for x in edge..side - edge {
+            if rgba[(y * side + x) * 4 + 3] > 8 {
+                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+            }
+        }
+    }
+    let size = r.saturating_sub(l).max(b.saturating_sub(t));
+    // 64 of 256 px is the largest that Windows leaves unscaled.
+    if size < 8 || size * 10 > side * 3 {
+        return None;
+    }
+    let (cx, cy) = (l + r, t + b);
+    if cx.abs_diff(side) > side / 5 || cy.abs_diff(side) > side / 5 {
+        return None;
+    }
+    let (x0, y0) = ((cx - size) / 2, (cy - size) / 2);
+    let out = (y0..y0 + size).flat_map(|y| &rgba[(y * side + x0) * 4..(y * side + x0 + size) * 4]).copied().collect();
+    Some((size as u32, out))
+}
+
 pub struct MacIcon {
     pub pixmap: Pixmap,
     /// Cut from a full-bleed tile (draw with the dock's tile shadow); otherwise
@@ -661,6 +692,31 @@ fn drop_shadow(art: &Pixmap, dy: f32, sigma: f32, opacity: f32) -> Pixmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_icon_leaves_its_empty_canvas() {
+        let canvas = |side: usize, from: usize, to: usize, frame: bool| {
+            let mut px = vec![0u8; side * side * 4];
+            for y in 0..side {
+                for x in 0..side {
+                    let ring = frame && (x == 1 || y == 1 || x == side - 2 || y == side - 2);
+                    if ring || ((from..to).contains(&x) && (from..to).contains(&y)) {
+                        px[(y * side + x) * 4..][..4].copy_from_slice(&[x as u8, y as u8, 7, 255]);
+                    }
+                }
+            }
+            px
+        };
+        for frame in [false, true] {
+            let (side, px) = unframe(256, 256, &canvas(256, 104, 152, frame)).expect("48 px in 256");
+            assert_eq!((side, px.len()), (48, 48 * 48 * 4));
+            assert_eq!(px[..4], [104, 104, 7, 255]);
+        }
+        // A real large icon, an empty one and a small canvas stay as they are.
+        assert!(unframe(256, 256, &canvas(256, 40, 216, true)).is_none());
+        assert!(unframe(256, 256, &canvas(256, 0, 0, true)).is_none());
+        assert!(unframe(48, 48, &canvas(48, 20, 28, false)).is_none());
+    }
 
     fn red_disc() -> Pixmap {
         let mut src = Pixmap::new(256, 256).unwrap();

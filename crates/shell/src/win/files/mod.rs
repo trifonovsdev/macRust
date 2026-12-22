@@ -769,6 +769,7 @@ pub fn owns_window(target: HWND) -> bool {
 
 /// A direct Dock action for one of our own windows, not a command to an
 /// arbitrary HWND. The Finder checks the target in its local window map again.
+#[cfg(test)]
 pub fn dock_move(target: HWND, dir: Dir, anchor: Option<Anchor>, below: Option<HWND>) -> bool {
     let Some(host) = owned_host(target) else { return false };
     let verb = if dir == Dir::Minimize { "min" } else { "show" };

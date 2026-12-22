@@ -36,13 +36,22 @@
 //! at the start of DWM's cycle, racing the composition for the update, and
 //! its documented return values disagree with Microsoft's own sample.
 //!
-//! Covering: the first frame lies exactly over the shown window before the
-//! window is asked to minimize, and the last one stays until the restored
-//! window is seen under it, so neither hand-over shows. A minimize Windows
-//! makes itself (Win+Down, the program's own button) is only seen after the
-//! window has gone; it plays from the last desktop frame before that. While
-//! a target is already being restored elsewhere the run is dropped instead of
-//! playing over a visible window.
+//! The Genie is paced by its swap chain instead (`warp.rs`): one frame for
+//! each signal of its frame latency object, so the thread is not woken by a
+//! composition it then has to race.
+//!
+//! Covering: a window that is restored comes back at once, but under a cloak
+//! (`cloak.rs`): the program draws it afresh while its picture flies, and it
+//! is on screen, finished, under the last frame. So nothing blinks, and a
+//! window of which there is no picture (minimized before macRust started, or
+//! moved since) is drawn by PrintWindow under the cloak and flies as well.
+//! A window that minimizes is cloaked behind the first frame, which lies
+//! exactly over it. Where Explorer offers no cloak, the window is restored
+//! under the last frame, which stays until it is seen there. A minimize
+//! Windows makes itself (Win+Down, the program's own button) is only seen
+//! after the window has gone; it plays from the last desktop frame before
+//! that. While a target is already being restored elsewhere the run is
+//! dropped instead of playing over a visible window.
 //!
 //! DWM keeps the last picture of a minimized window for its thumbnail, as it
 //! does for taskbar previews (Microsoft Q&A 106803, moderator answer); that
@@ -67,7 +76,9 @@ use std::time::{Duration, Instant};
 use macrust_ui::WinRect;
 use macrust_ui::genie;
 use macrust_ui::scale::{self, Crop, Dir, Pacing, Path, Rect};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TIMING_INFO, DWM_TNP_OPACITY,
     DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
@@ -81,7 +92,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread, INFINITE, SetEvent,
+    AvSetMmThreadCharacteristicsW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread, INFINITE, SetEvent,
     SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -95,6 +106,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use super::capture;
+use super::cloak::Cloaks;
 use super::native_anim;
 use super::util::{hwnd_from_isize, hwnd_to_isize, log, trace};
 use super::warp::{Picture, Shot, Warp};
@@ -109,9 +122,16 @@ const REMEMBERED_FRAMES: usize = 64;
 /// A thumbnail shown over a window waits this long for the window to minimize.
 const WAIT_S: f32 = 0.4;
 /// Restore: frames the window must be seen shown before its thumbnail goes.
-const UNCOVER_FRAMES: u32 = 2;
+const UNCOVER_FRAMES: u32 = 3;
 /// Restore: the last frame stays at most this long over a window not shown.
 const UNCOVER_MAX_S: f32 = 0.5;
+/// Cloaked restore: a window still minimized this long after it was asked to
+/// come back will not (the foreground went elsewhere meanwhile).
+const RETURN_MAX_S: f32 = 0.6;
+/// A window without a picture must have drawn itself by then.
+const PICTURE_MAX_S: f32 = 0.35;
+/// Asked again this soon while what it has drawn is still blank.
+const PICTURE_AGAIN: Duration = Duration::from_millis(12);
 /// Genie restore: the picture, taken before the minimize, dissolves into the
 /// window, whose content may have changed since.
 const DISSOLVE_S: f32 = 0.09;
@@ -455,6 +475,11 @@ impl Target {
         }
     }
 
+    /// Shown and not minimized.
+    fn back(self) -> bool {
+        self.current().is_some_and(|h| !winops::is_minimized(h))
+    }
+
     fn restore(self, activate_from: Option<isize>) {
         if let Some(h) = self.current().filter(|&h| winops::is_minimized(h)) {
             let activate = match activate_from {
@@ -462,11 +487,9 @@ impl Target {
                 Some(_) => return, // A newer foreground gesture wins.
                 None => false,
             };
-            // SW_SHOWNOACTIVATE can show a normal window; it is not a
-            // documented non-activating maximized restore. The UI routes
-            // such secondary group members down its ordinary native path.
-            if self.maximized && !activate { return; }
-            let cmd = if self.maximized { SW_MAXIMIZE } else if activate { SW_RESTORE } else { SW_SHOWNOACTIVATE };
+            // SW_SHOWNOACTIVATE brings a maximized window back maximized too
+            // (tried with Notepad and Edge).
+            let cmd = if !activate { SW_SHOWNOACTIVATE } else if self.maximized { SW_MAXIMIZE } else { SW_RESTORE };
             unsafe { let _ = ShowWindowAsync(h, cmd); }
             if activate {
                 // ShowWindowAsync on another process' window does not give it
@@ -539,10 +562,13 @@ impl DockFrame {
 }
 
 /// What the Genie needs: the way into the Dock, and the window's premultiplied
-/// BGRA pixels; none for a restore, which has the picture of its minimize.
+/// BGRA pixels; none for a restore, which has the picture of its minimize or
+/// takes one under the cloak.
 pub struct Pour {
     pub path: genie::Path,
     pub pixels: Option<Vec<u8>>,
+    /// The radius to cut the corners of a picture taken here with, px.
+    pub corners: Option<f32>,
 }
 
 /// Where a staged window goes, once its tile is in the Dock.
@@ -643,6 +669,12 @@ struct Run {
     seen: u32,
     /// Genie restore: since when the picture dissolves.
     uncovering: Option<Instant>,
+    /// The window itself is off the screen, behind a cloak.
+    cloaked: bool,
+    /// Cloaked restore: the window has been seen back in its place.
+    back: bool,
+    /// Cloaked restore: when the window was asked to come back.
+    asked: Option<Instant>,
     /// The UI thread's command reached this thread after this long.
     latency_ms: f32,
     /// Performance-counter time of the last step, for the worst gap.
@@ -805,13 +837,65 @@ fn rect_text(r: RECT) -> String {
     format!("{},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top)
 }
 
+/// A window that comes back under its cloak and has no picture yet.
+struct Waking {
+    it: Item,
+    since: Instant,
+    latency: f32,
+    screen: (i32, i32),
+    at: Place,
+    asked: Instant,
+    /// A picture was asked for, and none has come yet.
+    waiting: bool,
+    next: Instant,
+}
+
+/// A window's frame and what is in it.
+type Print = (isize, WinRect, Option<Vec<u8>>);
+
+/// Has windows draw themselves, on a thread of its own: one that hangs must
+/// not stop the frames of the others.
+struct Printer {
+    ask: Sender<(isize, WinRect)>,
+    got: Receiver<Print>,
+}
+
+impl Printer {
+    fn new(wake: Arc<Handle>) -> Option<Printer> {
+        let (ask, asked) = mpsc::channel::<(isize, WinRect)>();
+        let (send, got) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("prints".into())
+            .spawn(move || {
+                while let Ok((h, r)) = asked.recv() {
+                    let px = capture::print_window(hwnd_from_isize(h), r).filter(|px| !blank(px));
+                    if send.send((h, r, px)).is_err() {
+                        return;
+                    }
+                    unsafe {
+                        let _ = SetEvent(wake.0);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Printer { ask, got })
+    }
+}
+
+/// All of one colour: the program has not drawn its window yet.
+fn blank(px: &[u8]) -> bool {
+    let mut p = px.chunks_exact(4).step_by(251);
+    let first = p.next();
+    p.all(|c| Some(c) == first)
+}
+
 // ---------------------------------------------------------------------------
 // Commands from the UI thread
 
 enum Cmd {
     Prepare { genie: bool },
     Arm { it: Item, reply: SyncSender<bool> },
-    Fire { h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, reply: SyncSender<bool> },
+    Fire { h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, ours: bool, reply: SyncSender<bool> },
     Disarm,
     Minimize { items: Vec<Item>, already: bool, via: &'static str, since: Instant },
     Restore { it: Item, activate_from: Option<isize>, since: Instant },
@@ -877,6 +961,9 @@ struct Host {
     /// device of `warp` and go with it.
     pictures: Vec<(isize, Rc<Picture>)>,
     runs: Vec<Run>,
+    cloaks: Cloaks,
+    waking: Vec<Waking>,
+    printer: Option<Printer>,
     /// A thumbnail registered on a title-bar button press, hidden until `fire`.
     armed: Option<Run>,
     /// Windows whose queued minimize or restore was taken, for `publish`.
@@ -896,7 +983,7 @@ impl Host {
                 s.pending.swap_remove(i);
             }
         }
-        s.runs = self.runs.iter().map(|r| hwnd_to_isize(r.hwnd)).collect();
+        s.runs = self.runs.iter().map(|r| hwnd_to_isize(r.hwnd)).chain(self.waking.iter().map(|w| w.it.record.target.raw)).collect();
         s.armed = self.armed.as_ref().map(|r| hwnd_to_isize(r.hwnd));
         s.overlay = self.overlay.is_some();
         s.warp = self.warp.is_some();
@@ -1005,7 +1092,7 @@ impl Host {
                 self.keep(raw, p.clone());
                 p
             }
-            None => self.pictures.iter().find(|p| p.0 == raw).map(|p| p.1.clone()).ok_or("no picture kept")?,
+            None => self.kept(raw).ok_or("no picture kept")?,
         };
         if (picture.w, picture.h) != (w, h) {
             return Err(format!("picture {}x{} for a {w}x{h} frame", picture.w, picture.h));
@@ -1019,6 +1106,12 @@ impl Host {
             .map_or(0.0, |f| genie::resume(&pour.path, dir, f.frame.top));
         let frame = genie::frame(&pour.path, dir, from);
         Ok(Flow { path: pour.path, picture, frame, from, shadow: if dir == Dir::Restore { 1.0 } else { 0.0 }, opacity: 1.0 })
+    }
+
+    /// The picture of a window in the Dock or on its way.
+    fn kept(&self, raw: isize) -> Option<Rc<Picture>> {
+        let flying = self.runs.iter().filter(|r| hwnd_to_isize(r.hwnd) == raw).find_map(|r| r.flow.as_ref());
+        flying.map(|f| f.picture.clone()).or_else(|| self.pictures.iter().find(|p| p.0 == raw).map(|p| p.1.clone()))
     }
 
     fn keep(&mut self, raw: isize, picture: Rc<Picture>) {
@@ -1065,8 +1158,8 @@ impl Host {
                 self.publish();
                 let _ = reply.send(ok);
             }
-            Cmd::Fire { h, aim, via, since, reply } => {
-                let ok = self.fire(h, aim, via, since, latency);
+            Cmd::Fire { h, aim, via, since, ours, reply } => {
+                let ok = self.fire(h, aim, via, since, ours, latency);
                 self.publish();
                 let _ = reply.send(ok);
             }
@@ -1091,7 +1184,7 @@ impl Host {
             }
             Cmd::RestoredElsewhere(h) => {
                 let before = self.runs.len();
-                self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none()));
+                self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none() && !r.cloaked));
                 if self.runs.len() != before {
                     trace("scale: window restored elsewhere during its minimize, effect dropped");
                 }
@@ -1141,6 +1234,9 @@ impl Host {
             last_frame: None,
             seen: 0,
             uncovering: None,
+            cloaked: false,
+            back: false,
+            asked: None,
             latency_ms,
             last_step: 0,
             worst_gap: 0,
@@ -1251,8 +1347,12 @@ impl Host {
                 plain.push(target);
                 continue;
             }
+            // Before the run it replaces goes: that one has the picture, and
+            // the place in the air from which this one turns back.
+            let run = self.start(it, Dir::Minimize, via, true, latency, screen, at);
             self.runs.retain(|r| r.hwnd != h);
-            match self.start(it, Dir::Minimize, via, true, latency, screen, at) {
+            self.waking.retain(|w| w.it.hwnd != h);
+            match run {
                 Ok(r) => started.push(r),
                 Err(e) => {
                     trace(format!("scale minimize via {via}: {e}, minimized without the effect"));
@@ -1268,10 +1368,13 @@ impl Host {
         for mut r in started {
                 if r.target.current().is_none() { continue; }
                 Self::first_frame_trace(&r, "minimize", since);
-                if already {
+                if !already {
+                    r.cloaked = self.cloaks.hide(r.hwnd);
+                    r.target.minimize();
+                }
+                if already || r.cloaked {
                     self.begin_now(&mut r);
                 } else {
-                    r.target.minimize();
                     r.waiting = Some(Instant::now());
                 }
                 self.runs.push(r);
@@ -1287,25 +1390,105 @@ impl Host {
         if self.room() == 0 {
             return false;
         }
-        let h = it.hwnd;
+        let (h, target) = (it.hwnd, it.record.target);
+        let cloaked = self.cloaks.hide(h);
+        if let (true, Some(pour)) = (cloaked, &it.pour) {
+            let size = (pour.path.win.w as i32, pour.path.win.h as i32);
+            let ready = it.record.valid(h) && self.kept(target.raw).is_some_and(|p| (p.w, p.h) == size);
+            if !ready && self.printer.is_some() && self.ensure_warp(screen, at) {
+                self.runs.retain(|r| r.hwnd != h);
+                self.request_restore(target, activate_from);
+                let now = Instant::now();
+                self.waking.push(Waking { it, since, latency, screen, at, asked: now, waiting: false, next: now });
+                return true;
+            }
+        }
         let started = self.start(it, Dir::Restore, "dock", true, latency, screen, at);
         self.runs.retain(|r| r.hwnd != h);
         let mut run = match started {
             Ok(r) => r,
             Err(e) => {
                 trace(format!("scale restore: {e}, restored without the effect"));
+                self.cloaks.show(h);
                 return false;
             }
         };
         run.activate_from = activate_from;
+        if cloaked {
+            // Now, so that it is drawn by the time the picture is over it.
+            run.cloaked = true;
+            run.asked = Some(Instant::now());
+            self.request_restore(target, activate_from);
+        }
         if !self.show_stage(&[&run]) {
             trace("scale: compositor could not start the cover, using normal restore");
-            return false;
+            self.cloaks.show(h);
+            return cloaked;
         }
         Self::first_frame_trace(&run, "restore", since);
         self.begin_now(&mut run);
         self.runs.push(run);
         true
+    }
+
+    /// Windows that come back under a cloak without a picture: takes one as
+    /// soon as they have drawn themselves and sends them on their way.
+    fn wake_up(&mut self) {
+        let Some(printer) = &self.printer else { return };
+        let prints: Vec<Print> = printer.got.try_iter().collect();
+        for (raw, frame, px) in prints {
+            let Some(i) = self.waking.iter().position(|w| w.it.record.target.raw == raw) else { continue };
+            self.waking[i].waiting = false;
+            let Some(px) = px else { continue };
+            let mut w = self.waking.remove(i);
+            let took = ms(w.asked);
+            if let Err(e) = self.take_off(&mut w, frame, px) {
+                trace(format!("genie restore: {e}, the window is shown as it is"));
+            } else {
+                trace(format!("genie restore: no picture was kept, one taken under the cloak in {took:.0} ms"));
+            }
+        }
+        let now = Instant::now();
+        let mut late = Vec::new();
+        for (i, w) in self.waking.iter_mut().enumerate() {
+            if w.it.record.target.current().is_none() || now.duration_since(w.asked).as_secs_f32() > PICTURE_MAX_S {
+                late.push(i);
+                continue;
+            }
+            if w.waiting || now < w.next || !w.it.record.target.back() {
+                continue;
+            }
+            let Some(frame) = winops::frame_rect(w.it.hwnd).filter(|f| f.w > 0 && f.h > 0) else { continue };
+            w.waiting = self.printer.as_ref().is_some_and(|p| p.ask.send((w.it.record.target.raw, frame)).is_ok());
+            w.next = now + PICTURE_AGAIN;
+        }
+        for i in late.into_iter().rev() {
+            self.waking.remove(i);
+            trace("genie restore: the window did not draw itself in time, shown as it is");
+        }
+    }
+
+    fn take_off(&mut self, w: &mut Waking, frame: WinRect, mut px: Vec<u8>) -> Result<(), String> {
+        // Where it is now, not where it was expected.
+        let record = DockFrame::shown(w.it.hwnd).ok_or("window gone")?;
+        let mut pour = w.it.pour.take().ok_or("no path")?;
+        if let Some(r) = pour.corners.filter(|_| !record.maximized()) {
+            genie::round_corners(&mut px, frame.w as usize, frame.h as usize, r);
+        }
+        pour.path.win = genie::Rect { x: frame.x as f32, y: frame.y as f32, w: frame.w as f32, h: frame.h as f32 };
+        pour.pixels = Some(px);
+        let it = Item { hwnd: w.it.hwnd, record, path: None, pour: Some(pour) };
+        let mut run = self.start(it, Dir::Restore, "dock", true, w.latency, w.screen, w.at)?;
+        run.cloaked = true;
+        run.back = true;
+        run.asked = Some(w.asked);
+        if !self.show_stage(&[&run]) {
+            return Err("no first frame".into());
+        }
+        Self::first_frame_trace(&run, "restore", w.since);
+        self.begin_now(&mut run);
+        self.runs.push(run);
+        Ok(())
     }
 
     fn arm(&mut self, it: Item, screen: (i32, i32), at: Place, latency: f32) -> bool {
@@ -1325,7 +1508,7 @@ impl Host {
         }
     }
 
-    fn fire(&mut self, h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, latency: f32) -> bool {
+    fn fire(&mut self, h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, ours: bool, latency: f32) -> bool {
         let Some(mut run) = self.armed.take_if(|r| r.hwnd == h) else { return false };
         run.via = via;
         run.visible = true;
@@ -1349,7 +1532,11 @@ impl Host {
             return false;
         }
         Self::first_frame_trace(&run, "minimize", since);
-        if winops::is_minimized(h) {
+        if ours {
+            run.cloaked = self.cloaks.hide(h);
+            run.target.minimize();
+        }
+        if run.cloaked || winops::is_minimized(h) {
             self.begin_now(&mut run);
         } else {
             run.waiting = Some(Instant::now());
@@ -1361,7 +1548,19 @@ impl Host {
 
     /// One frame of every running animation, for the vblank it is shown at.
     fn step(&mut self) {
-        let (target, period) = self.clock.target();
+        let (mut target, period) = self.clock.target();
+        if self.paced() {
+            if !self.warp.as_ref().is_some_and(|w| w.credit) {
+                // Woken by a command: the last frame is still on its way.
+                return;
+            }
+            // The swap chain takes one frame each vblank, however early in it.
+            // Further ahead, nothing is shown and the signals mean nothing.
+            let next = self.last_target + period;
+            if next > target && next <= target + period {
+                target = next;
+            }
+        }
         if target <= self.last_target {
             // Woken again (a command) within the frame already placed.
             return;
@@ -1378,25 +1577,42 @@ impl Host {
                 gone.push(i);
                 continue;
             }
-            if r.dir == Dir::Restore && r.shown_at.is_none() && r.activate_from
+            if r.dir == Dir::Restore && !r.cloaked && r.shown_at.is_none() && r.activate_from
                 .is_some_and(|from| hwnd_to_isize(unsafe { GetForegroundWindow() }) != from)
             {
                 trace("scale restore cancelled: foreground changed");
                 gone.push(i);
                 continue;
             }
-            if r.dir == Dir::Restore && r.shown_at.is_none() && !winops::is_minimized(r.hwnd) {
+            if r.dir == Dir::Restore && !r.cloaked && r.shown_at.is_none() && !winops::is_minimized(r.hwnd) {
                 // Alt+Tab or the application restored it in the meantime:
                 // remove the overlay instead of animating an already visible window.
                 gone.push(i);
                 continue;
             }
             if r.failed {
-                if r.dir == Dir::Restore && r.shown_at.is_none() {
+                if r.dir == Dir::Restore && !r.cloaked && r.shown_at.is_none() {
                     activate.push((r.target, r.activate_from));
                 }
                 gone.push(i);
                 continue;
+            }
+            if r.cloaked && r.dir == Dir::Minimize && winops::is_minimized(r.hwnd) {
+                self.cloaks.show(r.hwnd);
+                r.cloaked = false;
+            }
+            if r.cloaked && r.dir == Dir::Restore && !r.back {
+                if r.target.back() {
+                    r.back = true;
+                    // It may not come back quite where it was.
+                    if let Some(f) = winops::frame_rect(r.hwnd).filter(|f| (f.w, f.h) == r.frame_size()) {
+                        r.move_to(f);
+                    }
+                } else if r.asked.is_some_and(|a| a.elapsed().as_secs_f32() > RETURN_MAX_S) {
+                    trace("scale restore: the window did not come back, dropped");
+                    gone.push(i);
+                    continue;
+                }
             }
             r.worst_gap = r.worst_gap.max(now - r.last_step);
             r.last_step = now;
@@ -1485,6 +1701,18 @@ impl Host {
                     gone.push(i);
                     continue;
                 }
+                Dir::Restore if t >= r.duration() && r.cloaked => {
+                    r.count();
+                    r.show_at(ov, r.duration());
+                    if r.back {
+                        self.cloaks.show(r.hwnd);
+                        r.cloaked = false;
+                        r.last_frame = ov.filter(|_| r.thumb.is_some()).map(|o| o.dest(r.path.win));
+                        r.shown_at = Some(Instant::now());
+                        trace(format!("scale restore: last frame at {:.0} ms, window uncovered under it", t * 1000.0));
+                    }
+                    continue;
+                }
                 Dir::Restore if t >= r.duration() => {
                     if Placement::read(r.hwnd) != Some(r.stamp) || !dock_animation_allowed() {
                         // Do the ordinary requested restore, not a thumbnail
@@ -1517,6 +1745,23 @@ impl Host {
         }
     }
 
+    /// The frames of the Genie set the pace.
+    fn paced(&self) -> bool {
+        self.warp.as_ref().is_some_and(Warp::shown) && self.runs.iter().any(|r| r.flow.is_some())
+    }
+
+    /// Waits for the next frame's turn, or until `wake` is set.
+    fn wait(&mut self, wake: &Handle) {
+        /// The surface may stop taking frames (the display went to sleep).
+        const LOST_MS: u32 = 100;
+        let paced = self.paced();
+        let Some(w) = self.warp.as_mut().filter(|w| paced && !w.credit) else {
+            return self.clock.wait_frame(wake);
+        };
+        let r = unsafe { MsgWaitForMultipleObjectsEx(Some(&[wake.0, w.ready]), LOST_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        w.credit = r.0 == WAIT_OBJECT_0.0 + 1 || r == WAIT_TIMEOUT;
+    }
+
     /// Nothing is playing: the surfaces go, and the pictures of windows that
     /// are not in the Dock (restored, closed, or never minimized after all).
     fn finish(&mut self) {
@@ -1533,7 +1778,11 @@ impl Host {
     fn run(mut self, rx: Receiver<Msg>, wake: Arc<Handle>) {
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            // The scheduler keeps a share of the processor for such threads.
+            let mut task = 0;
+            let _ = AvSetMmThreadCharacteristicsW(w!("Games"), &mut task);
         }
+        self.printer = Printer::new(wake.clone());
         let mut msg = MSG::default();
         loop {
             // The overlay's messages (and any sent by other apps) arrive here.
@@ -1557,16 +1806,29 @@ impl Host {
             if !self.runs.is_empty() {
                 self.step();
             }
-            if self.runs.is_empty() {
+            if !self.waking.is_empty() {
+                self.wake_up();
+            }
+            if self.cloaks.any() {
+                let (runs, waking) = (&self.runs, &self.waking);
+                self.cloaks.sweep(|h| {
+                    runs.iter().any(|r| r.cloaked && hwnd_to_isize(r.hwnd) == h) || waking.iter().any(|w| w.it.record.target.raw == h)
+                });
+            }
+            if self.runs.is_empty() && self.waking.is_empty() {
                 self.finish();
             }
             self.publish();
-            if self.runs.is_empty() {
+            if self.runs.is_empty() && !self.waking.is_empty() {
+                unsafe {
+                    let _ = MsgWaitForMultipleObjectsEx(Some(&[wake.0]), 4, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            } else if self.runs.is_empty() {
                 unsafe {
                     let _ = MsgWaitForMultipleObjectsEx(Some(&[wake.0]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
             } else {
-                self.clock.wait_frame(&wake);
+                self.wait(&wake);
             }
         }
     }
@@ -1574,6 +1836,8 @@ impl Host {
     /// Thumbnails go before the overlay they are drawn in, all on this thread.
     fn stop(&mut self) {
         self.armed = None;
+        self.waking.clear();
+        self.cloaks.sweep(|_| false);
         self.runs.clear();
         self.overlay = None;
         self.pictures.clear();
@@ -1632,6 +1896,9 @@ impl Scale {
                     no_warp: false,
                     pictures: Vec::new(),
                     runs: Vec::new(),
+                    cloaks: Cloaks::new(),
+                    waking: Vec::new(),
+                    printer: None,
                     armed: None,
                     taken: Vec::new(),
                     last_target: 0,
@@ -1757,7 +2024,6 @@ impl Scale {
     /// thread restores it plainly itself if the effect cannot play.
     /// `activate` brings it to the front.
     pub fn restore(&mut self, it: Item, activate: bool, screen: (i32, i32), since: Instant) -> bool {
-        if it.record.target.maximized && !activate { return false; }
         let h = hwnd_to_isize(it.hwnd);
         lock(&self.shared).pending.push(h);
         let activate_from = activate.then(|| hwnd_to_isize(unsafe { GetForegroundWindow() }));
@@ -1785,6 +2051,13 @@ impl Scale {
         }
     }
 
+    /// Like `arm`, for a press that may still become something else: nobody
+    /// waits for it.
+    pub fn stage(&mut self, it: Item, screen: (i32, i32)) {
+        let (reply, _) = mpsc::sync_channel(1);
+        self.send(Cmd::Arm { it, reply }, screen);
+    }
+
     pub fn armed(&self) -> Option<HWND> {
         self.alive()?;
         lock(&self.shared).armed.map(hwnd_from_isize)
@@ -1797,11 +2070,11 @@ impl Scale {
     }
 
     /// Shows the armed thumbnail over `h` and returns once DWM has composed
-    /// it; the window minimizes under it. `since`: when the release or the
-    /// event was handled.
-    pub fn fire(&mut self, h: HWND, aim: Option<Aim>, via: &'static str, since: Instant) -> bool {
+    /// it; the window minimizes under it: by itself, or by us (`ours`).
+    /// `since`: when the release or the event was handled.
+    pub fn fire(&mut self, h: HWND, aim: Option<Aim>, via: &'static str, since: Instant, ours: bool) -> bool {
         let (reply, answer) = mpsc::sync_channel(1);
-        if !self.send(Cmd::Fire { h, aim, via, since, reply }, (0, 0)) {
+        if !self.send(Cmd::Fire { h, aim, via, since, ours, reply }, (0, 0)) {
             return false;
         }
         match answer.recv_timeout(FIRE_WAIT) {

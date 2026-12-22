@@ -112,16 +112,41 @@ fn put_back(line: &str, x: i32, y: i32) {
     let _ = set(&RECT { left: l, top: t, right: r, bottom: b });
 }
 
-struct Fit {
+/// Windows moved into the work area: from which frame, how often. A program
+/// may keep a frame of its own, and moving it again every few seconds makes it
+/// draw itself anew each time, for good.
+#[derive(Default)]
+pub struct Refits(std::collections::HashMap<isize, (RECT, RECT, u32)>);
+
+impl Refits {
+    const TRIES: u32 = 2;
+
+    /// Whether to move the window `h` with frame `at` into `wa` (once more).
+    fn worth(&mut self, h: isize, wa: RECT, at: RECT) -> bool {
+        let e = self.0.entry(h).or_insert((wa, at, 0));
+        if (e.0, e.1) != (wa, at) {
+            *e = (wa, at, 0);
+        }
+        e.2 += 1;
+        if e.2 == Self::TRIES + 1 {
+            log(format!("work area: a maximized {} window keeps a frame of its own, left as it is", super::tracker::class_name(super::util::hwnd_from_isize(h))));
+        }
+        e.2 <= Self::TRIES
+    }
+}
+
+struct Fit<'a> {
     wa: RECT,
     own_pid: u32,
     moved: u32,
+    tried: &'a mut Refits,
 }
 
 /// Moves every maximized window on the monitor of `wa` so its visible frame
 /// fills `wa`, keeping it maximized. Windows already in place are untouched.
-pub fn fit_maximized(wa: RECT) -> u32 {
-    let mut fit = Fit { wa, own_pid: std::process::id(), moved: 0 };
+pub fn fit_maximized(wa: RECT, tried: &mut Refits) -> u32 {
+    tried.0.retain(|&h, _| unsafe { IsZoomed(super::util::hwnd_from_isize(h)) }.as_bool());
+    let mut fit = Fit { wa, own_pid: std::process::id(), moved: 0, tried };
     unsafe {
         let _ = EnumWindows(Some(fit_one), LPARAM(&mut fit as *mut Fit as isize));
     }
@@ -156,7 +181,7 @@ unsafe extern "system" fn fit_one(h: HWND, lp: LPARAM) -> BOOL {
             return BOOL(1);
         }
         let wa = fit.wa;
-        if fr == wa {
+        if fr == wa || !fit.tried.worth(super::util::hwnd_to_isize(h), wa, fr) {
             return BOOL(1);
         }
         // The invisible resize borders stay outside the work area, as Windows

@@ -504,7 +504,7 @@ impl App {
         }
         // Now, not on the foreground event: a second Alt+Tab may come first.
         self.sw.mru.touch(&key);
-        winops::activate(front);
+        self.bring(front);
     }
 
     fn switcher_end(&mut self) {

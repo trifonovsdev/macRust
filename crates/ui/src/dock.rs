@@ -1104,6 +1104,11 @@ impl Dock {
         }
     }
 
+    /// The item the button is down on.
+    pub fn pressed_key(&self) -> Option<&str> {
+        self.pressed.and_then(|i| self.slots.get(i)).map(|s| s.e.key.as_str())
+    }
+
     pub fn mouse_up(&mut self, x: f32, y: f32) {
         self.mouse_move(x, y);
         self.press = None;

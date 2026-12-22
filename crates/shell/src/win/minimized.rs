@@ -4,10 +4,12 @@
 //! from the frame before a minimize made elsewhere, when a window stops being
 //! in front, and once shortly after it appears. A window something covers is
 //! drawn by PrintWindow on a worker thread (a hung app only stalls that
-//! thread).
+//! thread). The worker also makes every picture small: a whole window takes
+//! longer than a frame.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::*;
 use crate::win::capture;
 use crate::mini_logic::{SETTLE_MS, Tiles};
-use crate::win::files;
 use crate::win::util::{hwnd_from_isize, hwnd_to_isize};
 
 /// A picture is waiting in the channel.
@@ -42,13 +43,34 @@ const KEPT: usize = 48;
 
 type Shot = (isize, u32, u32, Vec<u8>);
 
+/// What the picture thread is asked for.
+enum Ask {
+    /// Let the window draw itself.
+    Print(isize),
+    /// Only make these pixels (opaque BGRA) small.
+    Shrink(isize, u32, u32, Arc<Vec<u8>>),
+}
+
+/// The window we are about to minimize, read off the screen once for both its
+/// tile and the effect.
+struct Fresh {
+    h: isize,
+    frame: WinRect,
+    at: Instant,
+    px: Arc<Vec<u8>>,
+}
+
+/// How old `Fresh` may be.
+const FRESH: Duration = Duration::from_millis(120);
+
 pub(super) fn tile_key(h: HWND) -> String {
     format!("win:{}", hwnd_to_isize(h))
 }
 
 pub(super) struct State {
     tiles: Tiles,
-    ask: Sender<isize>,
+    ask: Sender<Ask>,
+    fresh: Option<Fresh>,
     got: Receiver<Shot>,
     pictures: HashMap<isize, Rc<Image>>,
     /// Keys of `pictures`, the oldest first.
@@ -69,12 +91,16 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new(notify: HWND) -> State {
-        let (ask, asked) = channel::<isize>();
+        let (ask, asked) = channel::<Ask>();
         let (send, got) = channel::<Shot>();
         let notify = hwnd_to_isize(notify);
         let spawned = std::thread::Builder::new().name("shots".into()).spawn(move || {
-            while let Ok(h) = asked.recv() {
-                let Some(shot) = shoot(hwnd_from_isize(h)) else { continue };
+            while let Ok(a) = asked.recv() {
+                let shot = match a {
+                    Ask::Print(h) => shoot(hwnd_from_isize(h)),
+                    Ask::Shrink(h, w, hh, px) => small(h, w, hh, px.to_vec()),
+                };
+                let Some(shot) = shot else { continue };
                 if send.send(shot).is_err() {
                     break;
                 }
@@ -89,6 +115,7 @@ impl State {
         State {
             tiles: Tiles::default(),
             ask,
+            fresh: None,
             got,
             pictures: HashMap::new(),
             age: VecDeque::new(),
@@ -120,17 +147,21 @@ fn shoot(h: HWND) -> Option<Shot> {
         return None;
     }
     let r = winops::frame_rect(h)?;
-    let mut px = capture::print_window(h, r)?;
+    let px = capture::print_window(h, r)?;
     // Minimized meanwhile: what was drawn is not the window any more.
     if !shown() {
         return None;
     }
+    small(hwnd_to_isize(h), r.w as u32, r.h as u32, px)
+}
+
+/// Opaque BGRA in, a tile's picture out.
+fn small(h: isize, w: u32, hh: u32, mut px: Vec<u8>) -> Option<Shot> {
     for p in px.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    let full = Pixmap::from_vec(px, IntSize::from_wh(r.w as u32, r.h as u32)?)?;
-    let small = gfx::shrink(&full, SIDE);
-    Some((hwnd_to_isize(h), small.width(), small.height(), small.take()))
+    let small = gfx::shrink(&Pixmap::from_vec(px, IntSize::from_wh(w, hh)?)?, SIDE);
+    Some((h, small.width(), small.height(), small.take()))
 }
 
 /// Another app's window lies over `r`, above `h`. Ours are left out of the
@@ -168,7 +199,14 @@ fn iconic(h: isize) -> bool {
 
 impl App {
     fn mini_minimized_windows(&self) -> Vec<isize> {
-        self.running.iter().flat_map(|a| &a.windows).filter(|&&w| winops::is_minimized(w)).map(|&w| hwnd_to_isize(w)).collect()
+        let flying = self.scale.playing();
+        let docked = |w: isize| iconic(w) || flying.contains(&w);
+        self.running.iter().flat_map(|a| &a.windows).map(|&w| hwnd_to_isize(w)).filter(|&w| docked(w)).collect()
+    }
+
+    /// The tile of `h` from the pixels of its frame.
+    fn mini_shrink(&self, h: HWND, r: WinRect, px: Arc<Vec<u8>>) {
+        let _ = self.mini.ask.send(Ask::Shrink(hwnd_to_isize(h), r.w as u32, r.h as u32, px));
     }
 
     fn mini_arm(&self) {
@@ -200,8 +238,8 @@ impl App {
         }
         let Some(c) = self.x.capture.as_mut() else { return false };
         c.poll();
-        let Some(p) = c.region(r) else { return false };
-        self.mini.keep(hwnd_to_isize(h), gfx::shrink(&p, SIDE));
+        let Some(px) = c.region_bgra(r, None) else { return false };
+        self.mini_shrink(h, r, Arc::new(px));
         true
     }
 
@@ -209,14 +247,8 @@ impl App {
     /// at which something else minimized it.
     fn mini_read_before(&mut self, h: HWND, tick: u32) {
         let Some((r, _)) = winops::restore_frame(h, None).filter(|(r, _)| self.mini_sees(*r)) else { return };
-        let Some(mut px) = self.x.capture.as_mut().and_then(|c| c.region_bgra(r, Some(tick))) else { return };
-        for p in px.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
-        let full = IntSize::from_wh(r.w as u32, r.h as u32).and_then(|s| Pixmap::from_vec(px, s));
-        if let Some(full) = full {
-            self.mini.keep(hwnd_to_isize(h), gfx::shrink(&full, SIDE));
-        }
+        let Some(px) = self.x.capture.as_mut().and_then(|c| c.region_bgra(r, Some(tick))) else { return };
+        self.mini_shrink(h, r, Arc::new(px));
     }
 
     /// Pictures the shown window `h`; `screen`: from the screen if it can.
@@ -228,11 +260,18 @@ impl App {
         {
             return;
         }
+        if !self.scale.playing().is_empty() {
+            // Reading a whole window would cost the effect some frames, and it
+            // may be in the picture.
+            self.mini.due.push((v, Instant::now() + APPEARED));
+            self.mini_arm_shot();
+            return;
+        }
         self.mini.taken.insert(v, Instant::now());
         // Where it is now, for a restore effect after a minimize made elsewhere.
         self.scale.remember(h);
         if !(screen && self.mini_read_screen(h)) {
-            let _ = self.mini.ask.send(v);
+            let _ = self.mini.ask.send(Ask::Print(v));
         }
     }
 
@@ -274,7 +313,8 @@ impl App {
     /// The window list changed.
     pub(super) fn mini_sync(&mut self) {
         let listed = self.mini_minimized_windows();
-        if self.mini.tiles.sync(&listed, iconic, Instant::now()) {
+        let flying = self.scale.playing();
+        if self.mini.tiles.sync(&listed, |h| iconic(h) || flying.contains(&h), Instant::now()) {
             self.mini_arm();
         }
         let alive = |h: &isize| unsafe { IsWindow(Some(hwnd_from_isize(*h))) }.as_bool();
@@ -300,26 +340,41 @@ impl App {
     /// We are about to minimize `windows` into the Dock: their tiles come
     /// first. Only the window in front can be read from the screen.
     pub(super) fn mini_take(&mut self, windows: &[HWND]) {
-        let front = unsafe { GetForegroundWindow() };
         for &h in windows {
-            if h == front && !winops::is_minimized(h) && !self.settings.minimize_to_app {
-                let picture = winops::frame_rect(h).and_then(|r| {
-                    if !self.mini_sees(r) {
-                        return system::capture(r);
-                    }
-                    let c = self.x.capture.as_mut()?;
-                    c.poll();
-                    c.region(r)
-                });
-                if let Some(p) = picture {
-                    self.mini.keep(hwnd_to_isize(h), gfx::shrink(&p, SIDE));
-                }
+            // Staged on the press: read then.
+            if self.scale.armed() != Some(h) {
+                self.mini_stage(h);
             }
             self.scale.remember(h);
             self.mini.own.insert(hwnd_to_isize(h));
             self.mini.tiles.minimizing(hwnd_to_isize(h), Instant::now());
         }
         self.rebuild_dock();
+    }
+
+    /// Reads `h` off the screen if it is in front, for its tile and, right
+    /// after, for the effect.
+    pub(super) fn mini_stage(&mut self, h: HWND) {
+        // In the air the screen shows no window: the tile's picture stays.
+        if h != unsafe { GetForegroundWindow() }
+            || winops::is_minimized(h)
+            || self.settings.minimize_to_app
+            || self.scale.busy(h)
+        {
+            return;
+        }
+        let Some(frame) = winops::frame_rect(h) else { return };
+        if !self.mini_sees(frame) {
+            if let Some(p) = system::capture(frame) {
+                self.mini.keep(hwnd_to_isize(h), gfx::shrink(&p, SIDE));
+            }
+            return;
+        }
+        let Some(c) = self.x.capture.as_mut() else { return };
+        c.poll();
+        let Some(px) = c.region_bgra(frame, None).map(Arc::new) else { return };
+        self.mini_shrink(h, frame, px.clone());
+        self.mini.fresh = Some(Fresh { h: hwnd_to_isize(h), frame, at: Instant::now(), px });
     }
 
     /// Hide, not Minimize: no tile.
@@ -350,6 +405,13 @@ impl App {
     /// screen while nothing lies over it, else drawn by the window itself.
     /// `gone`: from the last desktop frame before that tick.
     pub(super) fn mini_pixels(&mut self, h: HWND, r: WinRect, gone: Option<u32>) -> Option<Vec<u8>> {
+        if let Some(f) = self.mini.fresh.take()
+            && gone.is_none()
+            && (f.h, f.frame) == (hwnd_to_isize(h), r)
+            && f.at.elapsed() < FRESH
+        {
+            return Some(Arc::unwrap_or_clone(f.px));
+        }
         let s = self.dock_screen();
         let whole = r.x >= s.x && r.y >= s.y && r.x + r.w <= s.x + s.w && r.y + r.h <= s.y + s.h;
         if gone.is_some() || (whole && !covered(h, r, self.own_pid)) {
@@ -462,11 +524,6 @@ impl App {
         let h = hwnd_from_isize(h);
         if !winops::is_minimized(h) {
             winops::activate(h);
-        } else if files::owns_window(h) {
-            use macrust_ui::genie::Dir;
-            if !files::dock_move(h, Dir::Restore, self.dock_anchor(key), Some(self.dock_s.hwnd)) {
-                winops::activate(h);
-            }
         } else {
             self.restore_windows(key, &[h]);
         }

@@ -38,7 +38,13 @@ pub fn load(parse_name: &str, size: i32, thumbnail: bool) -> Option<Rgba> {
         let hbmp = factory.GetImage(SIZE { cx: size, cy: size }, kind | SIIGBF_BIGGERSIZEOK).ok()?;
         let out = read_bitmap(hbmp);
         let _ = DeleteObject(hbmp.into());
-        out
+        if thumbnail {
+            return out;
+        }
+        out.map(|i| match macrust_ui::gfx::unframe(i.w, i.h, &i.data) {
+            Some((side, data)) => Rgba { w: side, h: side, data },
+            None => i,
+        })
     }
 }
 
