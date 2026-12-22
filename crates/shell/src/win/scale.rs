@@ -135,9 +135,14 @@ const RETURN_MAX_S: f32 = 0.6;
 /// long is put right, and taken as it is after the longer time.
 const POSE_AFTER: Duration = Duration::from_millis(60);
 const POSE_MAX: Duration = Duration::from_millis(300);
-/// Cloaked minimize: a window that ignores its title bar's command this long
+/// Minimize: a window that ignores its title bar's command this long
 /// is minimized directly.
 const REFUSED: Duration = Duration::from_millis(150);
+/// The window under a Genie is not touched before the compositor has shown
+/// the frame that covers it, however far behind a slow graphics card is. A
+/// held mouse button (`FIRE_WAIT`) waits less.
+const LAND_MAX: Duration = Duration::from_millis(400);
+const LAND_HELD: Duration = Duration::from_millis(70);
 /// Frames this near in size are the same window settling, px.
 const NEAR: i32 = 16;
 /// A window without a picture must have drawn itself by then.
@@ -747,13 +752,13 @@ struct Run {
     back: bool,
     /// The place it has to come back to.
     pose: Pose,
-    /// Cloaked minimize: the window has been seen minimized.
+    /// Minimize: the window has been seen minimized.
     away: bool,
     /// Restore, at rest: the frame of the window under the picture.
     over: Option<WinRect>,
     /// Cloaked restore: the last frame is on its way to the screen.
     rest: bool,
-    /// Cloaked: when the window was asked to come back, or to go.
+    /// When we asked the window to come back under its cloak, or to go.
     asked: Option<Instant>,
     /// The UI thread's command reached this thread after this long.
     latency_ms: f32,
@@ -767,7 +772,8 @@ struct Run {
 
 impl Run {
     fn frame_size(&self) -> (i32, i32) {
-        (self.path.win.w.round() as i32, self.path.win.h.round() as i32)
+        let (w, h) = self.flow.as_ref().map_or((self.path.win.w, self.path.win.h), |f| (f.path.win.w, f.path.win.h));
+        (w.round() as i32, h.round() as i32)
     }
 
     fn src_rect(&self) -> RECT {
@@ -1135,7 +1141,7 @@ impl Host {
     }
 
     /// Puts the first frames of `new` on screen and waits until they are.
-    fn show_stage(&mut self, new: &[&Run]) -> bool {
+    fn show_stage(&mut self, new: &[&Run], longest: Duration) -> bool {
         if new.iter().any(|r| r.thumb.is_some()) && !self.overlay.as_mut().is_some_and(|o| o.show(self.dock)) {
             return false;
         }
@@ -1143,12 +1149,10 @@ impl Host {
         if pours && !self.pour(new) {
             return false;
         }
-        if let Some(w) = self.warp.as_ref().filter(|_| pours) {
-            w.settle();
+        match self.warp.as_ref().filter(|_| pours) {
+            Some(w) => w.land(longest),
+            None => unsafe { DwmFlush() }.is_ok(),
         }
-        // DWM may take the swap chain's frame one composition later than the
-        // window that shows it: only after two is the cover surely up.
-        (0..if pours { 2 } else { 1 }).all(|_| unsafe { DwmFlush() }.is_ok())
     }
 
     /// Draws every Genie that is playing, and `new` ones; false if there is
@@ -1492,7 +1496,7 @@ impl Host {
             }
         }
         // Only move the real window after the compositor accepted the cover.
-        if !started.is_empty() && !self.show_stage(&started.iter().collect::<Vec<_>>()) {
+        if !started.is_empty() && !self.show_stage(&started.iter().collect::<Vec<_>>(), if already { Duration::ZERO } else { LAND_MAX }) {
             trace("scale: compositor could not present the first cover, using normal minimize");
             plain.extend(started.drain(..).map(|r| r.target));
         }
@@ -1556,7 +1560,7 @@ impl Host {
             run.asked = Some(Instant::now());
             self.request_restore(target, activate_from);
         }
-        if !self.show_stage(&[&run]) {
+        if !self.show_stage(&[&run], Duration::ZERO) {
             trace("scale: compositor could not start the cover, using normal restore");
             self.cloaks.show(h);
             return cloaked;
@@ -1637,7 +1641,7 @@ impl Host {
         run.back = true;
         run.pose = w.pose;
         run.asked = Some(w.asked);
-        if !self.show_stage(&[&run]) {
+        if !self.show_stage(&[&run], Duration::ZERO) {
             return Err("no first frame".into());
         }
         Self::first_frame_trace(&run, "restore", w.since);
@@ -1683,7 +1687,7 @@ impl Host {
             }
         }
         run.show_still(self.overlay.as_ref());
-        if run.failed || !self.show_stage(&[&run]) {
+        if run.failed || !self.show_stage(&[&run], if ours { LAND_MAX } else { LAND_HELD }) {
             return false;
         }
         Self::first_frame_trace(&run, "minimize", since);
@@ -1755,14 +1759,14 @@ impl Host {
             }
             // The cloak stays on until the picture is in the Dock: taking it
             // off means work for the compositor, in the middle of the flight.
-            if r.cloaked && r.dir == Dir::Minimize {
+            if r.dir == Dir::Minimize {
                 if winops::is_minimized(r.hwnd) {
                     r.away = true;
-                } else if r.away {
+                } else if r.away && r.cloaked {
                     trace("scale: window brought back by something else during its minimize, effect dropped");
                     gone.push(i);
                     continue;
-                } else if r.asked.is_some_and(|a| a.elapsed() > REFUSED) {
+                } else if !r.away && r.asked.is_some_and(|a| a.elapsed() > REFUSED) {
                     r.asked = None;
                     trace("scale: the window ignored the minimize command, minimized directly");
                     winops::minimize(r.hwnd);
@@ -1776,7 +1780,7 @@ impl Host {
                         r.over = Some(f);
                         r.move_to(f);
                     }
-                } else if r.asked.is_some_and(|a| a.elapsed().as_secs_f32() > RETURN_MAX_S) {
+                } else if !r.target.back() && r.asked.is_some_and(|a| a.elapsed().as_secs_f32() > RETURN_MAX_S) {
                     trace("scale restore: the window did not come back, dropped");
                     gone.push(i);
                     continue;
@@ -1880,7 +1884,7 @@ impl Host {
                     if r.back && std::mem::replace(&mut r.rest, r.back) {
                         if let Some(w) = self.warp.as_ref().filter(|_| r.flow.is_some()) {
                             let (since, before) = (Instant::now(), w.progress());
-                            w.land();
+                            w.land(LAND_MAX);
                             trace(format!("genie restore: last frame on screen after {:.0} ms more (sent, shown: {before:?} {:?})", since.elapsed().as_secs_f32() * 1000.0, w.progress()));
                         }
                         self.cloaks.show(r.hwnd);

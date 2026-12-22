@@ -93,11 +93,13 @@ function Fetch([string]$url, [string]$to) {
   try { Invoke-WebRequest $url -MaximumRetryCount 3 -RetryIntervalSec 5 -OutFile "$tmp\$to.zip"; Expand-Archive "$tmp\$to.zip" "$tmp\$to" -Force; $true } catch { Say "no $to`: $_"; $false }
 }
 $ProgressPreference = 'SilentlyContinue'
-$apps = @(@{ name = 'notepad'; exe = "$env:WINDIR\System32\notepad.exe"; args = @() })
+# One program for each run: they do not disturb each other then.
+$only = $env:PLACEMENT_APP; $apps = @()
+if ($only -eq 'notepad') { $apps += @{ name = 'notepad'; exe = "$env:WINDIR\System32\notepad.exe"; args = @() } }
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-if (Test-Path $edge) { $apps += @{ name = 'msedge'; exe = $edge; args = @('--no-first-run', '--new-window', "--user-data-dir=$tmp\edge", 'about:blank') } }
-if (Fetch 'https://telegram.org/dl/desktop/win64_portable' 'telegram') { $apps += @{ name = 'Telegram'; exe = "$tmp\telegram\Telegram\Telegram.exe"; args = @() } }
-if (Fetch 'https://update.code.visualstudio.com/latest/win32-x64-archive/stable' 'vscode') { $apps += @{ name = 'Code'; exe = "$tmp\vscode\Code.exe"; args = @('--disable-workspace-trust', '--skip-welcome', "--user-data-dir=$tmp\code") } }
+if ($only -eq 'msedge') { $apps += @{ name = 'msedge'; exe = $edge; args = @('--no-first-run', '--new-window', "--user-data-dir=$tmp\edge", 'about:blank') } }
+if ($only -eq 'Telegram' -and (Fetch 'https://telegram.org/dl/desktop/win64_portable' 'telegram')) { $apps += @{ name = 'Telegram'; exe = "$tmp\telegram\Telegram\Telegram.exe"; args = @() } }
+if ($only -eq 'Code' -and (Fetch 'https://update.code.visualstudio.com/latest/win32-x64-archive/stable' 'vscode')) { $apps += @{ name = 'Code'; exe = "$tmp\vscode\Code.exe"; args = @('--disable-workspace-trust', '--skip-welcome', "--user-data-dir=$tmp\code") } }
 
 # Comes back in its normal size and somewhere else, as Telegram did once.
 @'
@@ -114,7 +116,7 @@ class Drops : Form {
 }
 '@ | Set-Content "$tmp\Drops.cs"
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$tmp\Drops.exe" "$tmp\Drops.cs" | Out-Host
-if (Test-Path "$tmp\Drops.exe") { $apps += @{ name = 'Drops'; exe = "$tmp\Drops.exe"; args = @() } }
+if ($only -eq 'Drops') { $apps += @{ name = 'Drops'; exe = "$tmp\Drops.exe"; args = @() } }
 
 $dock = $H - 40; $bad = 0; $ran = 0
 function Snap { foreach ($n in 1..3) { Keys @(0x5B, $LEFT); Start-Sleep 1; Keys @($ESC); Start-Sleep -Milliseconds 500; if ([Place]::State($win) -like 'snapped*') { return } } }
@@ -126,11 +128,17 @@ Start-Sleep 2; $behind.Refresh(); [Place]::Put($behind.MainWindowHandle, 'maximi
 foreach ($app in $apps) {
   "$($app.name)|exe|$($app.exe)" | Set-Content (Join-Path $data 'dock.txt')
   $argv = @{}; if ($app.args.Count) { $argv.ArgumentList = $app.args }
-  Start-Process $app.exe @argv; Start-Sleep 7
+  Start-Process $app.exe @argv
+  foreach ($n in 1..30) {
+    Start-Sleep 2
+    $win = [Place]::Main([uint32[]]@((Get-Process $app.name -ErrorAction SilentlyContinue).Id))
+    if ($win -ne [IntPtr]::Zero) { break }
+  }
+  Start-Sleep 5
   $shell = Start-Process $Exe -PassThru; Start-Sleep 7
   $win = [Place]::Main([uint32[]]@((Get-Process $app.name -ErrorAction SilentlyContinue).Id))
   Say "== $($app.name): $([Place]::State($win))"
-  if ($win -eq [IntPtr]::Zero) { Shot "$($app.name)-missing"; continue }
+  if ($win -eq [IntPtr]::Zero) { $bad++; Shot "$($app.name)-missing"; continue }
   foreach ($state in 'maximized', 'plain', 'snapped') {
     [Place]::Put($win, $state)
     if ($state -eq 'snapped') { Snap }
@@ -182,3 +190,4 @@ foreach ($app in $apps) {
   Get-Process $app.name -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
 }
 Say "$bad of $ran came back changed"
+if ($bad -or -not $ran) { throw "$bad of $ran came back changed" }

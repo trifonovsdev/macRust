@@ -85,8 +85,12 @@ jobs:
 
   # Real programs by every route into the Dock and back: the same place and state.
   placement:
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [notepad, msedge, Telegram, Code, Drops]
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,10 +101,12 @@ jobs:
       - run: cargo build --locked -p macrust --release
       - name: Minimize and restore real programs
         shell: pwsh
-        timeout-minutes: 35
+        timeout-minutes: 15
+        env:
+          PLACEMENT_APP: ${{ matrix.app }}
         run: ./scripts/desktop-tour.ps1 -Exe (Resolve-Path target/release/macrust.exe) -Out placement -Placement
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: placement
+          name: placement-${{ matrix.app }}
           path: placement

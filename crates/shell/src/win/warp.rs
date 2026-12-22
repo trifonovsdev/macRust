@@ -422,20 +422,24 @@ impl Warp {
     /// Returns once the last frame is on screen: drawn, taken by the
     /// compositor and composed. The swap chain's own signal comes earlier, and
     /// a window uncovered then shows through a Genie still in the air.
-    pub fn land(&self) {
-        const LONGEST: Duration = Duration::from_millis(100);
+    /// `longest`: a display that is asleep shows nothing at all. False where
+    /// there is no compositor.
+    pub fn land(&self, longest: Duration) -> bool {
+        /// Without the desktop's own count.
+        const UNKNOWN: Duration = Duration::from_millis(50);
         let since = Instant::now();
         self.settle();
         for _ in 0..2 {
             if unsafe { DwmFlush() }.is_err() {
-                return;
+                return false;
             }
         }
-        while since.elapsed() < LONGEST && self.progress().is_some_and(|(sent, seen)| seen < sent) {
+        while since.elapsed() < longest && self.progress().map_or(since.elapsed() < UNKNOWN, |(sent, seen)| seen < sent) {
             if unsafe { DwmFlush() }.is_err() {
-                return;
+                return false;
             }
         }
+        true
     }
 
     /// Waits until the graphics card has drawn the last frame. The swap chain
