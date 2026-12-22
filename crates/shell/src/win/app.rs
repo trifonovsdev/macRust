@@ -1409,7 +1409,8 @@ impl App {
     /// answer within 30 ms.
     fn hit_test(&self, x: i32, y: i32) -> Option<(HWND, u32)> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            GA_ROOT, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WindowFromPoint,
+            GA_ROOT, HTCAPTION, HTMAXBUTTON, HTMINBUTTON, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST,
+            WindowFromPoint,
         };
         let h = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
         if h.is_invalid() || tracker::window_pid(h) == self.own_pid || super::files::owns_window(h) || self.dock_key_of(h).is_none() {
@@ -1421,7 +1422,13 @@ impl App {
         let ok = unsafe {
             SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_BLOCK | SMTO_ABORTIFHUNG, 30, Some(&mut hit))
         };
-        Some((h, if ok.0 == 0 { 0 } else { hit as u32 }))
+        let hit = if ok.0 == 0 { 0 } else { hit as u32 };
+        // The caption and its buttons, as the classic frame has them.
+        Some((h, match winops::on_minimize_button(h, x, y) {
+            Some(true) if matches!(hit, HTCAPTION | HTMINBUTTON | HTMAXBUTTON) => HTMINBUTTON,
+            Some(false) if hit == HTMINBUTTON => HTCAPTION,
+            _ => hit,
+        }))
     }
 
     fn take_press(&mut self) {
