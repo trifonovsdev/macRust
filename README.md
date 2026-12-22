@@ -119,10 +119,13 @@ Updates install themselves at the next start. A build that fails to start is rol
 | Ctrl+Shift+N, Ctrl+Shift+C | New folder, copy as path |
 | Ctrl+Shift+. | Show hidden files |
 | Alt+↑, Backspace | Enclosing folder, back |
+| Ctrl+, | Settings |
 
 ## Settings
 
-Edit `%APPDATA%\macRust\settings.txt` and restart macRust.
+Choose **System Settings…** in the menu at the left end of the menu bar, press <kbd>Ctrl</kbd>+<kbd>,</kbd> in Finder or run `macrust.exe --settings`. Changes apply at once.
+
+The window writes `%APPDATA%\macRust\settings.txt`. You can also edit the file by hand and restart macRust.
 
 | Setting | Default | |
 |---|---|---|
@@ -152,6 +155,7 @@ In the same folder:
 | Flag | |
 |---|---|
 | `--files [path]` | Open only the Finder |
+| `--settings` | Open the settings window |
 | `--install`, `--uninstall` | Start at sign-in, or stop doing so |
 | `--restore` | Bring the taskbar back |
 | `--wallpaper` | Set the bundled wallpaper |
@@ -163,7 +167,7 @@ The goal is to match macOS 26 Tahoe. Not there yet:
 - The menu bar and the Dock on more than one monitor.
 - Minimized windows in the Dock, and the Apps grid that replaced Launchpad.
 - Desktop widgets.
-- A settings window, Focus, and grouped notifications.
+- Focus and grouped notifications.
 - Brightness of a laptop's built-in display.
 - Chinese, Japanese and Korean file names (no fallback font yet).
 - Signed builds. Updates are checked against a SHA-256 file from the same release, which catches broken downloads but not a compromised account.

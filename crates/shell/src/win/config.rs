@@ -124,6 +124,12 @@ fn dock_path() -> PathBuf {
     data_dir().join("dock.txt")
 }
 
+/// False while the file exists but cannot be read: `load_settings` then
+/// returns the defaults, which a running shell must not apply.
+pub fn readable() -> bool {
+    !matches!(read_text(&settings_path()), Some(Err(())))
+}
+
 pub fn load_settings() -> Settings {
     let mut s = Settings::default();
     let mut version = 1;
@@ -191,6 +197,12 @@ pub fn load_settings() -> Settings {
 const SETTINGS_VERSION: u32 = 8;
 
 pub fn save_settings(s: &Settings) {
+    let _lock = lock();
+    let _ = write_atomic(&settings_path(), &render(s));
+}
+
+/// The whole file for `s`, every key in its canonical form.
+pub fn render(s: &Settings) -> String {
     let mut text = format!("# macRust settings. Restart macRust after editing.\nversion = {SETTINGS_VERSION}\n");
     let mut put = |note: &str, key: &str, value: &dyn std::fmt::Display| {
         if !note.is_empty() {
@@ -219,19 +231,48 @@ pub fn save_settings(s: &Settings) {
     put("", "hot_corner_tr", &s.hot_corners[1].name());
     put("", "hot_corner_bl", &s.hot_corners[2].name());
     put("", "hot_corner_br", &s.hot_corners[3].name());
-    let _ = std::fs::write(settings_path(), text);
+    text
+}
+
+/// One writer at a time, across the shell, the Finder and Settings. Released
+/// when the file closes.
+fn lock() -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(data_dir().join("settings.lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// A reader never sees half a file: the new text replaces the old in one step.
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, path).or_else(|_| {
+        // Something holds the old file open without allowing it to be replaced.
+        let _ = std::fs::remove_file(&temp);
+        std::fs::write(path, text)
+    })
 }
 
 /// Persists one switch, leaving the rest of the user's file as it is.
 pub fn set_setting(key: &str, value: bool) {
+    set_value(key, if value { "true" } else { "false" });
+}
+
+/// Changes one key in the file as it is now; other keys, unknown ones and
+/// comments stay. False if nothing was written.
+pub fn set_value(key: &str, value: &str) -> bool {
+    // A missing or old file gets every key first, so that no later version
+    // migration overrides this change.
+    load_settings();
     let path = settings_path();
+    let _lock = lock();
     let text = match read_text(&path) {
         Some(Ok(t)) => t,
         None => String::new(),
         // Unreadable for now: never overwrite it.
-        Some(Err(())) => return,
+        Some(Err(())) => return false,
     };
-    let _ = std::fs::write(path, crate::settings_logic::set_key(&text, key, if value { "true" } else { "false" }));
+    write_atomic(&path, &crate::settings_logic::set_key(&text, key, value)).is_ok()
 }
 
 /// `None` when the file does not exist yet (first run).
