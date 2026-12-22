@@ -824,6 +824,7 @@ mod windows_release_check {
             "0.8.3-test.5" => "a885950eed2b5d747d55f2da79aeae381c8d6ce5aeb40b477a7fbad4975c0bbe",
             "0.9.0" => "d1b1244a2f9237db9add7b1306f526242d450cc94387b600fbfa1f25413bf1af",
             "0.10.0" => "12581c0e0bb73d0c3db63a833abeeade8b77e41295ad8c5bf2b89b56151cfbc4",
+            "0.10.1" => "1f8d757fbb3b593ea0f7595504c98327168d0848497b2fbe0a0e2669abcdfbf4",
             _ => panic!("unexpected source release: {old_text}"),
         };
         let old = Version::parse(&old_text).unwrap();
