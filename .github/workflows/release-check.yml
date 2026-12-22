@@ -40,8 +40,7 @@ jobs:
           "MACRUST_CI_CANDIDATE=$exe" >> $env:GITHUB_ENV
           "MACRUST_CI_FIXTURE=$fixture" >> $env:GITHUB_ENV
           "SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
-      - name: Test Windows swap, relaunch helper and exact candidate startup
-        run: cargo test --locked -p macrust windows_release_candidate -- --ignored --nocapture
+      # First: it needs a profile no macRust has written to.
       # A published build updates itself to the candidate at its start, then
       # the candidate's search and its Quit menu row are used for real.
       - name: Upgrade from the published builds
@@ -56,6 +55,8 @@ jobs:
             cargo test --locked -p macrust windows_legacy_entry_point -- --ignored --nocapture
             if ($LASTEXITCODE -ne 0) { throw "Upgrade from $old failed" }
           }
+      - name: Test Windows swap, relaunch helper and exact candidate startup
+        run: cargo test --locked -p macrust windows_release_candidate -- --ignored --nocapture
       - name: Record tested asset identity
         shell: pwsh
         run: |
