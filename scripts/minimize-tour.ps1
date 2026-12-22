@@ -178,6 +178,7 @@ foreach ($name in 'old-out', 'old-again', 'old-third') {
   Copy-Item (Join-Path $data 'report/events.txt') (Join-Path $Out "$name-events.txt") -ErrorAction Continue
 }
 # Killed while the window is behind its cloak.
+[Desk]::CloseFinders(); Front
 Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1; Tap; Start-Sleep 2
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1; Tap; Start-Sleep -Milliseconds 150
 Note "in the air: $([Film]::State($pad))"
