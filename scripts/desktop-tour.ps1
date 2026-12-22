@@ -42,7 +42,7 @@ public static class Desk {
       if (c.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS" || c.ToString() == "ConsoleWindowClass") ShowWindow(h, 6);
       if (c.ToString() == "#32770") ShowWindow(h, 0);
       var icons = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
-      if (icons != IntPtr.Zero) ShowWindow(icons, 0);
+      if (icons != IntPtr.Zero) ShowWindow(FindWindowEx(icons, IntPtr.Zero, "SysListView32", null), 0);
       return true;
     }, IntPtr.Zero);
   }
@@ -185,7 +185,7 @@ try {
   Get-ChildItem "$env:WINDIR\Web" -Recurse -Filter *.jpg | Copy-Item -Destination $photos -ErrorAction Continue
   $note = Join-Path $env:USERPROFILE 'Documents\Packing list.txt'
   "Packing list`r`n`r`nTent, sleeping bags, two mats`r`nStove, gas, matches`r`nMap and compass`r`nRain jackets`r`nCoffee`r`n`r`nTrain leaves Friday 18:40, platform 3" | Set-Content $note
-  Start-Process notepad.exe "`"$note`""; Start-Sleep 2; [Desk]::PlaceFront(1130, 150, 620, 460)
+  Start-Process notepad.exe "`"$note`""; Start-Sleep 2; [Desk]::PlaceFront(1200, 150, 560, 420)
   Shot 'pic-notepad'
   Click $title 12; Start-Sleep 1
   1..4 | ForEach-Object { Keys @($RIGHT); Start-Sleep -Milliseconds 600 }
@@ -203,7 +203,7 @@ try {
   Keys @($CTRL, $UP); Shot 'pic-mission' 1500
   Keys @($ESC); Start-Sleep 1
   Down $ALT; Down $TAB; Up $TAB; Shot 'pic-switcher'
-  Up $ALT; Start-Sleep 1
+  Keys @($ESC); Up $ALT; Start-Sleep 1
   Keys @($ALT, 0x20); Start-Sleep 1
   foreach ($c in 'PAINT'.ToCharArray()) { Keys @([byte]$c) }
   Shot 'pic-search' 1500
