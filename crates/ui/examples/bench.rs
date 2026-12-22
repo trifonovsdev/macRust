@@ -75,6 +75,7 @@ fn main() {
                     key: format!("app{i}"),
                     label: format!("Application {i}"),
                     icon: Some(icon(i)),
+                    picture: None,
                     running: i % 2 == 0,
                     section: Section::Apps,
                     fallback: Fallback::App,

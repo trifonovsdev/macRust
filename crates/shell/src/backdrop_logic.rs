@@ -1,6 +1,7 @@
 //! How often live glass looks at the screen: fast while the screen changes,
 //! slower once it has been still, since every look is a wakeup.
 
+/// 30 Hz is smooth enough for what moves behind glass.
 pub const LIVE_MS: u32 = 33;
 pub const STILL_MS: u32 = 100;
 /// Unchanged looks before slowing down: about half a second.

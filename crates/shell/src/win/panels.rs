@@ -48,7 +48,7 @@ pub(super) struct Extras {
     toasts: Vec<Toast>,
     hidden: HashSet<i64>,
     cc: Option<ControlCenter>,
-    cc_s: Surface,
+    pub(super) cc_s: Surface,
     nc: Option<NotificationCenter>,
     nc_s: Surface,
     banner: Option<Banner>,
@@ -191,6 +191,20 @@ impl App {
         self.x.privacy = system::privacy_in_use();
         // One list read (no scan) so the report knows the adapter.
         self.x.wifi_list.send(WifiCmd::Refresh);
+    }
+
+    /// The tray_icons setting changed while running.
+    pub(super) fn set_tray_host(&mut self, on: bool) {
+        if on {
+            self.x.tray = Tray::start(self.bar_s.hwnd, WM_APP_TRAY);
+            return;
+        }
+        // Apps fall back to Explorer's tray, which got every icon forwarded.
+        self.x.tray = None;
+        self.x.tray_images.clear();
+        self.x.tray_exes.clear();
+        self.bar.set_tray(Vec::new(), &self.ctx);
+        self.rebuild_dock();
     }
 
     /// Once a second, from the status timer.
@@ -639,6 +653,8 @@ impl App {
                     if self.settings.appearance != "auto" {
                         // A fixed appearance in the settings would ignore the system switch.
                         self.settings.appearance = "auto".into();
+                        super::super::config::set_value("appearance", "auto");
+                        super::super::settings_win::notify();
                     }
                     self.ctx.theme = Theme { dark };
                     self.configure(false);

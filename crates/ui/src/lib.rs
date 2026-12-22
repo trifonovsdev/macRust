@@ -21,6 +21,7 @@ pub mod scale;
 pub mod control;
 pub mod notify;
 pub mod search;
+pub mod settings;
 pub mod spotlight;
 pub mod switcher;
 pub mod stack;

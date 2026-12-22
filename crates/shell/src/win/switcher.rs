@@ -223,8 +223,13 @@ fn cursor() -> (i32, i32) {
 }
 
 impl App {
-    pub(super) fn switcher_start(&mut self) {
+    /// Takes or gives back Alt+Tab, as the setting says.
+    pub(super) fn switcher_enable(&self) {
         ENABLED.store(self.settings.app_switcher, Ordering::Relaxed);
+    }
+
+    pub(super) fn switcher_start(&mut self) {
+        self.switcher_enable();
         if let Err(e) = std::thread::Builder::new().name("keys".into()).spawn(hook_thread) {
             log(format!("app switcher: {e}"));
         }
