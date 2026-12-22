@@ -120,6 +120,7 @@ fn entries() -> Vec<DockEntry> {
         key: key.into(),
         label: label.into(),
         icon: Some(icon),
+        picture: None,
         running,
         section: Section::Apps,
         fallback: Fallback::App,
@@ -139,6 +140,7 @@ fn entries() -> Vec<DockEntry> {
             key: "downloads".into(),
             label: "Загрузки".into(),
             icon: None,
+            picture: None,
             running: false,
             section: Section::Stacks,
             fallback: Fallback::Folder,
@@ -148,6 +150,7 @@ fn entries() -> Vec<DockEntry> {
             key: "trash".into(),
             label: "Корзина".into(),
             icon: None,
+            picture: None,
             running: false,
             section: Section::Stacks,
             fallback: Fallback::Trash,
@@ -570,7 +573,7 @@ fn icon_dock(out: &str) {
             Some(("win", _)) => windows_icon(&pm),
             _ => continue,
         };
-        list.push(DockEntry { key: name.clone(), label: name, icon: Some(icon), running: false, section: Section::Apps, fallback: Fallback::App, pinned: true });
+        list.push(DockEntry { key: name.clone(), label: name, icon: Some(icon), picture: None, running: false, section: Section::Apps, fallback: Fallback::App, pinned: true });
     }
     list.push(app_entry("legacy", legacy_round()));
     list.push(app_entry("exe", legacy_glyph()));
@@ -586,7 +589,7 @@ fn icon_dock(out: &str) {
 }
 
 fn app_entry(key: &str, icon: Rc<Image>) -> DockEntry {
-    DockEntry { key: key.into(), label: key.into(), icon: Some(icon), running: false, section: Section::Apps, fallback: Fallback::App, pinned: true }
+    DockEntry { key: key.into(), label: key.into(), icon: Some(icon), picture: None, running: false, section: Section::Apps, fallback: Fallback::App, pinned: true }
 }
 
 fn crop_dock(sc: &Scene, out: &str, name: &str, dock: &Dock) {

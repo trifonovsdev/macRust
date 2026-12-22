@@ -51,6 +51,7 @@ fn entries() -> Vec<DockEntry> {
             key: format!("app{i}"),
             label: (*n).into(),
             icon: Some(icon(i)),
+            picture: None,
             running: i == 1 || i >= 4,
             section: Section::Apps,
             fallback: Fallback::App,
@@ -62,12 +63,43 @@ fn entries() -> Vec<DockEntry> {
             key: key.into(),
             label: label.into(),
             icon: None,
+            picture: None,
             running: false,
             section: Section::Stacks,
             fallback,
             pinned: true,
         });
     }
+    out
+}
+
+/// Two minimized windows (a wide and a tall one) and one with no picture.
+fn minimized() -> Vec<DockEntry> {
+    let tall = |w: u32, h: u32| {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        pm.fill(rgba(250, 250, 250, 1.0));
+        gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, 14.0, rgba(210, 210, 214, 1.0));
+        for i in 0..6 {
+            gfx::fill_rect(&mut pm, 12.0, 28.0 + 14.0 * i as f32, w as f32 - 30.0, 6.0, rgba(150, 150, 155, 1.0));
+        }
+        Rc::new(Image::new(pm))
+    };
+    let mut out = entries();
+    let at = out.len() - 1;
+    let windows = [("Фото с отпуска — Браузер", Some(tall(192, 108))), ("Заметки", Some(tall(96, 160))), ("Терминал", None)];
+    out.splice(
+        at..at,
+        windows.into_iter().enumerate().map(|(i, (label, picture))| DockEntry {
+            key: format!("win{i}"),
+            label: label.into(),
+            icon: Some(icon(i + 1)),
+            picture,
+            running: false,
+            section: Section::Stacks,
+            fallback: Fallback::Window,
+            pinned: false,
+        }),
+    );
     out
 }
 
@@ -122,9 +154,34 @@ fn run(d: &mut Dock, seconds: f32) {
     }
 }
 
+/// The minimized windows once more with English labels.
+fn english(out: &str) {
+    let mut sc = Scene::new(false, 1.0);
+    sc.ctx.strings = &Strings::EN;
+    let mut list = minimized();
+    for e in &mut list {
+        e.label = match e.key.as_str() {
+            "win0" => "Vacation photos — Browser".into(),
+            "win1" => "Notes".into(),
+            "win2" => "Terminal".into(),
+            "dl" => Strings::EN.downloads.into(),
+            "trash" => Strings::EN.trash.into(),
+            _ => e.label.clone(),
+        };
+    }
+    let mut d = sc.dock();
+    d.set_entries(list);
+    run(&mut d, 0.6);
+    let (x, y) = sc.mid(&d, "win0");
+    d.mouse_move(x, y);
+    run(&mut d, 0.4);
+    sc.shot(&d).save_png(format!("{out}/dock-windows-en.png")).unwrap();
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "out".into());
     std::fs::create_dir_all(&out).unwrap();
+    english(&out);
     for (dark, scale) in [(true, 1.0), (false, 1.0), (true, 2.0), (false, 2.0)] {
         let sc = Scene::new(dark, scale);
         let tag = format!("{}-{}x", if dark { "dark" } else { "light" }, scale as u32);
@@ -153,6 +210,15 @@ fn main() {
         d.mouse_move(x + 40.0 * scale, y - 170.0 * scale);
         run(&mut d, 0.6);
         save("remove", &d);
+
+        let mut d = sc.dock();
+        d.set_entries(minimized());
+        run(&mut d, 0.6);
+        save("windows", &d);
+        let (x, y) = sc.mid(&d, "win0");
+        d.mouse_move(x, y);
+        run(&mut d, 0.4);
+        save("windows-hover", &d);
 
         let mut d = sc.dock();
         d.set_shown(false, true);
