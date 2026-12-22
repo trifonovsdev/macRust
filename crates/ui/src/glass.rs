@@ -466,14 +466,16 @@ fn render_dock(pm: &mut Pixmap, v: &Vibrancy, (ox, oy): (f32, f32), shape: Shape
         let base = y as usize * stride;
         let mut hit = x0..x0;
         let mut span = 0..0;
-        if let Some(buf) = cache.as_ref()
-            && let Some(dx) = shape.inner_half_span(fy, scale + 1.0)
-        {
+        if let Some(dx) = shape.inner_half_span(fy, scale + 1.0) {
             // Leave an extra pixel either side for subpixel coverage.
             let left = ((cx - dx).ceil() as i32).clamp(x0, x1) as usize;
             let right = ((cx + dx).floor() as i32).clamp(x0, x1) as usize;
             if left < right {
                 span = left..right;
+            }
+            if left < right
+                && let Some(buf) = cache.as_ref()
+            {
                 let old = &buf.rows[row];
                 let lo = old.start.max(left);
                 let hi = old.end.min(right);
@@ -486,7 +488,8 @@ fn render_dock(pm: &mut Pixmap, v: &Vibrancy, (ox, oy): (f32, f32), shape: Shape
         }
         for x in (x0..hit.start).chain(hit.end..x1) {
             let fx = x as f32 + 0.5;
-            let (d, nx, ny) = shape.sdf(fx, fy);
+            // Deeper than both rim bands: no distance to work out.
+            let (d, nx, ny) = if span.contains(&(x as usize)) { (f32::NEG_INFINITY, 0.0, 0.0) } else { shape.sdf(fx, fy) };
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
