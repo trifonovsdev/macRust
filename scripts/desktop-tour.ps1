@@ -18,6 +18,7 @@ public static class Desk {
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, UIntPtr e);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern int GetGuiResources(IntPtr process, int flags);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   delegate bool EnumProc(IntPtr h, IntPtr p);
@@ -175,6 +176,33 @@ try {
   Start-Sleep 4; Shot 'finder'
   Start-Process $Exe -ArgumentList '--files', "`"$dl`"" -ErrorAction Continue; Start-Sleep 4
   foreach ($v in 0x32, 0x33, 0x31) { Keys @($CTRL, $v); Shot ('finder-view-{0}' -f ($v - 0x30)) }
+
+  # What macRust costs while nothing happens: ten still seconds, every process.
+  try {
+    Point ([int]($W / 2)) 400; Start-Sleep 8
+    $name = $shell.ProcessName
+    function Switches([int[]]$ids) {
+      $sum = @{}; $ids | ForEach-Object { $sum[$_] = [uint64]0 }
+      Get-CimInstance Win32_PerfRawData_PerfProc_Thread | Where-Object { $sum.ContainsKey([int]$_.IDProcess) } |
+        ForEach-Object { $sum[[int]$_.IDProcess] += $_.ContextSwitchesPersec }
+      $sum
+    }
+    $ids = @((Get-Process $name).Id)
+    $cpu = @{}; Get-Process -Id $ids | ForEach-Object { $cpu[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }
+    $before = Switches $ids
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep 10
+    $after = Switches $ids
+    $s = $clock.Elapsed.TotalSeconds
+    Get-Process -Id $ids -ErrorAction SilentlyContinue | ForEach-Object {
+      $args = (Get-CimInstance Win32_Process -Filter "ProcessId = $($_.Id)").CommandLine
+      'pid {0}: cpu {1:n0} ms in {2:n1} s, {3:n0} context switches/s, working set {4:n1} MB, private {5:n1} MB, {6} threads, {7} handles, {8} GDI, {9} USER' -f `
+        $_.Id, ($_.TotalProcessorTime.TotalMilliseconds - $cpu[$_.Id]), $s, (($after[$_.Id] - $before[$_.Id]) / $s),
+        ($_.WorkingSet64 / 1MB), ($_.PrivateMemorySize64 / 1MB), $_.Threads.Count, $_.HandleCount,
+        [Desk]::GetGuiResources($_.Handle, 0), [Desk]::GetGuiResources($_.Handle, 1)
+      "  $args"
+    } | Set-Content (Join-Path $Out 'idle.txt')
+  } catch { "idle sample failed: $_" | Set-Content (Join-Path $Out 'idle.txt') }
 
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
