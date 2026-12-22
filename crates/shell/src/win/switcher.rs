@@ -12,15 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use macrust_ui::WinRect;
 use macrust_ui::switcher::{Switcher, SwitcherItem};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, GetCursorPos, GetMessageW, KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, MSG, PM_NOREMOVE,
+    CallNextHookEx, EnumWindows, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, SW_SHOWNORMAL, WINDOWPLACEMENT, WS_MINIMIZEBOX, KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, MSG, PM_NOREMOVE,
     PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WM_APP, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER, WS_EX_NOACTIVATE,
 };
@@ -35,6 +36,8 @@ use crate::switcher_logic::{Cmd, Env, KeyEvent, Keys, Mru, Session};
 
 /// A decision of the keyboard hook; WPARAM is `encode(Cmd)`.
 const WM_APP_SWITCH: u32 = WM_APP + 40;
+/// Win+Down on the window in WPARAM, taken from Windows.
+const WM_APP_WIN_DOWN: u32 = WM_APP + 41;
 /// Thread message: install the hook afresh.
 const WM_APP_REHOOK: u32 = WM_APP + 1;
 const TIMER_SHOW: usize = 40;
@@ -49,6 +52,8 @@ const MARK: usize = 0x6D52_7377;
 const VK_MASK: u16 = 0xE8;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Win+Down is ours: Windows would hide the window before the effect covers it.
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 /// Mission Control is up: typing is held back and Esc closes it.
 pub(super) static OVERVIEW: AtomicBool = AtomicBool::new(false);
@@ -98,6 +103,24 @@ fn send_mask() {
     }
 }
 
+/// The window in front, if Win+Down puts it away: a maximized or snapped one
+/// only changes its size. Asks the window nothing.
+fn minimizes_on_win_down() -> Option<HWND> {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let mut r = RECT::default();
+    unsafe {
+        let h = GetForegroundWindow();
+        GetWindowPlacement(h, &mut p).ok()?;
+        GetWindowRect(h, &mut r).ok()?;
+        let n = p.rcNormalPosition;
+        // A snapped window is not of its normal size.
+        let normal = p.showCmd == SW_SHOWNORMAL.0 as u32 && (n.right - n.left, n.bottom - n.top) == (r.right - r.left, r.bottom - r.top);
+        // Finder's windows have their own way into the Dock.
+        let ours = super::super::files::owns_window(h);
+        (normal && !ours && GetWindowLongW(h, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 != 0).then_some(h)
+    }
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
@@ -115,6 +138,20 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 shift: held(VK_SHIFT),
                 win: held(VK_LWIN) || held(VK_RWIN),
             };
+            if e.down
+                && e.vk == u32::from(VK_DOWN.0)
+                && env.win
+                && !(env.ctrl || env.shift || e.alt || env.fullscreen)
+                && WIN_DOWN.load(Ordering::Relaxed)
+                && let Some(h) = minimizes_on_win_down()
+            {
+                let ui = HWND(super::NOTIFY.load(Ordering::Relaxed) as *mut _);
+                if unsafe { PostMessageW(Some(ui), WM_APP_WIN_DOWN, WPARAM(h.0 as usize), LPARAM(0)) }.is_ok() {
+                    // Win alone would open the Start menu when it comes up.
+                    send_mask();
+                    return LRESULT(1);
+                }
+            }
             let v = KEYS.with(|k| {
                 let Ok(mut k) = k.try_borrow_mut() else { return Default::default() };
                 if RESET.swap(false, Ordering::Relaxed) {
@@ -228,6 +265,11 @@ impl App {
         ENABLED.store(self.settings.app_switcher, Ordering::Relaxed);
     }
 
+    /// Takes Win+Down while the minimize effect plays.
+    pub(super) fn win_down_enable(&self, on: bool) {
+        WIN_DOWN.store(on, Ordering::Relaxed);
+    }
+
     pub(super) fn switcher_start(&mut self) {
         self.switcher_enable();
         if let Err(e) = std::thread::Builder::new().name("keys".into()).spawn(hook_thread) {
@@ -237,6 +279,7 @@ impl App {
 
     pub(super) fn switcher_stop(&mut self) {
         ENABLED.store(false, Ordering::Relaxed);
+        self.win_down_enable(false);
         post_hook_thread(WM_QUIT);
     }
 
@@ -260,6 +303,14 @@ impl App {
 
     /// Messages of the switcher; true if handled.
     pub(super) fn switcher_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+        if msg == WM_APP_WIN_DOWN {
+            let h = HWND(wp.0 as *mut _);
+            match self.dock_key_of(h) {
+                Some(key) => self.minimize_windows(&key, &[h], None, "Win+Down"),
+                None => winops::minimize(h),
+            }
+            return true;
+        }
         if msg == WM_APP_SWITCH {
             self.switcher_cmd(decode(wp.0));
             return true;
