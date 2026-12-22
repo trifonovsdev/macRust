@@ -24,12 +24,27 @@ public static class Desk {
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr p);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr after, string c, string t);
   [StructLayout(LayoutKind.Sequential)] struct R { public int l, t, r, b; }
   static string Name(IntPtr h) {
     var c = new StringBuilder(200); GetClassName(h, c, 200);
     var t = new StringBuilder(200); GetWindowText(h, t, 200);
     R r; GetWindowRect(h, out r);
     return c + " \"" + t + "\" " + r.l + "," + r.t + " " + (r.r - r.l) + "x" + (r.b - r.t);
+  }
+  public static void PlaceFront(int x, int y, int w, int h) { MoveWindow(GetForegroundWindow(), x, y, w, h, true); }
+  // The runner's console and the desktop icons are not part of the pictures.
+  public static void ClearDesk() {
+    EnumWindows((h, p) => {
+      var c = new StringBuilder(200); GetClassName(h, c, 200);
+      if (c.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS" || c.ToString() == "ConsoleWindowClass") ShowWindow(h, 6);
+      if (c.ToString() == "#32770") ShowWindow(h, 0);
+      var icons = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
+      if (icons != IntPtr.Zero) ShowWindow(icons, 0);
+      return true;
+    }, IntPtr.Zero);
   }
   public static string Windows() {
     var o = new StringBuilder("foreground: " + Name(GetForegroundWindow()) + "\n");
@@ -160,6 +175,39 @@ try {
   Start-Sleep 4; Shot 'finder'
   Start-Process $Exe -ArgumentList '--files', "`"$dl`"" -ErrorAction Continue; Start-Sleep 4
   foreach ($v in 0x32, 0x33, 0x31) { Keys @($CTRL, $v); Shot ('finder-view-{0}' -f ($v - 0x30)) }
+
+  # A tidy desktop for the pictures in the README.
+  Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
+  Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+  [Desk]::ClearDesk(); Start-Sleep 2
+  $photos = Join-Path $env:USERPROFILE 'Pictures\Wallpapers'
+  New-Item -ItemType Directory -Force -Path $photos | Out-Null
+  Get-ChildItem "$env:WINDIR\Web" -Recurse -Filter *.jpg | Copy-Item -Destination $photos -ErrorAction Continue
+  $note = Join-Path $env:USERPROFILE 'Documents\Packing list.txt'
+  "Packing list`r`n`r`nTent, sleeping bags, two mats`r`nStove, gas, matches`r`nMap and compass`r`nRain jackets`r`nCoffee`r`n`r`nTrain leaves Friday 18:40, platform 3" | Set-Content $note
+  Start-Process notepad.exe "`"$note`""; Start-Sleep 2; [Desk]::PlaceFront(1130, 150, 620, 460)
+  Shot 'pic-notepad'
+  Click $title 12; Start-Sleep 1
+  1..4 | ForEach-Object { Keys @($RIGHT); Start-Sleep -Milliseconds 600 }
+  Keys @($DOWN); Start-Sleep -Milliseconds 300; Keys @($RIGHT); Shot 'pic-menu'
+  Keys @($ESC); Start-Sleep 1
+  Start-Process $Exe -ArgumentList '--files', "`"$photos`""; Start-Sleep 5
+  [Desk]::PlaceFront(170, 130, 1080, 680); Start-Sleep 1
+  Keys @($CTRL, 0x31); Shot 'pic-finder-icons' 3000
+  Point ([int]($W * 0.44)) ($H - 40); Shot 'pic-desktop' 1200
+  Point ([int]($W / 2)) ($H - 160)
+  Keys @($CTRL, 0x33); Start-Sleep 1; Keys @($DOWN); Shot 'pic-finder-columns' 3000
+  Keys @(0x20); Shot 'pic-quick-look' 2000
+  Keys @($ESC); Start-Sleep 1
+  Start-Process mspaint.exe; Start-Sleep 3; [Desk]::PlaceFront(620, 330, 1000, 600); Start-Sleep 1
+  Keys @($CTRL, $UP); Shot 'pic-mission' 1500
+  Keys @($ESC); Start-Sleep 1
+  Down $ALT; Down $TAB; Up $TAB; Shot 'pic-switcher'
+  Up $ALT; Start-Sleep 1
+  Keys @($ALT, 0x20); Start-Sleep 1
+  foreach ($c in 'PAINT'.ToCharArray()) { Keys @([byte]$c) }
+  Shot 'pic-search' 1500
+  Keys @($ESC); Start-Sleep -Milliseconds 300; Keys @($ESC)
 }
 finally {
   Get-ChildItem $data -File | Copy-Item -Destination $Out -ErrorAction Continue
