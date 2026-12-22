@@ -136,8 +136,9 @@ try {
   Keys @($ESC)
   Point ([int]($W / 2)) 400
 
-  # Eight apps, the separator, Downloads and the Trash, 55 px each.
-  $tile = { param($i) [int]($W / 2 - 260 + 54.8 * $i + $(if ($i -gt 7) { 20 } else { 0 })) }
+  # Eight apps plus Apps (second, after Finder), the separator, Downloads and
+  # the Trash, 55 px each. $i counts the tiles without Apps.
+  $tile = { param($i) [int]($W / 2 - 287 + 54.8 * ($i + $(if ($i -ge 1) { 1 } else { 0 })) + $(if ($i -gt 7) { 20 } else { 0 })) }
   Click (& $tile 8) ($H - 40); Shot 'stack' 2500
   Click (& $tile 8) ($H - 40); Point ([int]($W / 2)) 400; Shot 'stack-closed'
 
@@ -247,6 +248,16 @@ try {
   Keys @(0x20); Start-Sleep 2; Keys @($ESC)
   foreach ($page in 'menubar', 'corners', 'finder', 'notifications', 'updates', 'about') { Keys @($DOWN); Shot "settings-$page" }
   Keys @($CTRL, 0x57); Start-Sleep 1
+
+  # The Apps window: its Dock item sits where the second tile was.
+  $apps = [int]($W / 2 - 287 + 54.8)
+  Click $apps ($H - 40); Shot 'apps' 2500
+  Point ([int]($W / 2)) ([int]($H / 2)); [Desk]::mouse_event(0x800, 0, 0, -600, [UIntPtr]::Zero); Shot 'apps-scrolled' 1200
+  foreach ($c in 'PA'.ToCharArray()) { Keys @([byte]$c) }
+  Shot 'apps-filter' 1500
+  Keys @($ESC); Keys @($DOWN); Shot 'apps-selected'
+  Click ([int]($W / 2 - 243)) ([int]($H / 2 - 110)) -Right; Shot 'apps-menu' 1000
+  Keys @($ESC); Start-Sleep -Milliseconds 500; Keys @($ESC); Shot 'apps-closed' 1000
 
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1

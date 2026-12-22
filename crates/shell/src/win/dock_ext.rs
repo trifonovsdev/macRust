@@ -481,7 +481,7 @@ impl App {
             Special::Trash => Target::Trash,
             Special::Downloads(_) => Target::Downloads,
             Special::None if t.source.is_some() => Target::App,
-            Special::None | Special::Window(_) => return None,
+            Special::None | Special::Window(_) | Special::Apps => return None,
         };
         Some((key, kind))
     }
@@ -734,6 +734,7 @@ impl App {
                 self.dock.rekey(&key, &a.key);
             }
         }
+        self.apps_dragged_out(keys);
         self.pins = pins;
         config::save_pins(&self.pins);
         self.rebuild_dock();

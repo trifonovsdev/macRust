@@ -66,7 +66,7 @@ impl App {
             self.place_appbars();
         }
 
-        if old.minimize_to_app != now.minimize_to_app {
+        if (old.minimize_to_app, old.apps_in_dock) != (now.minimize_to_app, now.apps_in_dock) {
             self.rebuild_dock();
         }
         self.bar.set_desktop_button(now.desktop_button, &self.ctx);

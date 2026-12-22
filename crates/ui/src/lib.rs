@@ -4,6 +4,7 @@
 
 pub mod anim;
 pub mod appmenu;
+pub mod apps;
 pub mod dock;
 pub mod extras;
 pub mod files;

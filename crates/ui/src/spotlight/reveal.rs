@@ -3,7 +3,7 @@
 
 use tiny_skia::Pixmap;
 
-pub(super) struct Pose {
+pub(crate) struct Pose {
     zoom: f32,
     dx: f32,
     dy: f32,

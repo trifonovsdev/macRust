@@ -47,6 +47,8 @@ pub struct Settings {
     pub dock_autohide: bool,
     /// Minimized windows go into their app's icon instead of getting a tile.
     pub minimize_to_app: bool,
+    /// The Apps item next to Finder in the Dock.
+    pub apps_in_dock: bool,
     /// "auto", "light" or "dark".
     pub appearance: String,
     /// Host the notification area so tray icons appear in the menu bar.
@@ -86,6 +88,7 @@ impl Default for Settings {
             reserve_dock: true,
             dock_autohide: false,
             minimize_to_app: false,
+            apps_in_dock: true,
             appearance: "auto".into(),
             tray_icons: true,
             banners: true,
@@ -160,6 +163,7 @@ pub fn load_settings() -> Settings {
             "reserve_dock_space" => s.reserve_dock = b,
             "dock_autohide" => s.dock_autohide = b,
             "minimize_to_app" => s.minimize_to_app = b,
+            "apps_in_dock" => s.apps_in_dock = b,
             "appearance" => s.appearance = v.to_string(),
             "tray_icons" => s.tray_icons = b,
             "banners" => s.banners = b,
@@ -225,6 +229,7 @@ pub fn render(s: &Settings) -> String {
     put("", "reserve_dock_space", &s.reserve_dock);
     put("the Dock hides until the pointer rests at the bottom edge", "dock_autohide", &s.dock_autohide);
     put("minimized windows go into their app's icon, without tiles of their own", "minimize_to_app", &s.minimize_to_app);
+    put("the Apps item next to Finder in the Dock", "apps_in_dock", &s.apps_in_dock);
     put("auto | light | dark", "appearance", &s.appearance);
     put("", "tray_icons", &s.tray_icons);
     put("", "banners", &s.banners);
