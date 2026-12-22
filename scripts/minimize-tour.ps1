@@ -60,6 +60,9 @@ public static class Film {
     }
     return count;
   }
+  [DllImport("user32.dll", EntryPoint = "SystemParametersInfo")] static extern bool Set(uint a, uint n, IntPtr v, uint f);
+  // A server has all motion off; a PC has it on.
+  public static void MotionOn() { Set(0x1043, 0, (IntPtr)1, 0); SystemParametersInfo(0x49, 8, new int[] { 8, 1 }, 0); }
   public static bool Native() { var a = new int[] { 8, 0 }; SystemParametersInfo(0x48, 8, a, 0); return a[1] != 0; }
 }
 '@
@@ -81,8 +84,15 @@ function Film([string]$name, [scriptblock]$act, [int]$ms = 1000) {
 function Tap([int]$x, [int]$y) { [Desk]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40; [Desk]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero) }
 function Front { [void](New-Object -ComObject WScript.Shell).AppActivate($note.Id); Start-Sleep 1 }
 
-Note "Windows' minimize animation with macRust running: $([Film]::Native())"
+# The tour has started macRust already; it reads the motion settings, and the
+# Dock its apps, when it starts.
+$shell | Stop-Process -Force; Start-Sleep 3
 Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+[Film]::MotionOn()
+Note "Windows' minimize animation before: $([Film]::Native())"
+"Notepad|exe|$env:WINDIR\notepad.exe" | Set-Content (Join-Path $data 'dock.txt')
+$shell = Start-Process $Exe -PassThru; Start-Sleep 10
+Note "with macRust running: $([Film]::Native())"
 $file = Join-Path $env:USERPROFILE 'Documents\Packing list.txt'
 "Packing list`r`n`r`nTent, sleeping bags, two mats`r`nStove, gas, matches`r`nMap and compass`r`nRain jackets`r`nCoffee`r`n`r`nTrain leaves Friday 18:40, platform 3" | Set-Content $file
 $note = Start-Process notepad.exe "`"$file`"" -PassThru; Start-Sleep 3
@@ -90,7 +100,7 @@ Front; [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 2
 Shot 'before'
 $dock = $H - 40
 
-Point ([Desk]::DockTile(3)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
 Film 'dock-in' { Tap }
 Shot 'in-dock'
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
@@ -105,12 +115,12 @@ Film 'keys-in' { Keys @(0x5B, $DOWN) }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'keys-out' { Tap }
 # Clicked again half way in.
-Point ([Desk]::DockTile(3)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
 Film 'turn' { Tap; Start-Sleep -Milliseconds 260; Tap } 1200
 Shot 'turned'
 if (-not ([Desk]::Windows() -match 'foreground: Notepad')) { Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1; Tap; Start-Sleep 2 }
 Front; Keys @(0x5B, $UP); Start-Sleep 1
-Point ([Desk]::DockTile(3)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
 Film 'max-in' { Tap }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'max-out' { Tap }
@@ -123,7 +133,7 @@ Keys @($DOWN); Shot 'settings-dock'
 Keys @($CTRL, 0x57); Start-Sleep 1; Front
 [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 1
 
-Point ([Desk]::DockTile(3)) $dock; Start-Sleep 1
+Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
 Film 'scale-in' { Tap }
 Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'scale-out' { Tap }
