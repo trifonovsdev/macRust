@@ -36,16 +36,30 @@ public static class Desk {
     return c + " \"" + t + "\" " + r.l + "," + r.t + " " + (r.r - r.l) + "x" + (r.b - r.t);
   }
   public static void PlaceFront(int x, int y, int w, int h) { MoveWindow(GetForegroundWindow(), x, y, w, h, true); }
-  // The runner's console and the desktop icons are not part of the pictures.
+  // The runner lives in that console: a stray Ctrl+W or Alt+F4 there ends the
+  // job. It and the desktop icons are not part of the pictures either.
   public static void ClearDesk() {
     EnumWindows((h, p) => {
       var c = new StringBuilder(200); GetClassName(h, c, 200);
-      if (c.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS" || c.ToString() == "ConsoleWindowClass") ShowWindow(h, 6);
+      if (c.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS" || c.ToString() == "ConsoleWindowClass") ShowWindow(h, 0);
       if (c.ToString() == "#32770") ShowWindow(h, 0);
       var icons = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
       if (icons != IntPtr.Zero) ShowWindow(FindWindowEx(icons, IntPtr.Zero, "SysListView32", null), 0);
       return true;
     }, IntPtr.Zero);
+  }
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static void CloseFinders() {
+    EnumWindows((h, p) => {
+      var c = new StringBuilder(200); GetClassName(h, c, 200);
+      if (c.ToString() == "macRust.Files" && IsWindowVisible(h)) PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero);
+      return true;
+    }, IntPtr.Zero);
+  }
+  // Centre of the Dock's nth tile; its window starts 204 px left of the slab.
+  public static int DockTile(int n) {
+    R r; GetWindowRect(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "macRustSurface", "macRust dock"), out r);
+    return r.l + 237 + (int)(54.8 * n);
   }
   public static string Windows() {
     var o = new StringBuilder("foreground: " + Name(GetForegroundWindow()) + "\n");
@@ -56,6 +70,7 @@ public static class Desk {
 '@
 
 [void][Desk]::SetProcessDPIAware()
+[Desk]::ClearDesk()
 Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
 Start-Sleep 2
 $W = [Desk]::GetSystemMetrics(0); $H = [Desk]::GetSystemMetrics(1)
@@ -259,8 +274,7 @@ try {
   Keys @($CTRL, 0x57); Start-Sleep 1
 
   # The Apps window: its Dock item sits where the second tile was.
-  $apps = [int]($W / 2 - 287 + 54.8)
-  Click $apps ($H - 40); Shot 'apps' 2500
+  Click ([Desk]::DockTile(1)) ($H - 40); Shot 'apps' 2500
   Point ([int]($W / 2)) ([int]($H / 2)); [Desk]::mouse_event(0x800, 0, 0, -600, [UIntPtr]::Zero); Shot 'apps-scrolled' 1200
   foreach ($c in 'PA'.ToCharArray()) { Keys @([byte]$c) }
   Shot 'apps-filter' 1500
@@ -306,7 +320,7 @@ try {
   ) | Set-Content (Join-Path $Out 'monitors.txt')
 
   # A tidy desktop for the pictures in the README.
-  Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
+  [Desk]::CloseFinders(); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force
   [Desk]::ClearDesk(); Start-Sleep 2
   $photos = Join-Path $env:USERPROFILE 'Pictures\Wallpapers'
@@ -324,6 +338,7 @@ try {
   [Desk]::PlaceFront(170, 130, 1080, 680); Start-Sleep 1
   Keys @($CTRL, 0x31); Shot 'pic-finder-icons' 3000
   Click 804 344 -Right; Shot 'pic-context' 2000; Keys @($ESC); Start-Sleep 1
+  Click ([Desk]::DockTile(1)) ($H - 40); Shot 'pic-apps' 4000; Keys @($ESC); Start-Sleep 1
   Point ([int]($W * 0.44)) ($H - 40); Shot 'pic-desktop' 1200
   Point ([int]($W / 2)) ($H - 160)
   Keys @($CTRL, 0x33); Start-Sleep 1; Keys @($DOWN); Shot 'pic-finder-columns' 3000

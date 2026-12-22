@@ -250,6 +250,7 @@ fn bar(k: &Kit, app: &str, menus: &[&str]) -> MenuBar {
             clock: Strings::EN.clock(1, 21, 11, 9, 41),
             mic: false,
             camera: false,
+            focus: false,
         },
         &k.ctx,
     );
@@ -1122,6 +1123,8 @@ impl Control {
                 art: Some(Rc::new(Image::new(picture(256, 256, 2)))),
             }),
             dark: false,
+            focus: false,
+            focus_windows: false,
         }
     }
 }
