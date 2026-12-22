@@ -83,7 +83,7 @@ pub(super) fn cloaked(h: HWND) -> bool {
 /// A window that would get a taskbar button.
 pub fn is_app_window(h: HWND) -> bool {
     unsafe {
-        if !IsWindowVisible(h).as_bool() || cloaked(h) {
+        if !IsWindowVisible(h).as_bool() || (cloaked(h) && !super::cloak::ours(h)) {
             return false;
         }
         if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {

@@ -63,6 +63,10 @@ public static class Film {
   [DllImport("user32.dll", EntryPoint = "SystemParametersInfo")] static extern bool Set(uint a, uint n, IntPtr v, uint f);
   // A server has all motion off; a PC has it on.
   public static void MotionOn() { Set(0x1043, 0, (IntPtr)1, 0); SystemParametersInfo(0x49, 8, new int[] { 8, 1 }, 0); }
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int n);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  public static string State(IntPtr h) { int c; DwmGetWindowAttribute(h, 14, out c, 4); return "cloaked " + c + ", minimized " + IsIconic(h); }
   public static bool Native() { var a = new int[] { 8, 0 }; SystemParametersInfo(0x48, 8, a, 0); return a[1] != 0; }
 }
 '@
@@ -129,6 +133,26 @@ Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'max-out' { Tap }
 Shot 'max-back'
 
+Keys @(0x5B, $DOWN); Start-Sleep 1
+
+# A browser draws itself on the graphics card.
+Start-Process msedge.exe '--no-first-run --new-window about:version' -ErrorAction Continue; Start-Sleep 8
+[Desk]::PlaceFront(260, 120, 1200, 760); Start-Sleep 2; Shot 'edge'
+Point ([Desk]::DockTile(2)) $dock; Start-Sleep 1
+Film 'edge-in' { Tap }
+Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
+Film 'edge-out' { Tap }
+Shot 'edge-back'
+Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+
+# Our own Finder goes the same way.
+Start-Process $Exe -ArgumentList '--files'; Start-Sleep 5
+[Desk]::PlaceFront(260, 120, 1300, 800); Start-Sleep 1
+Keys @(0x5B, $DOWN); Start-Sleep 2; Shot 'finder-in-dock'
+Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
+Film 'finder-out' { Tap }
+Shot 'finder-back'; [Desk]::CloseFinders(); Start-Sleep 1
+
 # The report has the trace of every run: the last item but one of the menu.
 Click 20 12; Start-Sleep 1; Keys @($UP); Keys @($UP); Shot 'report-item'; Keys @($ENTER); Start-Sleep 5
 Copy-Item (Join-Path $data '*') $Out -Recurse -Force -ErrorAction Continue
@@ -138,6 +162,22 @@ Copy-Item (Join-Path $data '*') $Out -Recurse -Force -ErrorAction Continue
 Click 20 12; Start-Sleep 1; Keys @($UP); Keys @($ENTER); Start-Sleep 5
 Note "after Quit: running $(-not $shell.HasExited), animation $([Film]::Native())"
 if (-not $shell.HasExited) { $shell | Stop-Process -Force; Start-Sleep 4 }
+
+# Minimized before macRust started: there is no picture of it.
+$note.Refresh(); $pad = $note.MainWindowHandle
+Front; [Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 1
+[void][Film]::ShowWindow($pad, 6); Start-Sleep 1
+$shell = Start-Process $Exe -PassThru; Start-Sleep 8; Shot 'old-in-dock'
+Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
+Film 'old-out' { Tap }
+Note "back: $([Film]::State($pad))"
+# Killed while the window is behind its cloak.
+Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1; Tap; Start-Sleep 2
+Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1; Tap; Start-Sleep -Milliseconds 150
+Note "in the air: $([Film]::State($pad))"
+$shell | Stop-Process -Force; Start-Sleep 4
+Note "after a kill in the air: $([Film]::State($pad))"
+Copy-Item (Join-Path $data 'log.txt') (Join-Path $Out 'old-log.txt') -ErrorAction Continue
 "version = 9`nauto_update = false`nminimize_effect = scale" | Set-Content (Join-Path $data 'settings.txt')
 $shell = Start-Process $Exe -PassThru; Start-Sleep 8
 Note "started again: animation $([Film]::Native())"

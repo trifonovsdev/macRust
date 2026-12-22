@@ -320,6 +320,10 @@ pub struct App {
     round_windows: bool,
     /// When the left button last went down and what came of it.
     last_press: Option<(Instant, String)>,
+    /// Restored windows whose effect still plays: Windows has said they are
+    /// back, their tiles stay until they are.
+    returning: Vec<HWND>,
+    refits: workarea::Refits,
     /// "SHELLHOOK": shell hook notices (HSHELL_GETMINRECT) to the menu bar window.
     shell_msg: u32,
     stats: std::collections::BTreeMap<&'static str, Stat>,
@@ -639,6 +643,8 @@ impl App {
             scale,
             round_windows: system::windows_build() >= 22000,
             last_press: None,
+            returning: Vec::new(),
+            refits: workarea::Refits::default(),
             shell_msg: 0,
             stats: std::collections::BTreeMap::new(),
             sw: Default::default(),
@@ -750,7 +756,7 @@ impl App {
         for i in (0..self.mon.displays.len()).filter(|&i| !self.mon.full(i)) {
             let bottom = if i == self.mon.dock && self.dock_reserves() { self.dock.reserved_height() } else { 0 };
             let (wa, forced) = workarea::ensure(&self.mon.displays[i].m, self.bar_at(i).height_px(), bottom);
-            let moved = workarea::fit_maximized(wa);
+            let moved = workarea::fit_maximized(wa, &mut self.refits);
             if forced || moved > 0 {
                 log(format!("work area of monitor {i} ({why}): set by macRust {forced}, maximized windows refitted {moved}"));
             }
@@ -804,7 +810,7 @@ impl App {
         // Explorer re-reserves its taskbar asynchronously.
         std::thread::sleep(std::time::Duration::from_millis(300));
         for d in &self.mon.displays {
-            workarea::fit_maximized(workarea::current(d.m.rect.x, d.m.rect.y));
+            workarea::fit_maximized(workarea::current(d.m.rect.x, d.m.rect.y), &mut workarea::Refits::default());
         }
     }
 
@@ -1147,30 +1153,6 @@ impl App {
                     (Some(app), _) => {
                         let shown: Vec<HWND> = app.windows.iter().copied().filter(|&w| !winops::is_minimized(w)).collect();
                         let front = self.fg_app().is_some_and(|f| f.key == app.key);
-                        // One window we own can cover its own client before
-                        // minimizing/restoring. The generic capture/thumbnail
-                        // path must not run for the same operation as well.
-                        if let &[h] = app.windows.as_slice()
-                            && (shown.is_empty() || front)
-                            && super::files::owns_window(h)
-                        {
-                            use macrust_ui::genie::Dir;
-                            let restore = shown.is_empty();
-                            if !restore {
-                                self.mini_take(&[h]);
-                            }
-                            let tile = minimized::tile_key(h);
-                            let key = if self.dock.has(&tile) { tile.as_str() } else { key };
-                            let dir = if restore { Dir::Restore } else { Dir::Minimize };
-                            if !super::files::dock_move(h, dir, self.dock_anchor(key), Some(self.dock_s.hwnd)) {
-                                if restore {
-                                    winops::activate(h);
-                                } else {
-                                    winops::minimize(h);
-                                }
-                            }
-                            return;
-                        }
                         if shown.is_empty() {
                             self.restore_windows(key, &app.windows);
                         } else if front {
@@ -1249,32 +1231,31 @@ impl App {
     /// `h` and where it goes; None when no effect can play. `gone`: Windows
     /// minimized it at this GetTickCount, before we could cover it.
     fn minimize_item(&mut self, key: &str, h: HWND, gone: Option<u32>) -> Option<scale::Item> {
-        if super::files::owns_window(h) {
-            return None;
-        }
         // A window with its own tile flies to and from it.
         let tile = minimized::tile_key(h);
         let key = if self.dock.has(&tile) { tile.as_str() } else { key };
         let hidden = winops::is_minimized(h);
         let record = match (hidden, gone) {
             (false, _) => scale::DockFrame::shown(h)?,
-            (true, None) => self.scale.parked_frame(h)?,
-            (true, Some(_)) => self.scale.parked_frame(h).or_else(|| scale::DockFrame::left(h))?,
+            (true, _) => self.scale.parked_frame(h).or_else(|| scale::DockFrame::left(h))?,
         };
         let path = self.genie_path(key, record.frame)?;
         let pour = if self.settings.minimize_effect != "genie" {
             None
-        } else if hidden && gone.is_none() {
-            // On its way back: the picture of its minimize was kept.
-            Some(scale::Pour { path, pixels: None })
         } else {
-            self.mini_pixels(h, record.frame, gone).map(|mut px| {
-                if self.round_windows && !record.maximized() {
-                    let r = 8.0 * path.scale;
-                    macrust_ui::genie::round_corners(&mut px, record.frame.w as usize, record.frame.h as usize, r);
-                }
-                scale::Pour { path, pixels: Some(px) }
-            })
+            let corners = self.round_windows.then_some(8.0 * path.scale);
+            if gone.is_none() && (hidden || self.scale.busy(h)) {
+                // On its way back: the picture of its minimize was kept, or
+                // one is taken there. In the air the screen shows no window.
+                Some(scale::Pour { path, pixels: None, corners })
+            } else {
+                self.mini_pixels(h, record.frame, gone).map(|mut px| {
+                    if let Some(r) = corners.filter(|_| !record.maximized()) {
+                        macrust_ui::genie::round_corners(&mut px, record.frame.w as usize, record.frame.h as usize, r);
+                    }
+                    scale::Pour { path, pixels: Some(px), corners }
+                })
+            }
         };
         scale::Item::new(record, self.scale_path(&path, record.frame), pour)
     }
@@ -1286,6 +1267,13 @@ impl App {
         if gone.is_none() {
             // The pictures and the tiles come first: the effect flies to them.
             self.mini_take(windows);
+        }
+        if let (&[h], None, true) = (windows, gone, self.scale.armed() == windows.first().copied()) {
+            let aim = self.dock_key_of(h).and_then(|k| self.aim(&k, h));
+            if self.scale.fire(h, aim, via, since, true) {
+                self.dock_away();
+                return;
+            }
         }
         let eligible = self.scale.enabled && scale::dock_animation_allowed();
         if !eligible && via == "dock" {
@@ -1304,11 +1292,51 @@ impl App {
         self.dock_away();
     }
 
+    /// The button went down on the Dock icon of the app in front: a click will
+    /// minimize its window, so its picture is made now, not at the release.
+    fn dock_stage(&mut self) {
+        let Some(key) = self.dock.pressed_key().map(str::to_string) else { return };
+        let app = self.targets.get(&key).filter(|t| matches!(t.special, Special::None)).and_then(|t| t.app.clone());
+        let Some(app) = self.fg_app().filter(|f| Some(&f.key) == app.as_ref()) else { return };
+        let mut shown = app.windows.iter().copied().filter(|&w| !winops::is_minimized(w));
+        let (Some(h), None) = (shown.next(), shown.next()) else { return };
+        if self.scale.busy(h) || !self.scale.session() || self.settings.minimize_effect != "genie" {
+            return;
+        }
+        self.mini_stage(h);
+        if let Some(it) = self.minimize_item(&key, h, None) {
+            let s = self.dock_screen();
+            self.scale.stage(it, (s.w, s.h));
+        }
+    }
+
     /// The Dock keeps the place of a window that is flying in or out empty.
     fn dock_away(&mut self) {
         let keys = self.scale.playing().into_iter().map(|h| minimized::tile_key(hwnd_from_isize(h))).collect();
         if self.dock.set_away(keys) {
             self.dock_s.dirty = true;
+        }
+    }
+
+    /// Windows that have arrived: their tiles go, and a full-screen one can
+    /// be seen for what it is.
+    fn landed(&mut self) {
+        let flying = self.scale.playing();
+        let (still, back): (Vec<_>, Vec<_>) = std::mem::take(&mut self.returning).into_iter().partition(|&h| flying.contains(&super::util::hwnd_to_isize(h)));
+        self.returning = still;
+        for &h in back.iter().filter(|&&h| !winops::is_minimized(h)) {
+            self.mini_event(h, false, 0);
+        }
+        if flying.is_empty() {
+            self.observe_fullscreen(true);
+        }
+    }
+
+    /// Brings `h` to the front, out of the Dock if it is in there.
+    fn bring(&mut self, h: HWND) {
+        match self.dock_key_of(h).filter(|_| winops::is_minimized(h)) {
+            Some(key) => self.restore_windows(&key, &[h]),
+            None => winops::activate(h),
         }
     }
 
@@ -1356,9 +1384,11 @@ impl App {
     /// `tick` is the event's GetTickCount.
     fn minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
         let quiet = self.mini_quiet(h);
-        self.mini_event(h, start, tick);
-        if super::files::owns_window(h) {
-            return;
+        if !start && self.scale.busy(h) {
+            // Back already, but still flying out of its tile.
+            self.returning.push(h);
+        } else {
+            self.mini_event(h, start, tick);
         }
         if !start {
             self.scale.restored_elsewhere(h);
@@ -1373,7 +1403,7 @@ impl App {
             trace(format!("minimize event of the armed window, handled {late} ms after it"));
             self.mini_adopt(h);
             let aim = self.dock_key_of(h).and_then(|k| self.aim(&k, h));
-            self.scale.fire(h, aim, "minimize event (armed)", Instant::now());
+            self.scale.fire(h, aim, "minimize event (armed)", Instant::now(), false);
             minbutton::set_armed(None);
             return;
         }
@@ -1413,7 +1443,7 @@ impl App {
             WindowFromPoint,
         };
         let h = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        if h.is_invalid() || tracker::window_pid(h) == self.own_pid || super::files::owns_window(h) || self.dock_key_of(h).is_none() {
+        if h.is_invalid() || tracker::window_pid(h) == self.own_pid || self.dock_key_of(h).is_none() {
             return None;
         }
         let lp = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize);
@@ -1458,6 +1488,7 @@ impl App {
             return "already on its way".into();
         }
         let Some(key) = self.dock_key_of(h) else { return "no Dock icon".into() };
+        self.mini_stage(h);
         let Some(item) = self.minimize_item(&key, h, None) else { return "no picture or path".into() };
         let s = self.dock_screen();
         let armed = self.scale.arm(item, (s.w, s.h));
@@ -1476,7 +1507,7 @@ impl App {
         let on = self.hit_test(x, y).is_some_and(|(at, hit)| at == h && hit == HTMINBUTTON);
         if on {
             let aim = self.minimize_aim(h);
-            if self.scale.fire(h, aim, "title-bar button", since) {
+            if self.scale.fire(h, aim, "title-bar button", since, false) {
                 return true;
             }
         }
@@ -1508,18 +1539,15 @@ impl App {
         let h = unsafe { (*info).hwnd };
         let Some(key) = self.dock_key_of(h) else { return LRESULT(0) };
         let iconic = winops::is_minimized(h);
-        let finder = super::files::owns_window(h);
         trace(format!("Windows asks for the minimize rect of a {} window", if iconic { "minimized" } else { "shown" }));
-        // Finder's own Dock command handles its transition; we still answer
-        // the rectangle below for any ordinary native taskbar command.
-        if !finder && !iconic && self.scale.session() && !self.scale.busy(h) && !self.fullscreen && !self.mini_quiet(h) {
+        if !iconic && self.scale.session() && !self.scale.busy(h) && !self.fullscreen && !self.mini_quiet(h) {
             let since = Instant::now();
             let s = self.dock_screen();
             let armed = self.scale.armed() == Some(h)
                 || self.minimize_item(&key, h, None).is_some_and(|it| self.scale.arm(it, (s.w, s.h)));
             if armed {
                 let aim = self.minimize_aim(h);
-                self.scale.fire(h, aim, "shell hook", since);
+                self.scale.fire(h, aim, "shell hook", since, false);
             }
             minbutton::set_armed(None);
         }
@@ -1842,7 +1870,7 @@ impl App {
                     winops::raise(w);
                 }
                 if let Some(&w) = fg_windows.first() {
-                    winops::activate(w);
+                    self.bring(w);
                 }
             }
             t if t >= menus::T_COMMAND_BASE => self.run_command(t),
@@ -1859,9 +1887,9 @@ impl App {
         }
     }
 
-    fn pick_window(&self, tag: u32) {
+    fn pick_window(&mut self, tag: u32) {
         if let Some(&w) = self.menu_windows.get((tag - T_WINDOW_BASE) as usize) {
-            winops::activate(w);
+            self.bring(w);
         }
     }
 
@@ -2570,6 +2598,7 @@ impl App {
                 } else if is_dock {
                     self.dock.mouse_down(x, y);
                     self.dock_s.dirty = true;
+                    self.dock_stage();
                 } else if is_spot {
                     if !self.spot.events.is_empty() {
                         self.pump_search_events();
@@ -2589,6 +2618,9 @@ impl App {
                 } else if is_dock {
                     self.dock.mouse_up(x, y);
                     self.dock_s.dirty = true;
+                    if !matches!(self.dock.events.last(), Some(DockEvent::Click(_))) {
+                        self.scale.disarm();
+                    }
                 } else if is_menu && let Some(m) = &mut self.menu {
                     m.mouse_up(x, y);
                     self.menu_s.dirty = true;
@@ -2762,6 +2794,7 @@ impl App {
             scale::WM_APP_SCALE => {
                 self.scale.on_message();
                 self.dock_away();
+                self.landed();
             }
             minimized::WM_APP_SHOT => self.mini_shots(),
             WM_APP_PRESS => {

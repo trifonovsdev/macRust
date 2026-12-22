@@ -3,6 +3,7 @@
 mod app;
 mod appmenu;
 mod capture;
+mod cloak;
 mod catalog;
 mod config;
 mod files;
@@ -116,6 +117,7 @@ pub fn run() {
             workarea::release();
             system::restore_taskbar();
             native_anim::release_min_animate();
+            cloak::recover();
             alert(&format!(
                 "macRust stopped because of an error:\n\n{info}\n\nDetails: {}",
                 util::data_dir().join("log.txt").display()
@@ -127,12 +129,14 @@ pub fn run() {
         system::watch(pid);
         workarea::release();
         native_anim::release_min_animate();
+        cloak::recover();
         return;
     }
     if has("--restore") {
         workarea::release();
         system::restore_taskbar();
         native_anim::release_min_animate();
+        cloak::recover();
         return;
     }
     if has("--install") {
@@ -200,6 +204,7 @@ pub fn run() {
     workarea::release();
     // The same for Windows' minimize animation.
     native_anim::release_min_animate();
+    cloak::recover();
     log(format!("starting {}", env!("CARGO_PKG_VERSION")));
     register_class();
     let app = App::new();
@@ -208,6 +213,7 @@ pub fn run() {
 
     let mut msg = MSG::default();
     let mut fast_flushes = 0u32;
+    let mut last_flush = Instant::now();
     loop {
         let animating = with_app(|a| a.animating()).unwrap_or(false);
         if animating {
@@ -223,10 +229,13 @@ pub fn run() {
                 }
             }
             with_app(|a| a.frame());
-            let t = Instant::now();
-            if unsafe { DwmFlush() }.is_err() || t.elapsed() < Duration::from_micros(1500) {
+            let flushed = unsafe { DwmFlush() }.is_ok();
+            let frame = std::mem::replace(&mut last_flush, Instant::now()).elapsed();
+            if !flushed || frame < Duration::from_micros(1500) {
                 // DwmFlush returned without waiting (no composition pending):
-                // pace by hand so a spinning loop does not burn a core.
+                // pace by hand so a spinning loop does not burn a core. The
+                // whole frame counts: at 240 Hz one that took 3 ms to draw
+                // leaves a wait of 1 ms.
                 fast_flushes += 1;
                 if fast_flushes > 2 {
                     std::thread::sleep(Duration::from_millis(7));

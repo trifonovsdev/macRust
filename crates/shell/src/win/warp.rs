@@ -6,9 +6,13 @@
 //! The surface is a DirectComposition swap chain in a click-through window
 //! just below the Dock, so nothing is copied through the CPU after the
 //! picture has been uploaded once. Lives on the scale thread (`scale.rs`).
+//!
+//! Pacing: the swap chain has a frame latency waitable object, signalled once
+//! it can take a frame for the next composition. Every present takes exactly
+//! one signal: more would queue frames and the picture would trail its clock.
 
 use macrust_ui::genie::{self, Frame, Path};
-use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
@@ -20,10 +24,11 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain2,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LWA_ALPHA, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED,
@@ -109,7 +114,11 @@ pub(super) struct Warp {
     shown: bool,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    swap: IDXGISwapChain1,
+    swap: IDXGISwapChain2,
+    /// Signalled when the swap chain can take a frame.
+    pub ready: HANDLE,
+    /// `ready` was waited for and no frame has been presented since.
+    pub credit: bool,
     target: ID3D11RenderTargetView,
     constants: ID3D11Buffer,
     // They keep the composition alive.
@@ -209,9 +218,9 @@ impl Warp {
             )
             .map_err(say("device"))?;
             let (device, ctx) = (none(device, "device")?, none(ctx, "context")?);
-            let dxgi: IDXGIDevice1 = device.cast().map_err(say("dxgi"))?;
-            // One frame in flight: the picture must not trail the clock.
-            let _ = dxgi.SetMaximumFrameLatency(1);
+            let dxgi: IDXGIDevice = device.cast().map_err(say("dxgi"))?;
+            // Before the drawing of busy programs: it is little and short.
+            let _ = dxgi.SetGPUThreadPriority(7);
             let factory: IDXGIFactory2 = dxgi.GetAdapter().and_then(|a| a.GetParent()).map_err(say("factory"))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0 as u32,
@@ -223,9 +232,15 @@ impl Warp {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForComposition(&device, &desc, None).map_err(say("swap chain"))?;
+            let swap: IDXGISwapChain2 = factory
+                .CreateSwapChainForComposition(&device, &desc, None)
+                .and_then(|s| s.cast())
+                .map_err(say("swap chain"))?;
+            // One frame in flight: the picture must not trail the clock.
+            swap.SetMaximumFrameLatency(1).map_err(say("frame latency"))?;
             let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(say("back buffer"))?;
             let mut target = None;
             device.CreateRenderTargetView(&back, None, Some(&mut target)).map_err(say("target"))?;
@@ -299,6 +314,10 @@ impl Warp {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
+            let ready = swap.GetFrameLatencyWaitableObject();
+            if ready.is_invalid() {
+                return Err("frame latency: no object".into());
+            }
             Ok(Warp {
                 hwnd,
                 origin,
@@ -307,6 +326,8 @@ impl Warp {
                 device,
                 ctx,
                 swap,
+                ready,
+                credit: false,
                 target: none(target, "target")?,
                 constants: none(constants, "constants")?,
                 _comp: (comp, root, visual),
@@ -343,9 +364,15 @@ impl Warp {
         }
     }
 
-    /// Draws and presents one frame; false when the device is gone.
-    pub fn draw(&self, shots: &[Shot]) -> bool {
+    /// Draws and presents one frame; false when the device is gone. Waits
+    /// for the swap chain first if the caller has not (`credit`).
+    pub fn draw(&mut self, shots: &[Shot]) -> bool {
+        /// Longer than a frame at 30 Hz. A hidden surface may never signal.
+        const WAIT_MS: u32 = 40;
         unsafe {
+            if !std::mem::take(&mut self.credit) {
+                WaitForSingleObject(self.ready, WAIT_MS);
+            }
             self.ctx.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
             self.ctx.ClearRenderTargetView(&self.target, &[0.0; 4]);
             for shot in shots {
@@ -369,7 +396,7 @@ impl Warp {
                 self.ctx.RSSetScissorRects(Some(&[area]));
                 self.ctx.Draw(3, 0);
             }
-            self.swap.Present(0, DXGI_PRESENT(0)).is_ok()
+            self.swap.Present(1, DXGI_PRESENT(0)).is_ok()
         }
     }
 
@@ -402,15 +429,16 @@ impl Warp {
         self.shown
     }
 
-    /// Hides the surface, then empties it: shown again, it must not flash the
-    /// last frame of the run before.
+    /// Empties the surface, then hides it: shown again, it must not flash the
+    /// last frame of the run before. In this order because the swap chain of
+    /// a hidden window may not take a frame.
     pub fn hide(&mut self) {
         if self.shown {
+            self.draw(&[]);
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.shown = false;
-            self.draw(&[]);
         }
     }
 }
@@ -418,6 +446,7 @@ impl Warp {
 impl Drop for Warp {
     fn drop(&mut self) {
         unsafe {
+            let _ = CloseHandle(self.ready);
             let _ = DestroyWindow(self.hwnd);
         }
     }

@@ -241,7 +241,8 @@ impl App {
     /// New screen content under a visible glass surface redraws its glass.
     pub(super) fn backdrop_tick(&mut self) {
         let t = Instant::now();
-        if t < self.x.backdrop_next {
+        // An effect is playing: the copies would cost it frames.
+        if t < self.x.backdrop_next || !self.scale.playing().is_empty() {
             return;
         }
         let glass = [&self.dock_s, &self.menu_s, &self.x.cc_s, &self.x.nc_s, &self.x.wifi_s, &self.x.banner_s];
@@ -898,7 +899,7 @@ impl App {
         match app {
             Some(a) => {
                 let w = a.windows.iter().copied().find(|&w| !super::winops::is_minimized(w)).unwrap_or(a.windows[0]);
-                super::winops::activate(w);
+                self.bring(w);
             }
             None => system::open(&app_parse_name(&t.app_id)),
         }
