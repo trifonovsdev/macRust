@@ -133,6 +133,7 @@
 | `hide_taskbar` | `true` | Скрывать панель задач, пока macRust работает |
 | `appearance` | `auto` | `auto`, `light` или `dark` |
 | `tray_icons` | `true` | Значки трея в строке меню |
+| `show_desktop_button` | `true` | Полоска у правого края строки меню, которая показывает рабочий стол |
 | `banners` | `true` | Баннеры новых уведомлений |
 | `volume_hud` | `true` | Индикатор macRust для клавиш громкости |
 | `app_switcher` | `true` | Alt+Tab от macRust |

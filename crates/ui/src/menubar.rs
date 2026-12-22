@@ -27,6 +27,9 @@ pub enum BarItem {
     Tray(u64),
     /// Opens the Notification Center.
     Clock,
+    /// The strip at the very edge of the screen that shows the desktop, as
+    /// at the end of the Windows taskbar. macOS has no such button.
+    Desktop,
 }
 
 impl BarItem {
@@ -89,6 +92,10 @@ const CAPSULE_H: f32 = 19.5;
 const STATUS_GAP: f32 = 20.0;
 const CLOCK_RIGHT: f32 = 18.5;
 const DATE_TIME_GAP: f32 = 8.5;
+/// The Show Desktop strip: a hairline and the space up to the screen's edge,
+/// clear of the clock's text.
+const DESKTOP_W: f32 = 10.0;
+const LINE_H: f32 = 12.0;
 /// The recording dot sits right of the Control Center glyph.
 const DOT: f32 = 4.5;
 const DOT_GAP: f32 = 5.0;
@@ -137,6 +144,7 @@ pub struct MenuBar {
     lit: Option<BarItem>,
     dark_text: bool,
     tray: Vec<TrayItem>,
+    desktop_button: bool,
     pub events: Vec<BarEvent>,
 }
 
@@ -154,6 +162,7 @@ impl MenuBar {
             lit: None,
             dark_text: true,
             tray: Vec::new(),
+            desktop_button: false,
             events: Vec::new(),
         }
     }
@@ -161,6 +170,11 @@ impl MenuBar {
     pub fn set_screen(&mut self, w: f32, scale: f32, ctx: &Ctx) {
         self.width = w;
         self.scale = scale;
+        self.relayout(ctx);
+    }
+
+    pub fn set_desktop_button(&mut self, on: bool, ctx: &Ctx) {
+        self.desktop_button = on;
         self.relayout(ctx);
     }
 
@@ -279,7 +293,12 @@ impl MenuBar {
         }
         let right = self.width - CLOCK_RIGHT * s;
         let half = STATUS_GAP * s / 2.0;
-        items.push(Slot { item: BarItem::Clock, a: right - cw - half, b: self.width, c0: right - cw, c1: right });
+        let mut edge = self.width;
+        if self.desktop_button {
+            edge -= (DESKTOP_W * s).round();
+            items.push(Slot { item: BarItem::Desktop, a: edge, b: f32::INFINITY, c0: edge, c1: self.width });
+        }
+        items.push(Slot { item: BarItem::Clock, a: right - cw - half, b: edge, c0: right - cw, c1: right });
         let mut r = right - cw - if self.status.mic || self.status.camera { DOT_CLOCK_GAP * s + DOT * s + DOT_GAP * s } else { STATUS_GAP * s };
         let push = |item: BarItem, w: f32, items: &mut Vec<Slot>, r: &mut f32| {
             // Whole-pixel left edges keep 1x glyphs and tray icons crisp.
@@ -415,6 +434,19 @@ impl MenuBar {
         let mid = base - ctx.text.cap_height(fs) / 2.0 + GLYPH_DROP * s;
         for sl in &self.items {
             let (item, x0, x1) = (sl.item, sl.c0, sl.c1);
+            if item == BarItem::Desktop {
+                let over = self.hover == Some(item);
+                if over {
+                    let wash = if self.pressed == Some(item) { lit_bg } else { faded(lit_bg, 0.6) };
+                    gfx::fill_rect(pm, x0, 0.0, x1 - x0, h, wash);
+                }
+                let line = s.round().max(1.0);
+                let lh = (LINE_H * s).round();
+                if !over {
+                    gfx::fill_rect(pm, x0, ((h - lh) / 2.0).round(), line, lh, faded(fg, 0.35));
+                }
+                continue;
+            }
             let lit = self.open == Some(item) || self.lit == Some(item) || (self.pressed == Some(item) && self.hover == Some(item));
             let ch = (CAPSULE_H * s).round();
             let cy = ((h - ch) / 2.0).round();
@@ -463,7 +495,7 @@ impl MenuBar {
                         }
                     }
                 }
-                BarItem::Privacy => {}
+                BarItem::Privacy | BarItem::Desktop => {}
                 BarItem::Tray(id) => {
                     let item = self.tray.iter().find(|t| t.id == id);
                     let img = item.and_then(|t| if self.dark_text { t.icon_dark.as_ref() } else { t.icon_light.as_ref() });
@@ -507,6 +539,11 @@ impl MenuBar {
         let y = (mid - bh as f32 / 2.0).round() as i32;
         pm.draw_pixmap(x0.round() as i32, y, badge.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
     }
+}
+
+fn faded(mut c: tiny_skia::Color, by: f32) -> tiny_skia::Color {
+    c.apply_opacity(by);
+    c
 }
 
 /// Left and right ends of an image's ink, as fractions of its width.
@@ -596,6 +633,25 @@ mod tests {
             }
             assert_eq!(badge_text("RU"), "РУ");
             assert_eq!(badge_text("EN"), "EN");
+        }
+    }
+
+    #[test]
+    fn the_desktop_strip_ends_at_the_screen_edge_and_leaves_the_clock_alone() {
+        for scale in [1.0, 1.25, 2.0] {
+            let (mut bar, ctx) = bar(scale);
+            let before = slot(&bar, BarItem::Clock);
+            bar.set_desktop_button(true, &ctx);
+            let (clock, strip) = (slot(&bar, BarItem::Clock), slot(&bar, BarItem::Desktop));
+            assert_eq!((clock.c0, clock.c1), (before.c0, before.c1));
+            assert_eq!(clock.b, strip.a);
+            assert!(strip.a > clock.c1 + 6.0 * scale);
+            // The last pixel of the bar's top right corner hits it.
+            let x = 1920.0 * scale - 1.0;
+            bar.mouse_down(x, 0.0);
+            bar.mouse_move(x, 0.0);
+            bar.mouse_up(x, 0.0);
+            assert_eq!(bar.events, vec![BarEvent::Click(BarItem::Desktop)]);
         }
     }
 

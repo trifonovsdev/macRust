@@ -67,6 +67,8 @@ pub struct Settings {
     pub app_switcher: bool,
     /// Ctrl+Up and Ctrl+Down open Mission Control and App Exposé.
     pub mission_keys: bool,
+    /// The Show Desktop strip at the right end of the menu bar.
+    pub desktop_button: bool,
     /// Top left, top right, bottom left, bottom right.
     pub hot_corners: [Action; 4],
 }
@@ -92,6 +94,7 @@ impl Default for Settings {
             volume_hud: true,
             app_switcher: true,
             mission_keys: true,
+            desktop_button: true,
             hot_corners: [Action::None; 4],
         }
     }
@@ -158,6 +161,7 @@ pub fn load_settings() -> Settings {
             "file_manager" => s.file_manager = v != "explorer",
             "app_switcher" => s.app_switcher = b,
             "mission_control_keys" => s.mission_keys = b,
+            "show_desktop_button" => s.desktop_button = b,
             "hot_corner_tl" | "hot_corner_tr" | "hot_corner_bl" | "hot_corner_br" => {
                 let i = ["tl", "tr", "bl", "br"].iter().position(|c| k.ends_with(c)).unwrap_or(0);
                 s.hot_corners[i] = Action::parse(v).unwrap_or(s.hot_corners[i]);
@@ -215,6 +219,7 @@ pub fn save_settings(s: &Settings) {
     put("the volume keys show macRust's indicator", "volume_hud", &s.volume_hud);
     put("macOS-style Alt+Tab (app switcher)", "app_switcher", &s.app_switcher);
     put("Ctrl+Up: Mission Control, Ctrl+Down: the front app's windows", "mission_control_keys", &s.mission_keys);
+    put("the strip at the right end of the menu bar shows the desktop", "show_desktop_button", &s.desktop_button);
     put("hot corners: none | mission | app_windows | desktop | lock | notifications", "hot_corner_tl", &s.hot_corners[0].name());
     put("", "hot_corner_tr", &s.hot_corners[1].name());
     put("", "hot_corner_bl", &s.hot_corners[2].name());

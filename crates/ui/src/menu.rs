@@ -388,6 +388,31 @@ impl PopupMenu {
         }
     }
 
+    /// Opens the open submenu again, with the rows it has now.
+    pub fn reopen_submenu(&mut self, keyboard: bool) {
+        if let Some(row) = self.sub {
+            self.open_sub(row, keyboard);
+        }
+    }
+
+    /// Selects the next row that starts with `c`, as macOS menus do.
+    pub fn type_select(&mut self, c: char) {
+        if self.closing.is_some() || self.flash.is_some() {
+            return;
+        }
+        let n = self.entries.len();
+        let from = self.hover.map_or(0, |h| h + 1);
+        let hit = (0..n).map(|i| (from + i) % n).find(|&i| {
+            let e = &self.entries[i];
+            e.enabled && !e.separator && e.label.to_lowercase().starts_with(&c.to_lowercase().to_string())
+        });
+        if let Some(i) = hit {
+            self.hover = Some(i);
+            self.reveal_row(i);
+            self.sync_sub(true);
+        }
+    }
+
     /// The row that carries `tag`.
     pub fn row_of(&self, tag: u32) -> Option<usize> {
         self.entries.iter().position(|e| e.tag == tag)
@@ -575,6 +600,8 @@ impl PopupMenu {
                     None => selectable[selectable.len() - 1],
                 })
             }
+            Key::Home => self.hover = selectable.first().copied(),
+            Key::End => self.hover = selectable.last().copied(),
             Key::Enter | Key::Right => {
                 if let Some(h) = self.hover {
                     if self.entries[h].has_submenu() {
@@ -586,7 +613,7 @@ impl PopupMenu {
             }
             _ => {}
         }
-        if matches!(key, Key::Down | Key::Up)
+        if matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
             && let Some(h) = self.hover
         {
             self.reveal_row(h);
@@ -787,6 +814,22 @@ mod tests {
         assert!(m.mouse_up(x, y) && m.flash.is_none());
         m.set_children(m.row_of(7).unwrap(), vec![MenuEntry::item("Notes", 8)]);
         assert_eq!(m.entry(0).unwrap().children.len(), 1);
+    }
+
+    #[test]
+    fn typing_walks_through_rows_with_that_letter() {
+        let rows = ["Copy", "Compress", "Rename", "Cut"].iter().enumerate().map(|(i, l)| MenuEntry::item(*l, i as u32).enabled(i != 1));
+        let mut m = PopupMenu::new(rows.collect(), 0, 1.0, &ctx());
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            m.type_select('c');
+            seen.push(m.hover);
+        }
+        assert_eq!(seen, [Some(0), Some(3), Some(0)]);
+        m.type_select('z');
+        assert_eq!(m.hover, Some(0));
+        m.key(Key::End);
+        assert_eq!(m.hover, Some(3));
     }
 
     #[test]

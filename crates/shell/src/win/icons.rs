@@ -41,7 +41,7 @@ pub fn load(parse_name: &str, size: i32, thumbnail: bool) -> Option<Rgba> {
     }
 }
 
-unsafe fn read_bitmap(hbmp: HBITMAP) -> Option<Rgba> {
+pub(super) unsafe fn read_bitmap(hbmp: HBITMAP) -> Option<Rgba> {
     unsafe {
         let mut bm = BITMAP::default();
         if GetObjectW(hbmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut BITMAP as *mut _)) == 0 {

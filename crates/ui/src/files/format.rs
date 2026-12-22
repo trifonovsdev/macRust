@@ -136,6 +136,20 @@ pub fn group(n: usize, ru: bool) -> String {
     out
 }
 
+/// `name` cut in the middle to at most `max` characters, so its start and
+/// extension stay readable.
+pub fn shorten(name: &str, max: usize) -> String {
+    let n = name.chars().count();
+    if n <= max {
+        return name.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let tail = keep / 2;
+    let head: String = name.chars().take(keep - tail).collect();
+    let end: String = name.chars().skip(n - tail).collect();
+    format!("{}…{}", head.trim_end(), end.trim_start())
+}
+
 /// Status bar: «12 объектов, 120,5 ГБ доступно», «Выбрано 2 из 12, …».
 pub fn status(total: usize, selected: usize, free: Option<u64>, ru: bool) -> String {
     let count = if ru {

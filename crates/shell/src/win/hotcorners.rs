@@ -31,7 +31,8 @@ pub(super) struct State {
     corners: Vec<Corner>,
 }
 
-fn show_desktop() {
+/// Win+D: hides every window, or brings them back.
+pub(super) fn show_desktop() {
     let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } },
