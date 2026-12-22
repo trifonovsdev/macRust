@@ -174,6 +174,8 @@ foreach ($name in 'old-out', 'old-again', 'old-third') {
   Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
   Film $name { Tap }
   Note "back: $([Film]::State($pad))"
+  Click 20 12; Start-Sleep 1; Keys @($UP); Keys @($UP); Keys @($ENTER); Start-Sleep 4
+  Copy-Item (Join-Path $data 'report/events.txt') (Join-Path $Out "$name-events.txt") -ErrorAction Continue
 }
 # Killed while the window is behind its cloak.
 Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1; Tap; Start-Sleep 2
