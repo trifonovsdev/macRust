@@ -43,6 +43,10 @@ fn kind_bonus(k: Kind) -> i32 {
     }
 }
 
+/// A letters-in-order match scores 260 and up to 12 per letter; a word of the
+/// name that begins with the query, 650 or more.
+const WORD_MATCH: i32 = 650;
+
 /// Scores a lowercase `name` against a lowercase query; `None` = no match.
 fn score(name: &str, q: &str, words: &[&str], fuzzy: bool) -> Option<i32> {
     if name == q {
@@ -58,7 +62,7 @@ fn score(name: &str, q: &str, words: &[&str], fuzzy: bool) -> Option<i32> {
     if words.len() > 1 {
         let name_words: Vec<&str> = name.split(is_boundary).filter(|w| !w.is_empty()).collect();
         if words.iter().all(|w| name_words.iter().any(|nw| nw.starts_with(w))) {
-            return Some(650);
+            return Some(WORD_MATCH);
         }
     }
     if fuzzy {
@@ -123,8 +127,12 @@ impl Index {
         }
         let words: Vec<&str> = q.split_whitespace().collect();
         let mut hits: Vec<(i32, usize)> = Vec::new();
+        let app = |e: &Entry| matches!(e.kind, Kind::App | Kind::Setting);
+        // Scattered letters only help when no app or setting has the word:
+        // beside "Paint", "paint" would also list "pgAdmin documentation".
+        let named = self.entries.iter().any(|e| app(e) && score(&e.lower, &q, &words, false).is_some_and(|s| s >= WORD_MATCH));
         for (i, e) in self.entries.iter().enumerate() {
-            let fuzzy = matches!(e.kind, Kind::App | Kind::Setting) && q.chars().count() >= 2;
+            let fuzzy = !named && app(e) && q.chars().count() >= 2;
             if let Some(s) = score(&e.lower, &q, &words, fuzzy) {
                 let len_penalty = (e.lower.chars().count() as i32 / 4).min(30);
                 hits.push((s + kind_bonus(e.kind) - len_penalty, i));
@@ -303,6 +311,15 @@ mod tests {
         assert_eq!(ix.get(r[0]).name, "Visual Studio Code");
         let r = ix.search("studio code", 10);
         assert_eq!(ix.get(r[0]).name, "Visual Studio Code");
+    }
+
+    #[test]
+    fn scattered_letters_do_not_join_a_named_app() {
+        let mut ix = Index::default();
+        ix.push(Entry::new("Paint", "a", Kind::App));
+        ix.push(Entry::new("pgAdmin documentation", "b", Kind::App));
+        assert_eq!(ix.search("paint", 10).len(), 1);
+        assert_eq!(ix.search("pgdoc", 10).len(), 1);
     }
 
     #[test]

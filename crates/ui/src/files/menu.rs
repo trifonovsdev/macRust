@@ -201,8 +201,8 @@ pub struct ShellRow {
 }
 
 /// Commands our own menu already has.
-const OURS: [&str; 12] =
-    ["open", "delete", "rename", "copy", "cut", "paste", "pastelink", "properties", "link", "copyaspath", "eject", "windows.modernshare"];
+const OURS: [&str; 13] =
+    ["open", "delete", "rename", "copy", "cut", "paste", "pastelink", "properties", "link", "copyaspath", "eject", "openas", "windows.modernshare"];
 
 /// The label without its mnemonic, and the shortcut after the tab.
 pub fn split_label(text: &str) -> (String, String) {

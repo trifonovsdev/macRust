@@ -300,13 +300,26 @@ pub fn app_name(cache: &mut HashMap<String, String>, exe: &str, aumid: Option<&s
     app_name_with(cache, exe, aumid, None)
 }
 
+/// `app_name` of the app that owns the window `h`.
+pub fn window_app_name(cache: &mut HashMap<String, String>, h: HWND, exe: &str, aumid: Option<&str>) -> String {
+    if let Some(n) = cache.get(&app_key(exe, aumid)) {
+        return n.clone();
+    }
+    app_name_with(cache, exe, aumid, relaunch(h).1.as_deref())
+}
+
 fn app_name_with(cache: &mut HashMap<String, String>, exe: &str, aumid: Option<&str>, fallback: Option<&str>) -> String {
     let key = app_key(exe, aumid);
     if let Some(n) = cache.get(&key) {
         return n.clone();
     }
-    // Our file manager is an unregistered id: name it ourselves.
-    if aumid.is_some_and(|a| a.eq_ignore_ascii_case(super::files::AUMID)) {
+    // Our file manager is an unregistered id: name it ourselves. The dialogs
+    // Windows opens for it (Properties) carry no id at all.
+    let finder = match aumid {
+        Some(a) => a.eq_ignore_ascii_case(super::files::AUMID),
+        None => std::env::current_exe().is_ok_and(|own| own.to_string_lossy().eq_ignore_ascii_case(exe)),
+    };
+    if finder {
         cache.insert(key, super::files::APP_NAME.to_string());
         return super::files::APP_NAME.to_string();
     }

@@ -1034,12 +1034,17 @@ impl App {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
         if tracker::is_desktop_class(&tracker::class_name(root)) {
             self.fg = None;
-            self.fg_name = tracker::app_name(&mut self.names, &format!("{windir}\\explorer.exe"), None);
+            // The desktop is Finder's on a Mac.
+            self.fg_name = if self.settings.file_manager {
+                super::files::APP_NAME.to_string()
+            } else {
+                tracker::app_name(&mut self.names, &format!("{windir}\\explorer.exe"), None)
+            };
         } else {
             self.fg = Some(root);
             self.genie.note_window(root);
             let (exe, aumid) = tracker::identify(root);
-            self.fg_name = exe.as_deref().map(|e| tracker::app_name(&mut self.names, e, aumid.as_deref())).unwrap_or_default();
+            self.fg_name = exe.as_deref().map(|e| tracker::window_app_name(&mut self.names, root, e, aumid.as_deref())).unwrap_or_default();
             if let Some(exe) = &exe {
                 let name = self.fg_name.clone();
                 self.apps_note_foreground(exe, aumid.as_deref(), &name);
