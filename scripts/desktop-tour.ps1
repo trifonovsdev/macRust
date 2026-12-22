@@ -62,13 +62,18 @@ $W = [Desk]::GetSystemMetrics(0); $H = [Desk]::GetSystemMetrics(1)
 "screen $W x $H"
 $script:n = 0
 
+$jpeg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+$quality = [System.Drawing.Imaging.EncoderParameters]::new(1)
+$quality.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]92)
 function Shot([string]$name, [int]$wait = 700) {
   Start-Sleep -Milliseconds $wait
   $b = [System.Drawing.Bitmap]::new($W, $H)
   $g = [System.Drawing.Graphics]::FromImage($b)
   $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
   $file = '{0:d2}-{1}' -f $script:n++, $name
-  $b.Save((Join-Path $Out "$file.png")); $b.Dispose()
+  # The README's pictures stay lossless; the rest are only looked at.
+  if ($name -like 'pic-*') { $b.Save((Join-Path $Out "$file.png")) } else { $b.Save((Join-Path $Out "$file.jpg"), $jpeg, $quality) }
+  $b.Dispose()
   "## $file`n$([Desk]::Windows())" | Add-Content (Join-Path $Out 'windows.txt')
   if (-not (Get-Process -Id $shell.Id -ErrorAction SilentlyContinue)) { throw "macRust is gone at $file" }
 }
