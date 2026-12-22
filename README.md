@@ -139,7 +139,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 
 Choose **System Settings…** in the menu at the left end of the menu bar, press <kbd>Ctrl</kbd>+<kbd>,</kbd> in Finder or run `macrust.exe --settings`. Changes apply at once.
 
-![The Desktop & Dock page of the settings window](docs/settings.png)
+<p align="center"><img src="docs/settings.png" alt="The Desktop & Dock page of the settings window" width="700"></p>
 
 The window writes `%APPDATA%\macRust\settings.txt`. You can also edit the file by hand and restart macRust.
 
