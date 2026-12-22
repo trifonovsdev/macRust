@@ -68,6 +68,8 @@ public static class Film {
 '@
 
 $Out = (Resolve-Path $Out).Path
+$film = [System.Drawing.Imaging.EncoderParameters]::new(1)
+$film.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]75)
 function Note([string]$text) { $text | Tee-Object -Append (Join-Path $Out 'minimize.txt') | Out-Host }
 # Films the desktop for `ms` after `act`, times counted from the act.
 function Film([string]$name, [scriptblock]$act, [int]$ms = 1000) {
@@ -75,7 +77,7 @@ function Film([string]$name, [scriptblock]$act, [int]$ms = 1000) {
   $t = [Film]::Now(); & $act; Start-Sleep -Milliseconds $ms
   $n = [Film]::Stop((Join-Path $Out $name), $t)
   Get-ChildItem (Join-Path $Out "$name-*.bmp") | ForEach-Object {
-    $b = [System.Drawing.Bitmap]::new($_.FullName); $b.Save(($_.FullName -replace 'bmp$', 'jpg'), $jpeg, $quality); $b.Dispose()
+    $b = [System.Drawing.Bitmap]::new($_.FullName); $b.Save(($_.FullName -replace 'bmp$', 'jpg'), $jpeg, $film); $b.Dispose()
     Remove-Item $_.FullName
   }
   Note "$name`: $n frames"
@@ -127,18 +129,6 @@ Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
 Film 'max-out' { Tap }
 Shot 'max-back'
 
-# The other effect, switched while running.
-(Get-Content (Join-Path $data 'settings.txt')) -replace '^minimize_effect = .*', 'minimize_effect = scale' | Set-Content (Join-Path $data 'settings.txt')
-Start-Process $Exe -ArgumentList '--settings'; Start-Sleep 3
-Keys @($DOWN); Shot 'settings-dock'
-Keys @($CTRL, 0x57); Start-Sleep 1; Front
-[Desk]::PlaceFront(300, 140, 900, 620); Start-Sleep 1
-
-Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
-Film 'scale-in' { Tap }
-Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
-Film 'scale-out' { Tap }
-
 # The report has the trace of every run: the last item but one of the menu.
 Click 20 12; Start-Sleep 1; Keys @($UP); Keys @($UP); Shot 'report-item'; Keys @($ENTER); Start-Sleep 5
 Copy-Item (Join-Path $data '*') $Out -Recurse -Force -ErrorAction Continue
@@ -148,7 +138,12 @@ Copy-Item (Join-Path $data '*') $Out -Recurse -Force -ErrorAction Continue
 Click 20 12; Start-Sleep 1; Keys @($UP); Keys @($ENTER); Start-Sleep 5
 Note "after Quit: running $(-not $shell.HasExited), animation $([Film]::Native())"
 if (-not $shell.HasExited) { $shell | Stop-Process -Force; Start-Sleep 4 }
+"version = 9`nauto_update = false`nminimize_effect = scale" | Set-Content (Join-Path $data 'settings.txt')
 $shell = Start-Process $Exe -PassThru; Start-Sleep 8
 Note "started again: animation $([Film]::Native())"
+Point ([Desk]::DockTile(1)) $dock; Start-Sleep 1
+Film 'scale-in' { Tap }
+Point ([Desk]::DockTile(-2)) $dock; Start-Sleep 1
+Film 'scale-out' { Tap }
 $shell | Stop-Process -Force; Start-Sleep 4
 Note "after a kill: animation $([Film]::Native())"

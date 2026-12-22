@@ -124,10 +124,10 @@ const PICTURE_BYTES: usize = 192 << 20;
 const KEY: COLORREF = COLORREF(0x0001_0001);
 /// The UI thread waits at most this long for `arm`. The scale thread
 /// answers within a frame or two (it may be inside DwmFlush).
-const ARM_WAIT: Duration = Duration::from_millis(100);
+const ARM_WAIT: Duration = Duration::from_millis(150);
 /// `fire` runs while the mouse hook holds the release (minbutton.rs gives
-/// it 60 ms in all).
-const FIRE_WAIT: Duration = Duration::from_millis(50);
+/// it 120 ms in all).
+const FIRE_WAIT: Duration = Duration::from_millis(100);
 /// winnt.h TIMER_ALL_ACCESS.
 const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 
@@ -705,6 +705,14 @@ impl Run {
         }
     }
 
+    /// The Dock tile it flies to or from has moved.
+    fn follow(&mut self, icon: genie::Rect) {
+        self.path.icon = Rect { x: icon.x, y: icon.y, w: icon.w, h: icon.h };
+        if let Some(flow) = &mut self.flow {
+            flow.path.icon = icon;
+        }
+    }
+
     fn duration(&self) -> f32 {
         self.flow.as_ref().map_or(scale::DURATION_S, |f| genie::duration(self.dir) - f.from)
     }
@@ -792,6 +800,8 @@ enum Cmd {
     Minimize { items: Vec<Item>, already: bool, via: &'static str, since: Instant },
     Restore { it: Item, activate_from: Option<isize>, since: Instant },
     RestoredElsewhere(HWND),
+    /// Where the window's Dock tile is now.
+    Follow { h: HWND, icon: genie::Rect },
     Shutdown,
 }
 
@@ -1068,6 +1078,11 @@ impl Host {
                 self.runs.retain(|r| !(r.hwnd == h && r.dir == Dir::Minimize && r.waiting.is_none()));
                 if self.runs.len() != before {
                     trace("scale: window restored elsewhere during its minimize, effect dropped");
+                }
+            }
+            Cmd::Follow { h, icon } => {
+                for r in self.runs.iter_mut().filter(|r| r.hwnd == h) {
+                    r.follow(icon);
                 }
             }
             Cmd::Shutdown => return false,
@@ -1560,6 +1575,8 @@ pub struct Scale {
     link: Option<Link>,
     shared: Arc<Mutex<Shared>>,
     parked: VecDeque<DockFrame>,
+    /// Where the tiles of the windows on their way were last said to be.
+    followed: Vec<(isize, genie::Rect)>,
 }
 
 impl Scale {
@@ -1569,7 +1586,7 @@ impl Scale {
         let link = Self::spawn(dock, notify, shared.clone())
             .inspect_err(|e| log(format!("minimize effect: its thread failed to start ({e})")))
             .ok();
-        Scale { enabled: link.is_some(), at: Place::default(), link, shared, parked: VecDeque::new() }
+        Scale { enabled: link.is_some(), at: Place::default(), link, shared, parked: VecDeque::new(), followed: Vec::new() }
     }
 
     fn spawn(dock: HWND, notify: HWND, shared: Arc<Mutex<Shared>>) -> Result<Link, String> {
@@ -1780,6 +1797,17 @@ impl Scale {
         if self.busy(h) || lock(&self.shared).pictures.contains(&hwnd_to_isize(h)) {
             self.send(Cmd::RestoredElsewhere(h), (0, 0));
         }
+    }
+
+    /// The Dock moves its tiles (magnification, a tile sliding in) while
+    /// windows fly to and from them: `tiles` are those windows' tiles now.
+    pub fn follow(&mut self, tiles: Vec<(isize, genie::Rect)>) {
+        for &(h, icon) in &tiles {
+            if !self.followed.contains(&(h, icon)) {
+                self.send(Cmd::Follow { h: hwnd_from_isize(h), icon }, (0, 0));
+            }
+        }
+        self.followed = tiles;
     }
 
     pub fn playing(&self) -> Vec<isize> {

@@ -62,7 +62,7 @@ function Push([int]$x, [int]$y) {
 
 # A signed virtual display driver, on this throwaway machine only.
 $zip = Join-Path $env:RUNNER_TEMP 'usbmmidd.zip'
-Invoke-WebRequest 'https://www.amyuni.com/downloads/usbmmidd_v2.zip' -OutFile $zip
+Invoke-WebRequest 'https://www.amyuni.com/downloads/usbmmidd_v2.zip' -MaximumRetryCount 5 -RetryIntervalSec 10 -ConnectionTimeoutSeconds 20 -OutFile $zip
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'The display driver download is not the expected file.' }
 Expand-Archive $zip $env:RUNNER_TEMP -Force
 Push-Location (Join-Path $env:RUNNER_TEMP 'usbmmidd_v2')
