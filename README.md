@@ -52,6 +52,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 - **Window menu:** minimize, zoom, center, move to a half of the screen, and a list of the app's windows.
 - Keyboard layout, battery, a Wi-Fi menu with nearby networks, and a clock.
 - An orange dot while an app uses the microphone, a green one while it uses the camera.
+- **Show Desktop:** a thin strip at the right end of the bar, where Windows has it. One click hides every window, another brings them back.
 - A menu bar on every monitor, at that monitor's scale. The bars of inactive monitors are dimmed.
 
 ### Dock
@@ -84,7 +85,10 @@ Updates install themselves at the next start. A build that fails to start is rol
 
 ![Finder in column view](docs/finder.png)
 
+![The right-click menu of a picture in Finder](docs/context-menu.png)
+
 - Icons, list and columns, a preview pane, and Quick Look on <kbd>Space</kbd>.
+- **Its own right-click menu**, with Tahoe's order and icons: Open With, Get Info, Rename, Compress, Duplicate, Make Alias, Quick Look, Share. What other programs add to the Windows menu is under **More Actions**, and **Show Windows Menu** opens the original.
 - Search in the folder and its subfolders.
 - Undo for moves, renames and new folders, duplicate, copy as path, new folder with the selection.
 - It opens folders in place of Explorer. Set `file_manager = explorer` to keep Explorer, or run `macrust.exe --files` to use only the Finder, without the rest of the desktop.
@@ -124,6 +128,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 | Ctrl+1, Ctrl+2, Ctrl+3 | Icons, list, columns |
 | Space | Quick Look |
 | Alt+P | Preview pane |
+| Alt+Enter | Get Info |
 | Ctrl+D, Ctrl+Z | Duplicate, undo |
 | Ctrl+Shift+N, Ctrl+Shift+C | New folder, copy as path |
 | Ctrl+Shift+. | Show hidden files |
@@ -133,6 +138,8 @@ Updates install themselves at the next start. A build that fails to start is rol
 ## Settings
 
 Choose **System Settings…** in the menu at the left end of the menu bar, press <kbd>Ctrl</kbd>+<kbd>,</kbd> in Finder or run `macrust.exe --settings`. Changes apply at once.
+
+![The Desktop & Dock page of the settings window](docs/settings.png)
 
 The window writes `%APPDATA%\macRust\settings.txt`. You can also edit the file by hand and restart macRust.
 

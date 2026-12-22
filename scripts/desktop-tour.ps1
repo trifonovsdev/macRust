@@ -323,6 +323,7 @@ try {
   Start-Process $Exe -ArgumentList '--files', "`"$photos`""; Start-Sleep 5
   [Desk]::PlaceFront(170, 130, 1080, 680); Start-Sleep 1
   Keys @($CTRL, 0x31); Shot 'pic-finder-icons' 3000
+  Click 804 344 -Right; Shot 'pic-context' 2000; Keys @($ESC); Start-Sleep 1
   Point ([int]($W * 0.44)) ($H - 40); Shot 'pic-desktop' 1200
   Point ([int]($W / 2)) ($H - 160)
   Keys @($CTRL, 0x33); Start-Sleep 1; Keys @($DOWN); Shot 'pic-finder-columns' 3000
@@ -337,6 +338,7 @@ try {
   foreach ($c in 'PAINT'.ToCharArray()) { Keys @([byte]$c) }
   Shot 'pic-search' 1500
   Keys @($ESC); Start-Sleep -Milliseconds 300; Keys @($ESC)
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 3; Keys @($DOWN); Shot 'pic-settings' 1500
 }
 finally {
   Get-ChildItem $data -File | Copy-Item -Destination $Out -ErrorAction Continue
