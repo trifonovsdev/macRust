@@ -660,6 +660,7 @@ impl App {
         app.configure(true);
         app.refresh_windows();
         app.refresh_foreground();
+        app.mini_foreground();
         win_events_install();
         app.genie_hooks_install();
         app.switcher_start();
@@ -1231,7 +1232,7 @@ impl App {
     /// A window started (`start`) or stopped being minimized, by any means;
     /// `tick` is the event's GetTickCount.
     fn minimize_event(&mut self, h: HWND, start: bool, tick: u32) {
-        self.mini_event(h, start);
+        self.mini_event(h, start, tick);
         if super::files::owns_window(h) {
             return;
         }
@@ -2684,7 +2685,6 @@ impl App {
                     self.schedule_clock();
                 }
                 TIMER_STATUS => {
-                    self.mini_tick();
                     self.observe_fullscreen(false);
                     self.refresh_status();
                     self.extras_tick();
@@ -2702,6 +2702,7 @@ impl App {
                     }
                 }
                 minimized::TIMER_MINI if is_bar => self.mini_settle(),
+                minimized::TIMER_SHOT if is_bar => self.mini_due(),
                 TIMER_FULLSCREEN if is_bar => self.observe_fullscreen(false),
                 TIMER_MEDIA_DOCK if is_bar => self.sample_media_dock(),
                 TIMER_CARET => self.spot_s.dirty = self.spot.shown(),
@@ -2740,7 +2741,7 @@ impl App {
                     self.close_menu(true);
                 }
                 self.refresh_foreground();
-                self.mini_tick();
+                self.mini_foreground();
                 self.observe_fullscreen(true);
             }
             WM_APP_MINIMIZE => {
