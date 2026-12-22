@@ -100,6 +100,8 @@ mod hotcorners;
 mod mission;
 #[path = "switcher.rs"]
 mod switcher;
+#[path = "reload.rs"]
+mod reload;
 
 #[path = "minimized.rs"]
 mod minimized;
@@ -124,7 +126,6 @@ const TIMER_WORKAREA: usize = 8;
 const TIMER_FULLSCREEN: usize = 9;
 const TIMER_MEDIA_DOCK: usize = 10;
 const TIMER_HUD: usize = 20;
-/// Live glass refresh: 30 Hz is smooth enough for what moves behind glass.
 /// Memory for search, notification and thumbnail pictures.
 const SMALL_ICON_BUDGET: usize = 32 << 20;
 const HOTKEY_SEARCH: i32 = 1;
@@ -146,6 +147,7 @@ const T_QUIT_SHELL: u32 = 10;
 const T_REPORT: u32 = 11;
 const T_CHECK_UPDATES: u32 = 12;
 const T_INSTALL_UPDATE: u32 = 13;
+const T_WINDOWS_SETTINGS: u32 = 14;
 const T_CONFIRM: u32 = 20;
 const T_CANCEL: u32 = 21;
 const T_HIDE: u32 = 30;
@@ -1643,6 +1645,7 @@ impl App {
                 MenuEntry::item(s.about, T_ABOUT).icon(Symbol::Computer),
                 MenuEntry::sep(),
                 MenuEntry::item(s.settings, T_SETTINGS).icon(Symbol::Gear),
+                MenuEntry::item(s.windows_settings, T_WINDOWS_SETTINGS),
                 MenuEntry::item(s.store, T_STORE).icon(Symbol::Bag),
                 MenuEntry::sep(),
                 MenuEntry::item(s.force_quit, T_FORCE_QUIT).icon(Symbol::XCircle).shortcut("Ctrl+Shift+Esc"),
@@ -1776,7 +1779,8 @@ impl App {
         let fg_windows: Vec<HWND> = self.fg_app().map(|a| a.windows.clone()).unwrap_or_default();
         match tag {
             T_ABOUT => system::open("ms-settings:about"),
-            T_SETTINGS => system::open("ms-settings:"),
+            T_SETTINGS => super::settings_win::open(),
+            T_WINDOWS_SETTINGS => system::open("ms-settings:"),
             T_STORE => system::open("ms-windows-store:"),
             T_FORCE_QUIT => system::open("taskmgr.exe"),
             T_SLEEP => system::power(Power::Sleep),
@@ -2182,6 +2186,7 @@ impl App {
             BarItem::Clock => self.toggle_notes(),
             BarItem::Desktop => {
                 self.mission_abort();
+                self.mini_desktop_shown();
                 hotcorners::show_desktop();
             }
             BarItem::Control | BarItem::Privacy => self.toggle_control(),
@@ -2525,6 +2530,10 @@ impl App {
                 // The new Explorer was in front for a moment and got the icons.
                 t.announce();
             }
+            return Some(LRESULT(0));
+        }
+        if is_bar && msg != 0 && msg == super::settings_win::changed_message() {
+            self.reload_settings();
             return Some(LRESULT(0));
         }
         match msg {

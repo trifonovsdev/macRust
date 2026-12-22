@@ -66,6 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW,
     WM_ENTERSIZEMOVE, WS_EX_LAYERED,
 };
+use super::super::settings_win;
 use super::super::system;
 use super::super::util::{hwnd_from_isize, hwnd_to_isize, known_folder};
 use super::dragdrop::DropTarget;
@@ -1512,9 +1513,27 @@ fn frame_y(hwnd: HWND) -> i32 {
     unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
 }
 
+/// Follows the Windows theme or the appearance setting.
+fn retheme() {
+    if with_shared(|s| s.update_theme()) != Some(true) {
+        return;
+    }
+    let dark = with_shared(|s| s.ctx.theme.dark).unwrap_or(false);
+    for w in all() {
+        let h = w.borrow().hwnd;
+        set_dark(h, dark);
+        with_win(h, |w, _| w.b.dirty = true);
+        finish(h);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(r) = shellops::menu_message(msg, wp, lp) {
         return r;
+    }
+    if msg != 0 && msg == settings_win::changed_message() {
+        retheme();
+        return LRESULT(0);
     }
     if get(hwnd).is_none() {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
@@ -1869,6 +1888,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 return Some(LRESULT(0));
             }
+            // Ctrl+, opens Settings, as Cmd+, does on a Mac.
+            const VK_OEM_COMMA: u32 = 0xBC;
+            if key == VK_OEM_COMMA && m.ctrl && !m.alt {
+                settings_win::open();
+                return Some(LRESULT(0));
+            }
             const VK_APPS: u32 = 0x5D;
             const VK_F10: u32 = 0x79;
             let r = if key == VK_APPS || (key == VK_F10 && m.shift) {
@@ -1916,14 +1941,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             with_win(hwnd, |w, _| w.b.set_reduce_motion(reduce));
             finish(hwnd);
             let what = if lp.0 != 0 { unsafe { PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
-            if what == "ImmersiveColorSet" && with_shared(|s| s.update_theme()) == Some(true) {
-                let dark = with_shared(|s| s.ctx.theme.dark).unwrap_or(false);
-                for w in all() {
-                    let h = w.borrow().hwnd;
-                    set_dark(h, dark);
-                    with_win(h, |w, _| w.b.dirty = true);
-                    finish(h);
-                }
+            if what == "ImmersiveColorSet" {
+                retheme();
             }
             None
         }

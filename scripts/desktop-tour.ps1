@@ -177,6 +177,27 @@ try {
   Start-Process $Exe -ArgumentList '--files', "`"$dl`"" -ErrorAction Continue; Start-Sleep 4
   foreach ($v in 0x32, 0x33, 0x31) { Keys @($CTRL, $v); Shot ('finder-view-{0}' -f ($v - 0x30)) }
 
+  # The Finder's own context menus: a file, its submenus, commands that make
+  # files, a picture, the empty space, a sidebar place.
+  $APPS = 0x5D; $END = 0x23
+  [Desk]::PlaceFront(300, 120, 1000, 640); Start-Sleep 1
+  Keys @($END); Keys @($APPS); Shot 'context-file' 1200
+  Keys @($DOWN); Keys @($DOWN); Keys @($RIGHT); Shot 'context-open-with' 2500
+  Keys @($LEFT); Keys @($END); Keys @($RIGHT); Shot 'context-more' 2500
+  Keys @($ESC)
+  Keys @($APPS); Start-Sleep -Milliseconds 500; Keys @([byte][char]'C'); Shot 'context-typed'; Keys @($ENTER); Shot 'context-compressed' 2500
+  Keys @($END); Keys @($ALT, $ENTER); Shot 'context-info' 2500; Keys @($ESC); Start-Sleep 1
+  Keys @([byte][char]'I'); Keys @($APPS); Shot 'context-picture' 1000; Keys @($ESC)
+  Click 1180 700 -Right; Shot 'context-background' 1000
+  Keys @([byte][char]'V'); Keys @($RIGHT); Shot 'context-view'
+  Click 1180 640; Shot 'context-dismissed'
+  Click 380 270 -Right; Shot 'context-place' 1000; Keys @($ESC)
+
+  # The Show Desktop strip in the top right corner, there and back.
+  Point ($W - 1) 1; Shot 'strip-hover'
+  Click ($W - 1) 1; Shot 'strip-desktop' 1500
+  Click ($W - 1) 1; Shot 'strip-back' 1500
+
   # What macRust costs while nothing happens: ten still seconds, every process.
   try {
     Point ([int]($W / 2)) 400; Start-Sleep 8
@@ -213,6 +234,19 @@ try {
     Keys @(0x5B, 0x44); Shot 'dock-show-desktop' 1500
     Keys @(0x5B, 0x44); Shot 'dock-desktop-back' 1500
   }
+
+  # Settings: opened twice (one window), every page by keyboard, a change
+  # applied live to the running shell and put back.
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 3
+  Start-Process $Exe -ArgumentList '--settings' -ErrorAction Continue; Start-Sleep 2
+  Shot 'settings-appearance'
+  Keys @($DOWN); Shot 'settings-dock'
+  # Tab to "Hide the Dock automatically" and flip it with Space.
+  1..4 | ForEach-Object { Keys @($TAB) }
+  Keys @(0x20); Shot 'settings-dock-autohide' 2000
+  Keys @(0x20); Start-Sleep 2; Keys @($ESC)
+  foreach ($page in 'menubar', 'corners', 'finder', 'notifications', 'updates', 'about') { Keys @($DOWN); Shot "settings-$page" }
+  Keys @($CTRL, 0x57); Start-Sleep 1
 
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1

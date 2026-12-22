@@ -642,6 +642,7 @@ impl App {
         self.settings.magnify = !self.settings.magnify;
         self.dock.cfg.magnify = self.settings.magnify;
         config::set_setting("magnification", self.settings.magnify);
+        super::super::settings_win::notify();
         self.dock_s.dirty = true;
     }
 
@@ -649,6 +650,7 @@ impl App {
         let on = !self.settings.dock_autohide;
         self.settings.dock_autohide = on;
         config::set_setting("dock_autohide", on);
+        super::super::settings_win::notify();
         if on {
             if self.settings.reserve_dock {
                 system::appbar_remove(self.dock_s.hwnd);
