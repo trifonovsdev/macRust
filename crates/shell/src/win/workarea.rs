@@ -16,19 +16,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use super::util::{data_dir, log};
+use crate::monitors_logic::Monitor;
 use crate::workarea_logic;
 
-fn primary() -> MONITORINFO {
+/// The monitor whose top left corner is `x, y`.
+fn info(x: i32, y: i32) -> MONITORINFO {
     unsafe {
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         mi
     }
 }
 
-pub fn current() -> RECT {
-    primary().rcWork
+pub fn current(x: i32, y: i32) -> RECT {
+    info(x, y).rcWork
 }
 
 fn marker() -> std::path::PathBuf {
@@ -39,11 +41,11 @@ fn set(r: &RECT) -> bool {
     unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(r as *const RECT as *mut _), SPIF_SENDCHANGE).is_ok() }
 }
 
-/// The primary monitor's work area without `top` px at the top and `bottom` px
-/// at the bottom. Strips other app bars reserve on top of ours are kept.
+/// The work area of the monitor at `mon.x, mon.y` without `top` px at the top
+/// and `bottom` px at the bottom. Strips other app bars reserve on top of ours are kept.
 /// Returns the work area now in effect and whether it had to be changed.
-pub fn ensure(top: i32, bottom: i32) -> (RECT, bool) {
-    let mi = primary();
+pub fn ensure(at: &Monitor, top: i32, bottom: i32) -> (RECT, bool) {
+    let mi = info(at.rect.x, at.rect.y);
     let (mon, mut wa) = (mi.rcMonitor, mi.rcWork);
     let want_top = mon.top + top;
     let want_bottom = mon.bottom - bottom;
@@ -55,27 +57,59 @@ pub fn ensure(top: i32, bottom: i32) -> (RECT, bool) {
     wa.bottom = wa.bottom.min(want_bottom);
     if !set(&wa) {
         log("work area: SPI_SETWORKAREA failed");
-        return (current(), false);
+        return (mi.rcWork, false);
     }
-    // Only the first change sees the user's own work area.
-    if !marker().exists() {
-        let _ = std::fs::write(marker(), workarea_logic::save(tuple(&before)));
+    let old = std::fs::read_to_string(marker()).unwrap_or_default();
+    let new = workarea_logic::add(&old, key(at), tuple(&before));
+    if new != old {
+        let _ = std::fs::write(marker(), new);
     }
     (wa, true)
+}
+
+/// What the marker file calls a monitor.
+fn key(m: &Monitor) -> &str {
+    if m.primary { "" } else { &m.name }
 }
 
 fn tuple(r: &RECT) -> workarea_logic::Area {
     (r.left, r.top, r.right, r.bottom)
 }
 
-/// Puts back the work area that was in effect before we changed it, or the
-/// whole monitor when that one no longer fits (another resolution). Safe to
-/// call from the watchdog after a crash and at every start.
+/// Puts back the work areas that were in effect before we changed them, or
+/// the whole monitor when that one no longer fits (another resolution). Safe
+/// to call from the watchdog after a crash and at every start.
 pub fn release() {
     let Ok(saved) = std::fs::read_to_string(marker()) else { return };
-    let (l, t, r, b) = workarea_logic::restore(&saved, tuple(&primary().rcMonitor));
-    let _ = set(&RECT { left: l, top: t, right: r, bottom: b });
+    let mut mons = None;
+    for line in saved.lines() {
+        let name = workarea_logic::name(line);
+        let at = if name.is_empty() {
+            Some((0, 0))
+        } else {
+            let mons = mons.get_or_insert_with(super::system::monitors);
+            mons.iter().find(|m| m.name == name).map(|m| (m.rect.x, m.rect.y))
+        };
+        // An unplugged monitor took its work area with it.
+        if let Some((x, y)) = at {
+            put_back(line, x, y);
+        }
+    }
     let _ = std::fs::remove_file(marker());
+}
+
+/// The same for one monitor: the Dock leaves it.
+pub fn release_one(at: &Monitor) {
+    let Ok(saved) = std::fs::read_to_string(marker()) else { return };
+    let Some(line) = saved.lines().find(|l| workarea_logic::name(l) == key(at)) else { return };
+    put_back(line, at.rect.x, at.rect.y);
+    let rest = workarea_logic::remove(&saved, key(at));
+    let _ = if rest.is_empty() { std::fs::remove_file(marker()) } else { std::fs::write(marker(), rest) };
+}
+
+fn put_back(line: &str, x: i32, y: i32) {
+    let (l, t, r, b) = workarea_logic::restore(line, tuple(&info(x, y).rcMonitor));
+    let _ = set(&RECT { left: l, top: t, right: r, bottom: b });
 }
 
 struct Fit {
@@ -84,7 +118,7 @@ struct Fit {
     moved: u32,
 }
 
-/// Moves every maximized window on the primary monitor so its visible frame
+/// Moves every maximized window on the monitor of `wa` so its visible frame
 /// fills `wa`, keeping it maximized. Windows already in place are untouched.
 pub fn fit_maximized(wa: RECT) -> u32 {
     let mut fit = Fit { wa, own_pid: std::process::id(), moved: 0 };
@@ -110,8 +144,8 @@ unsafe extern "system" fn fit_one(h: HWND, lp: LPARAM) -> BOOL {
         if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
             return BOOL(1);
         }
-        let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) != primary_mon {
+        let mon = MonitorFromPoint(POINT { x: fit.wa.left, y: fit.wa.top }, MONITOR_DEFAULTTOPRIMARY);
+        if MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) != mon {
             return BOOL(1);
         }
         let (mut wr, mut fr) = (RECT::default(), RECT::default());

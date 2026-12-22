@@ -37,7 +37,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_OK, MessageBoxW,
     DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassExW, TranslateMessage, WM_APP, WM_HOTKEY, WM_QUIT, WM_TIMER, WNDCLASSEXW,
+    PostMessageW, RegisterClassExW, TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_QUIT, WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -56,8 +56,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         Err(_) => {
             // Our own posted messages (window refresh, icons, catalog, app-bar
             // notifications) and timers must not be lost: post them again so
-            // they arrive once the current handler has returned.
-            if (msg >= WM_APP || msg == WM_TIMER || msg == WM_HOTKEY) && unsafe { PostMessageW(Some(hwnd), msg, wp, lp) }.is_ok() {
+            // they arrive once the current handler has returned. So must a
+            // monitor that came or went meanwhile.
+            if (msg >= WM_APP || msg == WM_TIMER || msg == WM_HOTKEY || msg == WM_DISPLAYCHANGE) && unsafe { PostMessageW(Some(hwnd), msg, wp, lp) }.is_ok() {
                 return Some(LRESULT(0));
             }
             None

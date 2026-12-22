@@ -168,14 +168,26 @@ impl App {
         unsafe { SetTimer(Some(self.bar_s.hwnd), TIMER_MINI, SETTLE_MS, None) };
     }
 
+    /// The capture has the whole window: it follows the Dock's display, and
+    /// what lies on another one is black in it.
+    fn mini_sees(&self, r: WinRect) -> bool {
+        const SLACK: i32 = 16;
+        let s = self.dock_screen();
+        !self.mon.several()
+            || (r.x >= s.x - SLACK && r.y >= s.y - SLACK && r.x + r.w <= s.x + s.w + SLACK && r.y + r.h <= s.y + s.h + SLACK)
+    }
+
     /// The newest screen pixels of `h`, if nothing lies over it. False when
     /// the screen cannot give them.
     fn mini_read_screen(&mut self, h: HWND) -> bool {
-        let screen = (self.screen.w, self.screen.h);
+        let s = self.dock_screen();
         let Some(r) = winops::frame_rect(h) else { return false };
+        if !self.mini_sees(r) {
+            return false;
+        }
         // A maximized frame may reach a pixel past the screen: clip to it.
-        let (x, y) = (r.x.max(0), r.y.max(0));
-        let r = WinRect { x, y, w: (r.x + r.w).min(screen.0) - x, h: (r.y + r.h).min(screen.1) - y };
+        let (x, y) = (r.x.max(s.x), r.y.max(s.y));
+        let r = WinRect { x, y, w: (r.x + r.w).min(s.x + s.w) - x, h: (r.y + r.h).min(s.y + s.h) - y };
         if r.w <= 0 || r.h <= 0 || covered(h, r, self.own_pid) {
             return false;
         }
@@ -189,7 +201,7 @@ impl App {
     /// The picture of `h` from the last desktop frame taken before the tick
     /// at which something else minimized it.
     fn mini_read_before(&mut self, h: HWND, tick: u32) {
-        let Some((r, _)) = winops::restore_frame(h, None) else { return };
+        let Some((r, _)) = winops::restore_frame(h, None).filter(|(r, _)| self.mini_sees(*r)) else { return };
         let Some(mut px) = self.x.capture.as_mut().and_then(|c| c.region_bgra(r, Some(tick))) else { return };
         for p in px.chunks_exact_mut(4) {
             p.swap(0, 2);
@@ -285,6 +297,9 @@ impl App {
         for &h in windows {
             if h == front && !winops::is_minimized(h) && !self.settings.minimize_to_app {
                 let picture = winops::frame_rect(h).and_then(|r| {
+                    if !self.mini_sees(r) {
+                        return system::capture(r);
+                    }
                     let c = self.x.capture.as_mut()?;
                     c.poll();
                     c.region(r)

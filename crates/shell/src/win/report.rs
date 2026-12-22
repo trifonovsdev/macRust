@@ -70,7 +70,10 @@ impl App {
             st.icon_size, st.magnified, st.magnify, st.hide_taskbar, st.reserve_dock, st.appearance, st.tray_icons, st.banners, st.auto_update, st.launch_bounce, st.minimize_effect, st.file_manager
         );
         let _ = writeln!(info, "taskbar hidden: {}", self.taskbar_hidden);
-        let wa = super::workarea::current();
+        for (i, l) in self.monitor_lines().iter().enumerate() {
+            let _ = writeln!(info, "monitor {i}: {l}");
+        }
+        let wa = super::workarea::current(0, 0);
         let _ = writeln!(
             info,
             "work area: {},{} - {},{} (menu bar {} px, dock reserve {} px)",
@@ -83,6 +86,9 @@ impl App {
         );
         let _ = writeln!(info, "wallpaper: {}", system::wallpaper_kind());
         let _ = writeln!(info, "live glass (desktop duplication): {}", self.x.capture.is_some());
+        if let Some(c) = &self.x.capture {
+            let _ = writeln!(info, "captured output: {}", c.describe());
+        }
         let effect = if self.use_scale {
             self.scale.describe()
         } else {
@@ -148,10 +154,12 @@ impl App {
                 save(&out, &dir, "menu-bar.png", &mut notes);
             }
         }
-        let dr = self.dock.window_rect();
+        let (on, dr) = (self.dock_screen(), self.dock.window_rect());
+        let dr = WinRect { x: dr.x - on.x, y: dr.y - on.y, ..dr };
+        let dock_wall = (self.mon.dock != 0).then(|| system::wallpaper(on.w as u32, on.h as u32)).flatten();
         if let Some(mut pm) = Pixmap::new(dr.w.max(1) as u32, dr.h.max(1) as u32) {
             self.dock.draw(&mut pm, &self.ctx);
-            if let Some(out) = over_wallpaper(&wall, &pm, dr) {
+            if let Some(out) = over_wallpaper(dock_wall.as_ref().unwrap_or(&wall), &pm, dr) {
                 save(&out, &dir, "dock.png", &mut notes);
             }
         }

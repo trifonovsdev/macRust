@@ -52,6 +52,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 - **Window menu:** minimize, zoom, center, move to a half of the screen, and a list of the app's windows.
 - Keyboard layout, battery, a Wi-Fi menu with nearby networks, and a clock.
 - An orange dot while an app uses the microphone, a green one while it uses the camera.
+- A menu bar on every monitor, at that monitor's scale. The bars of inactive monitors are dimmed.
 
 ### Dock
 
@@ -62,6 +63,7 @@ Updates install themselves at the next start. A build that fails to start is rol
 - Drop files on an app to open them, on Downloads to move them there, on the Trash to recycle them.
 - Downloads opens as a grid with thumbnails.
 - It can hide itself: right-click the separator and choose **Turn Hiding On**.
+- With several monitors, push the pointer against the middle of a monitor's bottom edge to bring the Dock there.
 - Popular apps get their real macOS icons, downloaded once from the Mac App Store or the app's repository. Other icons are cut to the macOS shape.
 
 ### Mission Control and the app switcher
@@ -167,7 +169,7 @@ In the same folder:
 
 The goal is to match macOS 26 Tahoe. Not there yet:
 
-- The menu bar and the Dock on more than one monitor.
+- Mission Control, the app switcher and hot corners on monitors other than the primary one.
 - The Apps grid that replaced Launchpad.
 - Desktop widgets.
 - Focus and grouped notifications.

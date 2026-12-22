@@ -248,6 +248,22 @@ try {
   foreach ($page in 'menubar', 'corners', 'finder', 'notifications', 'updates', 'about') { Keys @($DOWN); Shot "settings-$page" }
   Keys @($CTRL, 0x57); Start-Sleep 1
 
+  # Monitors: this runner has one, so there must be one bar and no Dock strip.
+  # A changed resolution moves everything to the new edges, and back.
+  Set-DisplayResolution -Width 1600 -Height 900 -Force -ErrorAction Continue; Start-Sleep 3
+  Shot 'monitor-1600x900'
+  Click (1600 - 60) 12; Shot 'monitor-1600x900-notes'; Keys @($ESC)
+  Set-DisplayResolution -Width $W -Height $H -Force -ErrorAction Continue; Start-Sleep 3
+  Shot 'monitor-back'
+  $info = Join-Path $env:APPDATA 'macRust\report\info.txt'
+  $seen = [Desk]::Windows() -split "`n"
+  @(
+    "monitors: $([Desk]::GetSystemMetrics(80))"
+    if (Test-Path $info) { Get-Content $info | Select-String '^(monitor \d|screen:|work area:|captured output:)' | ForEach-Object Line }
+    "bars of other displays: $(@($seen -match 'macRust menu bar \(other display\)').Count)"
+    "Dock strips on other displays: $(@($seen -match 'macRust Dock summon').Count)"
+  ) | Set-Content (Join-Path $Out 'monitors.txt')
+
   # A tidy desktop for the pictures in the README.
   Keys @($ALT, 0x73); Start-Sleep 1; Keys @($ALT, 0x73); Start-Sleep 1
   Get-Process regedit, mspaint, notepad -ErrorAction SilentlyContinue | Stop-Process -Force

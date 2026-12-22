@@ -324,13 +324,6 @@ impl App {
         }
     }
 
-    pub(super) fn mission_fullscreen(&mut self, on: bool) {
-        if on {
-            self.mission_abort();
-        }
-        self.mission_hotkeys(!on);
-    }
-
     /// Screen, wallpaper or theme changed.
     pub(super) fn mission_invalidate(&mut self) {
         self.mission_abort();
@@ -391,7 +384,8 @@ impl App {
     }
 
     fn mission_open(&mut self, kind: Kind) {
-        if self.fullscreen {
+        // It shows the windows of the primary display, there.
+        if self.mon.full(0) {
             return;
         }
         self.close_menu(true);
@@ -404,7 +398,7 @@ impl App {
         }
         let s = self.screen.scale;
         let (sw, sh, top) = (self.screen.w, self.screen.h, self.bar.height_px());
-        let dock = if self.settings.reserve_dock { self.dock.reserved_height() } else { 0 };
+        let dock = if self.settings.reserve_dock && self.mon.dock == 0 { self.dock.reserved_height() } else { 0 };
         let area = Rect {
             x: MARGIN * s,
             y: top as f32 + MARGIN * s,

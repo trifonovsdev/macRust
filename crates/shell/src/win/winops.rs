@@ -258,6 +258,12 @@ pub fn foreground_fullscreen(own_pid: u32, dock: WinRect, keep_owner: bool) -> F
     }
 }
 
+/// The window that covered `display` still does, whatever is in front now.
+pub fn still_covers(window: WindowIdentity, display: WinRect, own_pid: u32) -> bool {
+    let h = super::util::hwnd_from_isize(window.0);
+    fullscreen_window(h, display, own_pid).is_some_and(|c| c.window == window)
+}
+
 #[derive(Default)]
 pub struct FullscreenObservation {
     pub cover: Option<Cover<WindowIdentity>>,
