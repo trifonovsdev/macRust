@@ -664,7 +664,8 @@ mod windows_release_check {
         let s = (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0;
         let f = frame(r.right as f32, r.bottom as f32, s, View::List, true);
         let view = f.view_seg;
-        click(view.x + view.w * 0.75, view.y + view.h * 0.5, false);
+        // Icons, list, columns.
+        click(view.x + view.w * 0.5, view.y + view.h * 0.5, false);
         pause();
         let preview = f.preview_button;
         assert!(preview.w > 0.0, "test window too narrow for the inspector");
