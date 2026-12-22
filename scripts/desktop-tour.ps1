@@ -1,6 +1,6 @@
 # Drives a real macRust on a disposable Windows desktop and photographs every
 # surface. For CI runners only: it moves the mouse, types and opens programs.
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [switch]$TwoMonitors, [switch]$Minimize)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [switch]$TwoMonitors, [switch]$Minimize, [switch]$Placement)
 
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS) { throw 'This script takes over the desktop; run it on a CI runner.' }
@@ -137,6 +137,7 @@ $title = 60
 try {
   if ($TwoMonitors) { . (Join-Path $PSScriptRoot 'two-monitors.ps1'); return }
   if ($Minimize) { . (Join-Path $PSScriptRoot 'minimize-tour.ps1'); return }
+  if ($Placement) { . (Join-Path $PSScriptRoot 'placement-tour.ps1'); return }
 
   # Menus of the active app, one after another from the keyboard.
   Click ([int]($W / 2)) 300
