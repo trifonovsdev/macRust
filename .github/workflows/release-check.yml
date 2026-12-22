@@ -45,9 +45,9 @@ jobs:
       # the candidate's search and its Quit menu row are used for real.
       - name: Upgrade from the published builds
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: |
-          foreach ($old in '0.8.2', '0.8.3-test.5') {
+          foreach ($old in '0.8.2', '0.8.3-test.5', '0.9.0') {
             $path = Join-Path $env:RUNNER_TEMP "macrust-official-$old.exe"
             Invoke-WebRequest "https://github.com/trifonovsdev/macRust/releases/download/v$old/macrust.exe" -TimeoutSec 60 -OutFile $path
             $env:MACRUST_CI_LEGACY_RELEASE = $path
