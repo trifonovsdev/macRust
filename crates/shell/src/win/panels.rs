@@ -1225,6 +1225,25 @@ impl App {
             && let Some(nc) = &self.x.nc
         {
             let r = self.column_rect(nc.window_size(&self.ctx));
+            let resized = (r.w, r.h) != (self.x.nc_s.rect.w, self.x.nc_s.rect.h);
+            let open = !nc.closing();
+            if resized {
+                // A group opened or closed: the glass needs what is behind the
+                // new size, and clicks on it must not count as outside.
+                if let Some(behind) = system::capture(r)
+                    && let Some(nc) = &mut self.x.nc
+                {
+                    nc.set_backdrop(&behind);
+                }
+                if open {
+                    self.arm_outside_click(r);
+                }
+            }
+        }
+        if self.x.nc_s.dirty
+            && let Some(nc) = &self.x.nc
+        {
+            let r = self.column_rect(nc.window_size(&self.ctx));
             self.x.nc_s.prepare(r);
             nc.draw(&mut self.x.nc_s.pm, &self.ctx);
             clear_rows(&mut self.x.nc_s.pm, bar_h - r.y);
