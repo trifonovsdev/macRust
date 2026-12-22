@@ -1977,7 +1977,7 @@ impl App {
             }
         }
         if !q.trim().is_empty() {
-            rows.push(Row { title: format!("{} «{}»", s.web_search, q.trim()), subtitle: String::new(), icon: None, glyph: Glyph::Web });
+            rows.push(Row { title: if s.is_ru() { format!("{} «{}»", s.web_search, q.trim()) } else { format!("{} “{}”", s.web_search, q.trim()) }, subtitle: String::new(), icon: None, glyph: Glyph::Web });
             self.row_actions.push(RowAction::Web(q.trim().to_string()));
             self.row_icon_keys.push(None);
         }
